@@ -617,7 +617,7 @@ void InstallHooks(Core::Module& eboot) {
     FlushInstructionCache(GetCurrentProcess(), stubs, next_slot * kStubSlotBytes);
 #endif
     try {
-        MemoryPatcher(eboot).Apply(patches);
+        MemoryPatcher(eboot).Apply(patches, "extras");
     } catch (const std::exception& error) {
         Log(std::format("Extras: failed to apply live code hooks ({})", error.what()));
         return;

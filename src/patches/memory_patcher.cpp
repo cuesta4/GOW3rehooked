@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/memory_patcher.h"
+#include "debug/debug.h"
 #include "main/host.h"
 #include "orbis/core/loader/elf.h"
 #include "orbis/core/memory.h"
@@ -8,11 +9,41 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <format>
+#include <mutex>
 #include <stdexcept>
 
 namespace Gow3 {
-void MemoryPatcher::Apply(std::span<const MemoryPatch> patches) {
+namespace {
+// Every applied patch, for tools/gowscope: it lists them and writes `expected` or `replacement` back to turn one off or on.
+struct PatchRecord {
+    u64 rva;
+    u64 size;
+    const u8* expected;
+    const u8* replacement;
+    const char* source;
+};
+std::mutex patch_table_mutex;
+std::deque<MemoryPatch> applied_patches;  // stable addresses for the records' byte pointers
+std::vector<PatchRecord> patch_records;
+} // namespace
+} // namespace Gow3
+
+#ifdef _WIN32
+#define GOW3_EXPORT extern "C" __declspec(dllexport)
+#else
+#define GOW3_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+// Applied patches (rva relative to the EBOOT base); the array is valid until the next batch is applied.
+GOW3_EXPORT const Gow3::PatchRecord* gow3_patches(u64* count) {
+    std::scoped_lock lock(Gow3::patch_table_mutex);
+    *count = Gow3::patch_records.size();
+    return Gow3::patch_records.data();
+}
+
+namespace Gow3 {
+void MemoryPatcher::Apply(std::span<const MemoryPatch> patches, const char* source) {
     for (size_t i = 0; i < patches.size(); ++i) {
         const auto& p = patches[i];
         if (p.expected.empty() || p.expected.size() != p.replacement.size() ||
@@ -45,6 +76,12 @@ void MemoryPatcher::Apply(std::span<const MemoryPatch> patches) {
         FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
 #endif
         throw;
+    }
+    if (!Gow3::DebugEnabled()) return;  // the table serves tools/gowscope in debug runs
+    std::scoped_lock lock(patch_table_mutex);
+    for (const auto& p : patches) {
+        const auto& kept = applied_patches.emplace_back(p);
+        patch_records.push_back({kept.rva, kept.expected.size(), kept.expected.data(), kept.replacement.data(), source});
     }
 }
 
@@ -153,7 +190,7 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
         }
         value(0x1f2c07, 0x980000, 0x900000);
     }
-    MemoryPatcher(eboot).Apply(patches);
+    MemoryPatcher(eboot).Apply(patches, "game");
     if (DebugEnabled()) Log(std::format("Applied {} game patch sites: {} at {:.2f} fps; 64 manual saves", patches.size(), resolution.name, GameFrameRate(config.fps)));
 }
 }

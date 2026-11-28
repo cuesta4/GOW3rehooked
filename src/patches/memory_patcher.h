@@ -13,7 +13,8 @@ struct MemoryPatch {
 class MemoryPatcher {
 public:
     explicit MemoryPatcher(Core::Module& module) : module(module) {}
-    void Apply(std::span<const MemoryPatch> patches);
+    // `source` names the batch in the applied-patch table (gow3_patches) that live tools read and toggle.
+    void Apply(std::span<const MemoryPatch> patches, const char* source = "");
 private:
     Core::Module& module;
 };

@@ -28,6 +28,8 @@
 #include "debug/cpu_probe.h"
 #include "debug/frame_dump.h"
 #include "debug/frame_recorder.h"
+#include "debug/live_boom.h"
+#include "debug/live_frame.h"
 #include "debug/render_probe.h"
 #include "debug/s4_trace.h"
 #include "debug/video_trace.h"
@@ -54,6 +56,7 @@ std::deque<std::function<void()>> submits;
 std::jthread gpu_thread;
 std::atomic<u64> submitted{0};
 std::atomic<u64> copied{0};  // the last submit whose memory the renderer has staged (BeginFrame)
+std::atomic<bool> gpu_stopped{false};
 u64 resting[2];              // SetSpareArenas (game main thread, like Submit and AwaitCopies)
 std::atomic<bool> cinematic_active{false};
 
@@ -228,7 +231,10 @@ Gpu::Renderer* Renderer() {
 #ifdef _WIN32
     GuestMemory::Install();
 #endif
-    r->SetTracker([p = r.get()](u64 lo, u64 hi) { return GuestMemory::Track(*p, lo, hi); });
+    r->SetTracker([p = r.get()](u64 lo, u64 hi) {
+        if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::NoteGpuRead(lo, hi);
+        return GuestMemory::Track(*p, lo, hi);
+    });
     r->SetReadback(GuestMemory::Store);
     live.store(r.get(), std::memory_order_release);
     return r.release();
@@ -238,7 +244,7 @@ Gpu::Renderer* Renderer() {
 // + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and the prepared CPU arenas,
 // deferred: staged after recording, only where the frame's work reads them (a third of the half, none of the 1 MB one).
 struct FrameMemory {
-    std::vector<GuestMemory::Range> offer, regions, deferred;
+    std::vector<GuestMemory::Range> offer, regions, deferred, guard_arenas, resting_arenas, other_half_arenas;
     u64 rays = 0;  // fxGodRays' occlusion query blocks (2 frame sets of 32 lights, 128 B each), read two frames later
     u64 video_base{}, video_serial{};
     float motion_blur_dt{};
@@ -279,7 +285,17 @@ FrameMemory CaptureFrameMemory() {
         const u64 base = *reinterpret_cast<const u64*>(desc + 8), end = *reinterpret_cast<const u64*>(desc + 16);
         if (!base || end <= base || end - base > (64u << 20)) continue;
         f.regions.push_back({base, end});
-        if (i != arena_index && i != 2) continue;
+        if (i != arena_index && i != 2) {
+            if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
+                if (i == (1u - arena_index)) f.other_half_arenas.push_back({base, end});
+                else if (i >= 3) f.resting_arenas.push_back({base, end});
+            }
+            continue;
+        }
+        if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
+            if (used > 0) f.guard_arenas.push_back({base, base + std::min<u64>(used, cap)});
+            if (base + cap < end) f.guard_arenas.push_back({base + cap, end});
+        }
         if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (17u << 20) && GuestMemory::Readable(lo, hi - lo)) {
             f.deferred.push_back({base, end}), deferred += hi - lo;
         } else {
@@ -292,40 +308,55 @@ FrameMemory CaptureFrameMemory() {
 }
 
 // Draws the frame and waits for it, so the fences and labels Process writes next follow the GPU's work.
-void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buffers, const FrameMemory& mem, Recorder::Frame& rec, u64 n) {
-    if (mem.video_serial) VideoTrace::Add(VideoTrace::Rendered, {Clock(), mem.video_base, VideoVersions::Serial(mem.video_base), mem.video_serial, 2, 0, 0, 0});
+void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buffers, const FrameMemory& mem, Recorder::Frame& rec, u64 n, bool replay = false) {
+    if (!replay && mem.video_serial) VideoTrace::Add(VideoTrace::Rendered, {Clock(), mem.video_base, VideoVersions::Serial(mem.video_base), mem.video_serial, 2, 0, 0, 0});
     static std::vector<GuestMemory::Range> regions;
     const auto temp_t0 = DiagNow();
-    RenderProbe::Begin(n, mem.regions);
+    if (!replay) RenderProbe::Begin(n, mem.regions);
     if (mem.regions != regions) GuestMemory::SetRegions(regions = mem.regions);
+    if (!replay && LiveBoom::Wanted(LiveBoom::kEnabled)) {
+        if (const u32 delay = LiveBoom::gpu_delay_us.load(std::memory_order_relaxed); delay > 0)
+            Common::AccurateSleep(std::chrono::microseconds(std::min(delay, 50000u)), nullptr, false, false);
+    }
     const u32 faults = GuestMemory::BeginFrame(r, mem.offer);
     const auto temp_t1 = DiagNow();
     // The chain is the submitted command buffers: 011A2AA0 submits the segments in chain order, and the game's commands
     // hold no INDIRECT_BUFFER (the renderer notes one; Process still follows it).
     std::vector<Gpu::Segment> chain(buffers.size());
     for (size_t i = 0; i < buffers.size(); ++i) chain[i] = {buffers[i].first, buffers[i].second};
-    GOW3_DIAG {
+    if (!replay) GOW3_DIAG {
         rec.faults = faults;
         rec.ms[0] = float(DiagMs(temp_t0, temp_t1));
         rec.ms[1] = float(DiagMs(temp_t1, std::chrono::steady_clock::now()));
         temp_render_ms[0] += rec.ms[0], temp_render_ms[1] += rec.ms[1];
     }
     auto& stats = r.GetStats();
-    GOW3_DIAG FrameDump::Begin(stats);
+    stats.replay = replay;
+    if (!replay) GOW3_DIAG FrameDump::Begin(stats);
+    const bool live_cap = replay || LiveFrame::Wanted(LiveFrame::kCapture);
+    if (live_cap) LiveFrame::Begin(stats);
     r.SetQueries(mem.rays, mem.rays ? mem.rays + 0x2000 : 0);
     r.SetMotionBlurFrameTime(mem.motion_blur_dt);
+    if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeginGpuFrame(replay ? 0 : n);
     // Once Submit has staged the deferred arenas, the game may reset them (AwaitCopies).
-    r.Submit(chain, [](u64 a, u64 n) -> const void* { return GuestMemory::Readable(a, n) ? reinterpret_cast<const void*>(a) : nullptr; }, mem.deferred,
-             [n] {
-                 copied.store(n, std::memory_order_release);
+    if (replay) {
+        r.Submit(chain, [](u64 a, u64 n) -> const void* { return GuestMemory::Readable(a, n) ? reinterpret_cast<const void*>(a) : nullptr; }, mem.deferred, {});
+    } else {
+        r.Submit(chain, [](u64 a, u64 n) -> const void* { return GuestMemory::Readable(a, n) ? reinterpret_cast<const void*>(a) : nullptr; }, mem.deferred,
+                 [n] {
+                     LiveBoom::AfterStage(n);
+                     copied.store(n, std::memory_order_release);
 #ifdef _WIN32
-                 WakeByAddressAll(&copied);
+                     WakeByAddressAll(&copied);
 #else
-                 Common::FutexWakeAll(&copied);
+                     Common::FutexWakeAll(&copied);
 #endif
-             });
-    RenderProbe::End();
-    GOW3_DIAG {
+                 });
+    }
+    if (!replay) RenderProbe::End();
+    if (live_cap) LiveFrame::End(r, stats);
+    stats.replay = false;
+    if (!replay) GOW3_DIAG {
         FrameDump::End(r, stats);
         for (const auto& notes = stats.notes; notes_logged < notes.size(); ++notes_logged) Log("Renderer: " + notes[notes_logged]);
         for (const auto& line : stats.report) Log("Renderer: " + line);  // TEMP diagnostics
@@ -382,7 +413,12 @@ void Run(const std::stop_token& token) {
                 in_flight = !live.load(std::memory_order_acquire)->Retired();
                 lock.lock();
             }
-            if (!queue_cv.wait(lock, token, ready)) return;
+            if (!queue_cv.wait(lock, token, ready)) {
+                gpu_stopped.store(true, std::memory_order_release);
+                LiveFrame::Shutdown();
+                LiveBoom::Shutdown();
+                return;
+            }
             submit = std::move(submits.front());
             submits.pop_front();
         }
@@ -430,10 +466,38 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     }
     std::vector<std::pair<const u32*, u32>> copy(buffers.size());
     for (size_t i = 0; i < buffers.size(); ++i) copy[i] = {buffers[i], dwords[i]};
+    FrameMemory mem = render_off ? FrameMemory{} : CaptureFrameMemory();
+    const u64 hold_id = submitted.load(std::memory_order_relaxed) + 1;
+    if (LiveBoom::Wanted(LiveBoom::kEnabled))
+        LiveBoom::BeforeSubmit(hold_id, copy, mem.guard_arenas, mem.resting_arenas, mem.other_half_arenas, mem.regions);
+    if (LiveFrame::Wanted(LiveFrame::kFrozen)) {
+        LiveFrame::Hold(hold_id, [&] {
+            if (gpu_stopped.load(std::memory_order_acquire)) return;
+            std::mutex dm;
+            std::condition_variable dcv;
+            bool done = false;
+            {
+                std::scoped_lock lock(queue_mutex);
+                submits.emplace_back([&] {
+                    if (auto* r = Renderer()) {
+                        Recorder::Frame dummy{};
+                        Render(*r, copy, mem, dummy, hold_id, true);
+                    }
+                    {
+                        std::scoped_lock lk(dm);
+                        done = true;
+                    }
+                    dcv.notify_one();
+                });
+            }
+            queue_cv.notify_one();
+            std::unique_lock lk(dm);
+            dcv.wait(lk, [&] { return done || gpu_stopped.load(std::memory_order_acquire); });
+        });
+    }
     const u64 reflex_frame = Presenter::EndSimulation();
     const u64 n = submitted.fetch_add(1, std::memory_order_relaxed) + 1, t_submit = DebugEnabled() ? Clock() : 0;
     const Recorder::GameThread game = DebugEnabled() ? Recorder::SampleGameThread() : Recorder::GameThread{};
-    FrameMemory mem = render_off ? FrameMemory{} : CaptureFrameMemory();
     const u64 t_captured = DebugEnabled() ? Clock() : 0;
     { std::scoped_lock lock(queue_mutex);
       submits.emplace_back([copy = std::move(copy), mem = std::move(mem), n, t_submit, t_captured, game, reflex_frame] {
@@ -468,6 +532,7 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
                   }
               }
           } else {
+              LiveBoom::AfterStage(n);
               copied.store(n, std::memory_order_release);
 #ifdef _WIN32
               WakeByAddressAll(&copied);

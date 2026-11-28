@@ -1,0 +1,12 @@
+[project]
+name = "gowscope"
+version = "0.1.0"
+description = "Live instrumentation of the GOW3 port: decompiled code, symbols, memory, Frida hooks"
+requires-python = ">=3.12"
+dependencies = ["frida>=17"]
+
+[project.scripts]
+gowscope = "gowscope:main"
+
+[tool.setuptools]
+py-modules = ["gowscope", "static", "names", "memory", "frame", "boom"]

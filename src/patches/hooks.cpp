@@ -5,6 +5,8 @@
 #include "ui/game_language.h"
 #include "ui/translation.h"
 #include "debug/dump_archive.h"
+#include "debug/live_boom.h"
+#include "debug/live_debug.h"
 #include "gpu/device.h"
 #include "gpu/gpu_thread.h"
 #include "ui/controls_ui.h"
@@ -125,6 +127,7 @@ void PS4_SYSV_ABI FlipArenas() {
         std::swap(table[index], spare_arenas[0]), std::swap(table[2], spare_arenas[1]);
         GpuThread::SetSpareArenas(spare_arenas[0], spare_arenas[1]);
     }
+    if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeforeArenaReset(table[index], table[2]);
     const auto reset = Guest<void(PS4_SYSV_ABI*)(u64)>(0x1aaba0);
     reset(table[2]), reset(table[index]);
 }
@@ -136,6 +139,21 @@ char* PS4_SYSV_ABI CinematicPath(const char* name, char* output, int size, u64 f
     return original_cinematic_path(name, output, size, flags);
 }
 u32 Caller(void* address) { return u32(reinterpret_cast<uintptr_t>(address) - guest_base + 0x1000000); }
+
+u64 PS4_SYSV_ABI ArenaAlloc(u64 desc, u64 /*unused*/, u32 size, u32 align) {
+    const u64 mask = align >= 4 ? align - 1u : 3u;
+    const u64 n = (u64(size) + 3u) & ~3ull;
+    auto* head = reinterpret_cast<std::atomic<u64>*>(desc);
+    u64 cur = head->load(std::memory_order_relaxed), aligned = 0;
+    for (;;) {
+        aligned = (cur + mask) & ~mask;
+        if (head->compare_exchange_weak(cur, aligned + n, std::memory_order_acq_rel, std::memory_order_relaxed)) break;
+    }
+    const u64 addr = u32(aligned) + *reinterpret_cast<const u64*>(desc + 8);
+    if (LiveBoom::Wanted(LiveBoom::kTrackAllocs))
+        LiveBoom::RecordAlloc(addr, u32(n), Caller(__builtin_return_address(0)), desc);
+    return addr;
+}
 
 // Copies a verified prologue into executable memory followed by a jump back past it; `branch` is the offset of
 // one rel32 call or conditional branch inside the prologue, retargeted through an absolute jump.
@@ -1653,6 +1671,10 @@ void ShadowFileOpen(const char* path) {
 
 void InstallHooks(Core::Module& eboot, const Config& config) {
     guest_base = eboot.GetBaseAddress();
+    if (DebugEnabled()) {  // tools/gowscope's live support and the boom detector: debug runs only
+        LiveDebug::Install(eboot, guest_base);
+        LiveBoom::Install(guest_base);
+    }
 #ifdef _WIN32
     EventRegister(&kFrameProvider, nullptr, nullptr, &frame_events);
 #endif
@@ -1701,6 +1723,7 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
         detours.emplace_back(0x800f0, reinterpret_cast<const void*>(PrepareGrappleRelease));
         detours.emplace_back(0x5f920, reinterpret_cast<const void*>(RebaseGrappleRelease));
     }
+    if (DebugEnabled()) detours.emplace_back(0x1aabe0, reinterpret_cast<const void*>(ArenaAlloc));  // boom: who allocated a block
     if (config.fps > 30) {
         constexpr u8 step[]{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0xc5, 0xfa, 0x10, 0x47, 0x20,
                             0xc5, 0xfa, 0x11, 0x45, 0xfc};
@@ -1808,7 +1831,7 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
     std::memcpy(lattice.data() + 5, &lattice_target, sizeof(lattice_target));
     patches.push_back({0x166003, {0x48, 0x8d, 0x3d, 0xb6, 0x45, 0x30, 0x00, 0xbe, 0x20, 0x00, 0x00, 0x00, 0xe8, 0xdc, 0x01, 0x16, 0x00},
                        std::move(lattice)});
-    MemoryPatcher(eboot).Apply(patches);
+    MemoryPatcher(eboot).Apply(patches, "hooks");
     Log("Job queue patched: spin loops at 011A5910, 011A59D0, 011A5D70 and 011A5E30 pause and yield; 011A5DF6 unlocks before "
         "signaling; 01166003 keeps unchanged color correction LUT halves");
     if (DebugEnabled()) Log(std::format("Installed {} game detours", detours.size()));

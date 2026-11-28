@@ -229,6 +229,8 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
             n = c.lo >= lim ? 0 : std::min(n, (lim - c.lo + 3) / 4);
         }
         if (const u32* s = n ? (const u32*)cpu(base, n * 4) : nullptr) std::copy_n(s, n, table.data() + at);
+        if (stats.trace && !stats.trace_lines.empty() && n)
+            stats.trace_lines.back() += std::format(" | C{} s{}{} {:x}+{:x}x{}", "vpc"[(int)stage], c.path.reg, c.path.depth ? "*" : "", buf_addr, c.lo, n * 4);
         if (p.dof_composite && skip_dof_spartan && c.buffer && lim == 80 && n) {
             if (const auto* f = (const float*)cpu(buf_addr, 80);
                 f && f[4] < 0.0f && f[5] < 0.0f && f[6] < 0.0f && f[7] > 0.0f && f[8] > 0.99f && f[8] < 1.01f) {
@@ -318,7 +320,7 @@ ShaderRef Renderer::Impl::Translated(Gcn::Stage stage, u64 prog, const CpuRead& 
         return true;
     };
     // Traced frames keep the SPIR-V of every program they run, compiled before or not (written with the dump).
-    if (stats.trace) {
+    if (stats.trace && stats.trace_spirv_enable) {
         std::string name = std::format("{}-{:x}-{:x}", "vpc"[(int)stage], prog, key & 0xFFFF), err;
         if (std::none_of(stats.trace_spirv.begin(), stats.trace_spirv.end(), [&](auto& e) { return e.first == name; })) {
             std::vector<u32> words;

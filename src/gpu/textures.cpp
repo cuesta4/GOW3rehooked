@@ -1649,6 +1649,9 @@ void Renderer::Impl::DestroyTextures() {
     }
     for (auto& t : dummies) free_tex(t);
     for (auto& [f, t] : probe_img) free_tex(t);
+    for (auto& [f, t] : probe_resolve) free_tex(t);
+    for (auto& t : probe_old_imgs) free_tex(t);
+    probe_resolve.clear(), probe_old_imgs.clear();
     for (auto& [k, s] : surfaces) {
         for (auto& [vk, v] : s.views) vkDestroyImageView(dev, v.view, nullptr);
         s.views.clear();
@@ -2591,7 +2594,7 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
             tex_used = memo[key] = {nullptr, e, rt->t.img, sub, rt}, draw_rts.push_back({rt->t.img, storage}), tex_sub = sub;
             return e;
         }
-        if (!theirs) {  // the game reused the memory: textures, until a target is drawn there again
+        if (!theirs && !stats.replay) {  // the game reused the memory: textures, until a target is drawn there again
             TargetsAt(base, [](Target& c) { std::atomic_ref(c.rendered).store(~0u, std::memory_order_relaxed); });
             target_at.erase(base);
             std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);

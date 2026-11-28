@@ -17,6 +17,8 @@
 #include "gpu/gpu_thread.h"
 #include "gpu/vk_gpu.h"
 #include "main/host.h"
+#include "debug/debug.h"
+#include "debug/live_frame.h"
 #include "gpu/device.h"
 #include "gpu/shaders/gcn_translator.h"
 #ifdef _WIN32
@@ -116,6 +118,52 @@ u32 DeviceMemoryType(u32 bits) {
     throw std::runtime_error("No device-local memory type for presentation filter");
 }
 
+struct ScreenStage { VkBuffer buf{}; VkDeviceMemory mem{}; u8* ptr{}; VkDeviceSize size{}; };
+ScreenStage screen_stage{};
+bool swapchain_can_copy = false;
+
+u32 HostMemoryType(u32 bits) {
+    VkPhysicalDeviceMemoryProperties props{};
+    vkGetPhysicalDeviceMemoryProperties(Vulkan::Get().physical, &props);
+    const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const VkMemoryPropertyFlags basic = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (const VkMemoryPropertyFlags want : {cached, basic})
+        for (u32 i = 0; i < props.memoryTypeCount; ++i)
+            if ((bits >> i & 1) && (props.memoryTypes[i].propertyFlags & want) == want) return i;
+    return ~0u;
+}
+
+bool EnsureScreenStage(VkDeviceSize bytes) {
+    if (!bytes) return false;
+    if (screen_stage.ptr && screen_stage.size >= bytes) return true;
+    if (screen_stage.ptr) vkUnmapMemory(device, screen_stage.mem);
+    if (screen_stage.buf) vkDestroyBuffer(device, screen_stage.buf, nullptr);
+    if (screen_stage.mem) vkFreeMemory(device, screen_stage.mem, nullptr);
+    screen_stage = {};
+    const VkBufferCreateInfo ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vkCreateBuffer(device, &ci, nullptr, &screen_stage.buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device, screen_stage.buf, &req);
+    const u32 type = HostMemoryType(req.memoryTypeBits);
+    if (type == ~0u) {
+        vkDestroyBuffer(device, screen_stage.buf, nullptr);
+        screen_stage = {};
+        return false;
+    }
+    const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+    if (vkAllocateMemory(device, &ai, nullptr, &screen_stage.mem) != VK_SUCCESS ||
+        vkBindBufferMemory(device, screen_stage.buf, screen_stage.mem, 0) != VK_SUCCESS ||
+        vkMapMemory(device, screen_stage.mem, 0, bytes, 0, reinterpret_cast<void**>(&screen_stage.ptr)) != VK_SUCCESS ||
+        !screen_stage.ptr) {
+        if (screen_stage.buf) vkDestroyBuffer(device, screen_stage.buf, nullptr);
+        if (screen_stage.mem) vkFreeMemory(device, screen_stage.mem, nullptr);
+        screen_stage = {};
+        return false;
+    }
+    screen_stage.size = bytes;
+    return true;
+}
+
 void FreeScaled(Scaled& s) {
     if (s.view) vkDestroyImageView(device, s.view, nullptr);
     if (s.image) vkDestroyImage(device, s.image, nullptr);
@@ -123,13 +171,14 @@ void FreeScaled(Scaled& s) {
     s = {};
 }
 
-void ResizeScaled(Scaled& s, VkExtent2D size, VkFormat image_format = VK_FORMAT_R8G8B8A8_UNORM) {
+void ResizeScaled(Scaled& s, VkExtent2D size, VkFormat image_format = VK_FORMAT_R8G8B8A8_UNORM,
+                  VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) {
     if (s.view && s.size.width == size.width && s.size.height == size.height && s.format == image_format) return;
     FreeScaled(s);
     const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
         .format = image_format, .extent = {size.width, size.height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     Check(vkCreateImage(device, &info, nullptr, &s.image), "Create presentation filter image");
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(device, s.image, &req);
@@ -361,11 +410,13 @@ bool CreateSwapchain() {
 #endif
     const VkSwapchainLatencyCreateInfoNV latency{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, .pNext = chain, .latencyModeEnable = VK_TRUE};
     if (vk.reflex && reflex_requested) chain = &latency;
+    swapchain_can_copy = Gow3::DebugEnabled() && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;  // screen captures: debug runs
     const VkSwapchainCreateInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .pNext = chain, .surface = vk.surface,
         .minImageCount = std::min(std::max(caps.minImageCount, 3u), caps.maxImageCount ? caps.maxImageCount : 3u),
         .imageFormat = format.format, .imageColorSpace = format.colorSpace, .imageExtent = extent, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (swapchain_can_copy ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = present_mode, .clipped = VK_TRUE, .oldSwapchain = swapchain};
     VkSwapchainKHR created{};
@@ -447,11 +498,21 @@ bool Show(Frame& frame, VkRect2D& area, VkExtent2D& input, u64 address, bool bgr
     return true;
 }
 
+// A screen capture while nothing can be presented (no focus out of exclusive mode, minimized): the same pass, ImGui
+// included, into an image of the window's last size, read back and never presented.
+Scaled shot_target{};
+VkExtent2D last_extent{};
+
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
-    if (!swapchain && !CreateSwapchain()) return;
+    const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
+    bool offscreen = !swapchain && !CreateSwapchain();
 #ifdef _WIN32
-    if (exclusive_lost) return;
+    offscreen |= exclusive_lost;
 #endif
+    if (offscreen && !want_screen) return;
+    if (extent.width && extent.height) last_extent = extent;
+    if (offscreen && !last_extent.width) return LiveFrame::Screen(0, 0, 0, 0, nullptr);
+    if (offscreen) extent = last_extent;
     const u32 slot = frame_index;
     auto& frame = frames[slot];
     frame_index ^= 1;
@@ -465,10 +526,20 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     }
     u32 index{};
     auto* t = timing.load(std::memory_order_acquire);
-    const bool take_latest = latch && fifo_available && t->DisplaySlowerThanGuest();
-    const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
-    if (Remake(acquired)) { CreateSwapchain(); return; }
-    Check(acquired, "Acquire swapchain image");
+    const bool take_latest = !offscreen && latch && fifo_available && t->DisplaySlowerThanGuest();
+    if (!offscreen) {
+        const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
+        if (Remake(acquired)) {
+            CreateSwapchain();
+            if (!want_screen) return;
+            offscreen = true, extent = last_extent;
+        } else {
+            Check(acquired, "Acquire swapchain image");
+        }
+    }
+    if (offscreen) ResizeScaled(shot_target, extent, format.format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    const VkImage dst_image = offscreen ? shot_target.image : images[index];
+    const VkImageView dst_view = offscreen ? shot_target.view : views[index];
     if (take_latest) {
         // Acquire can return before the image is usable. Wait here so the shared GPU queue stays free.
         Check(vkWaitForFences(device, 1, &fifo_available, VK_TRUE, UINT64_MAX), "Wait for FIFO image");
@@ -490,6 +561,16 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     VkRect2D area{};
     VkExtent2D input{};
     const bool shown = Show(frame, area, input, address, bgra);
+    {
+        static u32 prev_sw{}, prev_sh{}, prev_aw{}, prev_ah{};
+        static s32 prev_ax{}, prev_ay{};
+        const s32 ax = shown ? area.offset.x : 0, ay = shown ? area.offset.y : 0;
+        const u32 aw = shown ? area.extent.width : extent.width, ah = shown ? area.extent.height : extent.height;
+        if (extent.width != prev_sw || extent.height != prev_sh || ax != prev_ax || ay != prev_ay || aw != prev_aw || ah != prev_ah) {
+            prev_sw = extent.width, prev_sh = extent.height, prev_ax = ax, prev_ay = ay, prev_aw = aw, prev_ah = ah;
+            LiveFrame::Geometry(extent.width, extent.height, ax, ay, aw, ah);
+        }
+    }
     const bool probe = shown && probe_pipeline && Splash::NeedsFrameProbe();
     if (probe) vkCmdResetQueryPool(frame.cmd, probe_queries, slot, 1);
     // One barrier: the swapchain image (acquired at the color output stage) to a render target, the renderer's earlier
@@ -504,7 +585,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     const VkImageMemoryBarrier2 target{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = images[index],
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = dst_image,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     const VkDependencyInfo before{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = shown, .pMemoryBarriers = &memory,
                                   .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &target};
@@ -523,7 +604,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     }
     // The bars are cleared; a buffer that fills the window overwrites every pixel.
     const bool covers = shown && area.extent.width == extent.width && area.extent.height == extent.height;
-    const VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = views[index],
+    const VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst_view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = covers ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.color = {{0, 0, 0, 1}}}};
     const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, extent},
@@ -554,13 +635,52 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
         ImGui::Core::Render(frame.cmd, queue);
     }
     vkCmdEndRendering(frame.cmd);
-    const VkImageMemoryBarrier2 present_barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .image = images[index],
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    const VkDependencyInfo after{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &present_barrier};
-    vkCmdPipelineBarrier2(frame.cmd, &after);
+    const bool cap_screen = LiveFrame::Wanted(LiveFrame::kScreen);
+    bool do_screen_copy = false;
+    u32 screen_texel = 4;
+    if (cap_screen) {
+        screen_texel = format.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
+        if ((offscreen || swapchain_can_copy) && EnsureScreenStage(VkDeviceSize(extent.width) * extent.height * screen_texel)) {
+            do_screen_copy = true;
+            const VkImageMemoryBarrier2 to_src{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .image = dst_image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo dep_src{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_src};
+            vkCmdPipelineBarrier2(frame.cmd, &dep_src);
+            const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {extent.width, extent.height, 1}};
+            vkCmdCopyImageToBuffer(frame.cmd, dst_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, screen_stage.buf, 1, &region);
+            const VkImageMemoryBarrier2 to_present{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_NONE, .dstAccessMask = VK_ACCESS_2_NONE,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .image = dst_image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo dep_present{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present};
+            if (!offscreen) vkCmdPipelineBarrier2(frame.cmd, &dep_present);
+        } else {
+            LiveFrame::Screen(0, 0, 0, 0, nullptr);
+        }
+    }
+    if (!do_screen_copy && !offscreen) {
+        const VkImageMemoryBarrier2 present_barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .image = images[index],
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        const VkDependencyInfo after{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &present_barrier};
+        vkCmdPipelineBarrier2(frame.cmd, &after);
+    }
     vkEndCommandBuffer(frame.cmd);
+    if (offscreen) {
+        const VkSubmitInfo alone{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &frame.cmd};
+        {
+            std::scoped_lock lock(Vulkan::QueueMutex());
+            Check(vkQueueSubmit(queue, 1, &alone, frame.fence), "Submit screen capture");
+        }
+        vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+        if (do_screen_copy) LiveFrame::Screen(extent.width, extent.height, u32(format.format), screen_texel, screen_stage.ptr);
+        return;
+    }
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &frame.acquired, .pWaitDstStageMask = &wait_stage, .commandBufferCount = 1,
@@ -571,6 +691,10 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = Vulkan::Get().present_wait ? &identity : nullptr, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
     const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, latch, Vulkan::QueueMutex());
+    if (do_screen_copy && screen_stage.ptr) {
+        vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+        LiveFrame::Screen(extent.width, extent.height, u32(format.format), screen_texel, screen_stage.ptr);
+    }
     GpuThread::RecordPresent(t_start, t_acquired);
     if (presented == VK_SUBOPTIMAL_KHR || Remake(presented)) CreateSwapchain();
     else Check(presented, "Present");
@@ -788,9 +912,9 @@ void Run(const std::stop_token& token) {
         u64 guest_frame{};
         {
             std::unique_lock lock(flip_mutex);
-            flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return flipped; });
+            flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return flipped || LiveFrame::Wanted(LiveFrame::kScreen); });
             if (std::exchange(flipped, false)) latch = flip_time, guest_frame = flipped_frame;
-            else if (!ImGui::Core::MustKeepDrawing()) continue;
+            else if (!ImGui::Core::MustKeepDrawing() && !LiveFrame::Wanted(LiveFrame::kScreen)) continue;
             address = display; bgra = display_bgra;
         }
         if (GpuThread::CinematicActive()) {

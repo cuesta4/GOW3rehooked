@@ -1,0 +1,175 @@
+---
+name: gowscope
+description: One CLI for investigating the God of War III port (gow3.exe) instead of Ghidra/ReClass/debuggers — decompiled C by VA/name/symbol, xrefs, grep, symbol table; live state, JS eval inside the game, annotated memory dumps, live disassembly, function hooks with full SysV registers including xmm that can change arguments and returns, registers at any instruction (inline probe or hardware trap), hardware watchpoints (who writes an address), the port's patches listed and toggled live, parallel memory search, snapshots and diffs, hot-reloaded capture scripts. Use it first for any gameplay/engine question before adding instrumentation to the port or rebuilding.
+---
+
+# gowscope
+
+`gowscope` is on PATH (`py -3.14 -m pip install -e tools/gowscope`; Frida needs a GIL Python, `find` uses 3.14t). Live commands go through
+a background daemon that keeps one Frida session open (~0.3 s per command; it starts itself and restarts when its
+code changes). Output: JSON lines (text for `fn`, `xref`, `grep`, `disasm`); errors are JSON on stderr. Exit codes:
+**0** ok, **1** error, **2** gow3.exe not running.
+
+## Addresses
+
+- A number in `0x01000000..0x02B48000` is an **EBOOT (Ghidra) VA** (`FUN_0112bce0` → `0x0112bce0`); the per-run delta
+  is applied for you. Any other number is a live address. Anything else is JS evaluated in the game:
+  `'G.mainActor().add(0x3f08)'`, `'va(0x0144c098).readPointer()'`.
+- Names come from `symbols.tsv` first (`gowscope sym VA NAME NOTE` adds one; commit it with the fix), then from the
+  decompiled function containing the VA (`FUN_x+0xoff`).
+
+## Static (no game needed)
+
+```
+gowscope fn 0x0112bf25            # decompiled C of the function containing a VA (or FUN_ name, symbol, substring)
+gowscope xref ChargedPressUpdate  # functions mentioning it: callers, installers, users of a DAT_ (VA, FUN_, DAT_, symbol)
+gowscope grep 'SCR_\w+Press' --max 20
+gowscope sym                      # list; `sym VA` shows; `sym VA NAME note...` sets; `sym VA --rm`
+```
+
+`research/gow3.c` is the EBOOT export. The scope falls back to `research/all_decompiled.c` for older checkouts.
+Use `--module libc` or `--module libSceFios2` with `fn`, `xref` and `grep` to inspect libraries. `symbols.tsv` supplies EBOOT names.
+
+## Live
+
+```
+gowscope state                                   # frame, dt, delta, Kratos actor, position, move name, move frames, buttons
+gowscope eval 'G.dt() * 60'                      # expression...
+gowscope eval 'const a = G.mainActor(); return {pos: G.position(a), x: (G.buttons(a) >> 6) & 1}'   # ...or body
+gowscope read 'G.mainActor()' 0x100              # per qword: hex, u32 x2, f32 x2, pointer + what it points to
+gowscope disasm 0x0112bf1c 20                    # live code; call/jmp targets and rip-relative operands named
+gowscope trace 0x0117b6d0 --leave 'step=retf' --leave 'dt=G.dt()' --max 20
+gowscope trace 0x01073180 --caller 0x01141da8 --enter 'a0=args[0]' --leave 'ret=ret' --max 5
+gowscope trace 0x0117b6d0 --do-leave 'c.retf = 0' --max 100   # change the call: args (c.setArg/setF) or the return
+gowscope probe 0x0117b71b --field 'x0=r.f(0)' --field 'rax=r.rax.toInt32()' --field 'zf=r.zf'   # mid-function registers
+gowscope probe 0x0117b71b --do 'r.setF(0, 2.0)' --max 50   # ...and change them (inline probe only)
+gowscope probe 0x0117b71b --hw --field 'x0=r.f(0)'        # same reading without touching code (debug-register trap)
+gowscope probe 0x0117b71b --dry                  # what the inline probe would move and write, changing nothing
+gowscope watch 0x02a780a4 4 --seconds 2          # hardware watchpoint: instructions that write it (--rw: also read)
+gowscope patch list --kind detour                # the port's applied patches, with their live state
+gowscope patch off '#13'; gowscope patch on '#13'   # A/B a port fix live (writes the game's / the port's bytes)
+gowscope frame screen [--out shot.png]              # capture presented swapchain PNG (no freeze required)
+gowscope frame freeze; gowscope frame step 1; gowscope frame thaw
+gowscope frame capture --screen --targets --textures --stop 120
+gowscope frame pick 0.10:0.85:0.15:0.08 --textures --buffers --writers 0.5
+gowscope frame draw 42 --buffers --writers 0.5      # inspect draw #42 from latest capture
+gowscope boom on --race --stream --delay 200        # arm live bone/stream/race detector (optional GPU delay us)
+gowscope boom watch --seconds 30                    # wait for bone anomaly / guard fault (auto-freezes frame)
+gowscope boom list --max 20; gowscope boom off      # inspect incident ring / disarm cleanly
+gowscope boom explain 1075                          # one incident: what changed, guard state, readers, writers, verdict, fix
+gowscope find u32 0x74698b11 --max 5             # u32|u64|f32|str|bytes; --all adds read-only/image memory
+gowscope snap 'G.mainActor()' 0x6000 before      # later: snap ... after; then
+gowscope diff before after --as f32              # offsets that changed, with both values
+gowscope run tools\gowscope\scripts\kick.js      # long capture, reloads on save, rows -> tools\local\gowscope\out\*.csv
+gowscope daemon status|stop
+```
+
+**trace** hooks a function's entry and exit with a generated thunk that captures the full SysV state, xmm included.
+Field expressions see: `args[i]` (rdi, rsi, rdx, rcx, r8, r9 as pointers; `.toInt32()`, `.readFloat()`...),
+`f(i)` (float lane 0 of xmm*i* on entry), `ret` (rax) and `retf` (xmm0 float) on leave, `actor` (Kratos), `c`
+(context: `c.v(i)` 4 lanes, `c.d(i)` double, `c.retv`, `c.caller`), plus the whole library. `--enter` fields are read
+before the call, `--leave` after. Keep `--max`/`--seconds` bounded: some functions run 40 000 times a second.
+
+Detoured functions (the port replaces them with `jmp [rip]; dq target`) are hooked through that pointer: `trace`/`hookx`
+see and change the **port's** version; `patch off` first to observe the game's own code.
+
+**Registers in the middle of a function** (`probe`) — two mechanisms, same `r` accessors (`r.rax`..`r.r15`, `r.rip`,
+`r.f(i)`/`r.d(i)`/`r.v(i)` for xmm0-15, `r.flags`, `r.zf/cf/sf/of`, plus `r.thread`, `r.frame` for `--hw`):
+
+| | inline probe (default) | `--hw` debug-register trap |
+|---|---|---|
+| how | moves the ≥5 bytes at ADDR to a stub in the port's probe arena and jumps there | arms a debug register on every thread; the port's handler copies the registers into a ring |
+| cost per hit | a call into JS (~µs) | an exception (~µs) plus JS reading the ring every 20 ms |
+| change registers | yes (`--do 'r.setF(0, 2)'`, `r.rax = …`; not rsp/rip) | no (snapshot) |
+| limits | refuses a range holding a call/jmp/ret or targeted by a jump of the function, and detoured functions; `--dry` shows the plan | 3 slots (0 is `watch`'s); threads are re-armed every 250 ms |
+| changes game code | yes, restored on exit | never |
+
+Use `--hw` first to look (it cannot break code); the inline probe to change values or for very hot code.
+
+**watch** arms debug register 0 the same way; `writers` lists each writing instruction (`insn`, a `rep movs/stos`
+included) with its `callers` (return addresses found on the stack at the hit, nearest first: who called the memcpy),
+its count and the values (frame, thread, u32, f32). One instruction reached from different callers is listed once per
+caller chain. Addresses in the game's other modules print as `libc!memcpy+0x3b` (the port's `gow3_modules` table and
+`research/libc.c`, `research/libSceFios2.c`; read one with `gowscope fn 0x0102fed0 --module libc`: VA = 0x01000000 + offset). `frame pick/draw --writers` use the same records; while frozen the game writes nothing (the note says so): thaw first, the capture keeps the addresses.
+
+**Safety** (both crashes of the first version came from what a tool left behind): the exception handler that serves
+traps belongs to the port for the whole run, and a trap nobody owns is disarmed where it fires instead of ending the
+process; hookx thunks and probe stubs are never freed and skip their JS call once the script is gone; the game's code
+only receives finished bytes, hot-patched (`jmp $` first, the tail, then the head); the daemon detaches cleanly when it
+stops or restarts. `probe`, `watch` and `patch` need a build with `src/debug/live_debug.cpp` and the `gow3_patches`
+export.
+
+**find** runs on free-threaded Python (3.14t) from outside the game, 12 threads, **resident pages only** (a page never
+touched is zero and is not read, so the scan does not grow the game's memory). ~1.5 GB/s.
+
+## Rules
+
+1. Guest code uses the **SysV ABI**. Never use Frida's `args` from `Interceptor.attach` (those are Win64); use
+   `trace`/`hookx` (or `sysv(this.context)` in `hook`).
+2. A `patch off` and a `hookx` on the same function do not mix: `patch` refuses a function whose bytes something else
+   changed (`state: changed`).
+3. Two `gow3.exe` running at once is refused; close one or set `GOWSCOPE_PID`.
+4. `find --all` and huge `read`s are fine; scanning inside the game (`Memory.scanSync` over all ranges) is not: it
+   reads untouched pages and inflates the game's working set by gigabytes.
+5. When an investigation names a function or field, add it to `symbols.tsv` (`gowscope sym`) so later output is readable.
+
+## Library (in eval, trace fields and scripts)
+
+| | |
+|---|---|
+| `va(x)`, `toVa(p)`, `A(x)` | EBOOT VA ↔ live pointer; `A` applies the address rule |
+| `G.frame()`, `G.dt()` | frame counter `[02A780A4]` (written by `FUN_011f09f0+0x12`), frame delta `[013CDCA0]` |
+| `G.mainActor()`, `G.position(a)` | Kratos `[[0144C098]+0x18]`, `a+0xA0` |
+| `G.move(a)`, `nameOf(h)`, `G.moveFrames(a)` | active move `[a+0x3F08]` (hash at `+0xC`, names from `R_HERO00.WAD`), frames in it `a+0x50F8` |
+| `G.buttons(a)` | PS3-style mask the move scripts read, `[[[a+0x238]+0x10]+8]+0x94`: X `0x40`, square `0x80`, triangle `0x10`, circle `0x20` |
+| `where(x)`, `describe(p)`, `hex(x)`, `plain(v)` | symbol+offset, what a pointer points to, formatting |
+| `hook(va, {onEnter(args), onLeave(ret)}, {caller})` | light Interceptor hook (no xmm; goes through hookx on detours) |
+| `hookx(va, {onEnter(c), onLeave(c)}, {caller})` | full-context hook (what `trace` uses); `c.setArg/setF`, `c.ret=`, `c.retf=` change the call |
+| `emit(stream, row)`, `log(...)` | `run` scripts: CSV rows and console lines |
+| `probe(va, r => …, {dry})`, `bp(va, r => …, slot)` | mid-function registers (inline / debug-register trap) |
+| `T.read`, `T.disasm`, `T.watch`, `T.patches`, `T.patch` | what the CLI commands call |
+
+## External reads (Python 3.14t)
+
+```python
+import sys; sys.path.insert(0, r'tools\gowscope')  # from the repository root
+from memory import Game
+g = Game(wait=False); a = g.main_actor()
+print(g.frame(), g.move_name(a), hex(g.buttons(a)), g.f32(0x013CDCA0))
+```
+
+For polling from threads without touching the game. Prefer `trace`/`watch` for what happens on a given frame:
+polling sees each frame several times and misses single-frame events.
+
+## Workflow
+
+1. `state`: is the game where the bug is?
+2. Locate the logic: `grep` the feature's strings/constants, `fn` the hits, `xref` to callers/installers.
+3. Observe it: `trace` the deciding function while the user reproduces; `watch` the field that goes wrong;
+   `snap`/`diff` good vs bad; `disasm` around a call site.
+4. Name what you learned (`sym`), fix in `src/patches/hooks.cpp`, then `trace` again to validate.
+
+## Boom incidents and crashes
+
+Every incident carries what it takes to judge it: **what changed, who wrote it, who reads it**, and `explain` adds
+`verdict` and `fix` (the first incident of each finding is explained by `watch` itself; `--writers 0` skips the watch).
+
+| reason | the port records | explain adds |
+|---|---|---|
+| `post-write` (changed between Submit and the copy) | `diff`: runs, bytes before/after, guarded vs unguarded edge bytes, guard state at the copy (`guard-lost`), audited draws reading the changed bytes | writers of the runs, cause, verdict |
+| `stale-read`, previous half changed after staging | `diff` against the bytes as staged, readers among this frame's draws (they read the stale mirror) | writers, verdict (*real race* when read) |
+| `stale-read`, draw reads resting/unmapped memory | the draw, its vs and range | verdict |
+| `guard-fault` (game wrote a submitted arena) | writing instruction and callers, the block and its allocator, `guard.readers` | verdict |
+| `bad-bone`, `bone-jump`, `velocity-split` | palette, bone, matrix, draw and vs | writers of the bone matrix, screen when frozen |
+
+Verdicts: *false positive for rendering* (no audited draw reads the bytes: either version gives the same picture),
+*port write* (only gow3.exe writes them), *real race* (draws read bytes rewritten after Submit, or a stale mirror),
+*heuristic: needs the picture* (bones). The audit covers the V# and bone buffers of the first `--max-draws` draws.
+The auto-freeze fires once; `watch` with `--max` above 1 explains the frozen incident (screen in `explain.screen`),
+thaws and keeps collecting. `boom on` / `watch --rearm` arm the freeze again. `--delay US` (up to 50 000) holds the
+renderer's copy back each frame to widen the race windows.
+
+The port writes `_rehooked_\crash-<time>.dmp` (and a `Crash (...)` line in gow3.log) when it dies of an error,
+including the silent paths (abort/terminate from the renderer's ASSERT). Read it with
+`cdb -z <dmp> -c ".ecxr; kc 30; q"` (cdb.exe: Windows SDK or EWDK, `Windows Kits\10\Debuggers\x64`); names
+past the exports need the build's PDB. `gow3_debug_crash(1|2|3)` ends the game on purpose to check this.

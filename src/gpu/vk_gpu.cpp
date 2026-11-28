@@ -351,7 +351,11 @@ Renderer::~Renderer() {
             vkDestroySemaphore(d->dev, d->bound_sem, nullptr);
     }
     if (d->copy_pool) vkDestroyCommandPool(d->dev, d->copy_pool, nullptr);
-    for (auto* b : {&d->probe_buf, &d->vertex_probe, &d->index_probe}) d->FreeBuffer(*b);
+    for (auto* b : {&d->probe_buf, &d->vertex_probe, &d->index_probe, &d->probe_scratch}) d->FreeBuffer(*b);
+    for (auto& b : d->probe_old_bufs) d->FreeBuffer(b);
+    d->probe_old_bufs.clear();
+    if (d->probe_hash_cs && d->DestroyShader) d->DestroyShader(d->dev, d->probe_hash_cs, nullptr);
+    if (d->probe_hash_pl) vkDestroyPipeline(d->dev, d->probe_hash_pl, nullptr);
     if (d->index_probe_vs && d->DestroyShader) d->DestroyShader(d->dev, d->index_probe_vs, nullptr);
     if (d->index_probe_mod) vkDestroyShaderModule(d->dev, d->index_probe_mod, nullptr);
     for (auto& [k, p] : d->index_probe_pls)
@@ -458,14 +462,15 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         stats.trace_lines.push_back(std::format("op {:x} prim {:x} n {} mode {} cb0 {:x} pitch {:x} slice {:x} view {:x} info {:x} attr {:x} col_fmt {:x} "
                                           "mask {:x} z {:x} zinfo {:x} zsize {:x} dc {:x} vte {:x} vp {} {} {} {} {} {} scr {:x} {:x} gen {:x} {:x} "
                                           "vps {:x} {:x} win {:x} {:x} {:x} clip {:x} su {:x} sinfo {:x} sctl {:x} sref {:x} {:x} rc {:x} blend {:x} "
-                                          "bc {} {} {} {} a2m {:x} vs {:x} ps {:x}",
+                                          "bc {} {} {} {} a2m {:x} vs {:x} ps {:x} pm4 {:x}",
                                           op, prim, op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2], mode, ctx[0x318], ctx[0x319], ctx[0x31A], ctx[0x31B],
                                           ctx[0x31C], ctx[0x31D], ctx[0x1C5], ctx[0x08E], ctx[0x014], ctx[0x010], ctx[0x016], depth_control, ctx[0x206],
                                           F(ctx[0x10F]), F(ctx[0x110]), F(ctx[0x111]), F(ctx[0x112]), F(ctx[0x113]), F(ctx[0x114]), ctx[0x00C], ctx[0x00D],
                                           ctx[0x090], ctx[0x091], ctx[0x094], ctx[0x095], ctx[0x080], ctx[0x081], ctx[0x082], ctx[0x204], ctx[0x205],
                                           ctx[0x011], ctx[0x10B], ctx[0x10C], ctx[0x10D], ctx[0x000], ctx[0x1E0], F(ctx[0x105]), F(ctx[0x106]),
                                           F(ctx[0x107]), F(ctx[0x108]), ctx[0x2DC],
-                                          (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, (u64)(sh[0x08] | (u64)sh[0x09] << 32) << 8));
+                                          (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, (u64)(sh[0x08] | (u64)sh[0x09] << 32) << 8,
+                                          (u64)(uintptr_t)(b - 1)));
     if (draw_seq++ > stats.stop) return;
     draw_vs_addr = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
     draw_ps_addr = (u64)(sh[0x08] | (u64)sh[0x09] << 32) << 8;
@@ -738,7 +743,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         return;
     }
     // Only full, unconditional SDK clears. Zero and one survive the half-float export exactly on every driver.
-    const bool native_clear = clear_vs && ps && mode == 1 && color[0] && color[0]->w == rw && color[0]->h == rh &&
+    const bool native_clear = !stats.trace && clear_vs && ps && mode == 1 && color[0] && color[0]->w == rw && color[0]->h == rh &&
                               (target_mask & 15) == 15 && (col_format & 15) == 4 &&
                               (ColorFormat(info0) == VK_FORMAT_R8G8B8A8_UNORM || ColorFormat(info0) == VK_FORMAT_R8G8B8A8_SRGB) &&
                               std::none_of(color + 1, color + 8, [](const Target* t) { return t != nullptr; }) && !(bc0 >> 30 & 1) &&
@@ -830,7 +835,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         return (u32)at;
     };
     if (stats.trace && vertex_probe.buf) {  // the probe programs write it in every traced draw: the last one shared past the end
-        const u64 at = vertex_probe.addr + std::min<u64>(probes.size(), kProbes - 1) * kVertexProbe;
+        const u64 at = vertex_probe.addr + std::min<u64>(stat_count, kProbes - 1) * kVertexProbe;
         vs_table.push_back((u32)at), vs_table.push_back((u32)(at >> 32));
     } else if (boom_on) {  // this draw's exploded-vertex record (the last one shared past the end)
         const u32 k = std::min(boom_next.fetch_add(1, std::memory_order_relaxed), kBoomDraws - 1);
@@ -1084,9 +1089,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     // Pipeline statistics of every traced draw; samples passed and the texel (which ends the pass) only outside the frame's own
     // occlusion queries: one at a time, begun and ended in one pass.
-    const bool probe = stats.trace && probes.size() < kProbes, probe_px = probe && !query_open && query_on == ~0u;
-    if (probe) vkCmdBeginQuery(cmd, q_stat, (u32)probes.size(), 0);
-    if (probe_px) vkCmdBeginQuery(cmd, q_occ, (u32)probes.size(), VK_QUERY_CONTROL_PRECISE_BIT);
+    const bool probe = stats.trace && probes.size() < kProbes && stat_count < kProbes, probe_px = probe && !query_open && query_on == ~0u;
+    const u32 si = probe ? stat_count++ : ~0u;
+    if (probe) vkCmdBeginQuery(cmd, q_stat, si, 0);
+    if (probe_px) vkCmdBeginQuery(cmd, q_occ, si, VK_QUERY_CONTROL_PRECISE_BIT);
     u32 prof_draw = ~0u;
     if (prof >= 2) {
         std::string ch;
@@ -1128,10 +1134,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const int px1 = std::min((int)(sc.offset.x + sc.extent.width), (int)std::max(vp.x, vp.x + vp.width));
     const int py1 = std::min((int)(sc.offset.y + sc.extent.height), (int)std::max(vp.y, vp.y + vp.height));
     const VkRect2D area = px1 > px0 && py1 > py0 ? VkRect2D{{px0, py0}, {(u32)(px1 - px0), (u32)(py1 - py0)}} : sc;
-    if (probe_px) vkCmdEndQuery(cmd, q_occ, (u32)probes.size());
-    if (probe) vkCmdEndQuery(cmd, q_stat, (u32)probes.size());
-    if (probe_px) ProbeColor(probe_target, area);
-    else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false});
+    if (probe_px) vkCmdEndQuery(cmd, q_occ, si);
+    if (probe) vkCmdEndQuery(cmd, q_stat, si);
+    if (probe_px) ProbeColor(probe_target, area, si, true);
+    else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false, si});
     if (blend_mode) EndRendering();
     for (u32 k = 0; k < color_count; ++k)  // the blend memo holds this draw's masks up to color_count only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
@@ -1143,7 +1149,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
 // one write-back barrier pair.
 void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     const u64 addr = (u64)(sh[0x20C] | (u64)sh[0x20D] << 32) << 8;
-    if (stats.trace) stats.trace_lines.push_back(std::format("dispatch {} {} {} threads {} {} {} cs {:x}", b[0], b[1], b[2], sh[0x207], sh[0x208], sh[0x209], addr));
+    if (stats.trace)
+        stats.trace_lines.push_back(std::format("dispatch {} {} {} threads {} {} {} cs {:x} pm4 {:x}", b[0], b[1], b[2], sh[0x207], sh[0x208], sh[0x209],
+                                                addr, (u64)(uintptr_t)(b - 1)));
     if (draw_seq++ > stats.stop) return;
     draw_rts.clear(), reads.clear(), twins.clear();
     if (!Identify(Gcn::Stage::Compute, addr, &sh[0x240], cpu, sh[0x212], sh[0x213], false, prep))
@@ -1205,6 +1213,21 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     vkCmdDispatch(cmd, b[0], b[1], b[2]);
     if (stored) Barrier(cmd);
     if (!twins.empty()) twin_copies(true);
+    if (stats.trace && stats.probe_rect_enable && probes.size() < kProbes) {
+        const Target* rt = !twins.empty() ? twins.front() : nullptr;
+        if (!rt) {
+            for (auto [img, store] : draw_rts) {
+                if (!store) continue;
+                for (const auto& [k, t] : targets)
+                    if (t.t.img == img && !t.depth) { rt = &t; break; }
+                if (rt) break;
+            }
+        }
+        if (rt) {
+            stats.trace_lines.back() += std::format(" rt {:x}", rt->base);
+            ProbeColor(rt, VkRect2D{{0, 0}, {rt->w, rt->h}}, ~0u, false);
+        }
+    }
     pend_stores.insert(pend_stores.end(), stores.begin(), stores.end()), stores.clear();
     pend_reads.insert(pend_reads.end(), reads.begin(), reads.end());
     disp_pending = true;
@@ -1401,16 +1424,18 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     // overflowed used: Rage of Sparta's grab passes overflowed the storage array every ~50 frames, and age 1 re-uploaded
     // the ~240 textures used every few frames at once). Their images go later (Reap). Under memory pressure, textures unused
     // for a few frames go now: a failed allocation skips its texture, upload or copy (stale or garbage images).
-    if (const u32 pressed = r.PressureAge(); r.frame % 64 == 0 || r.evict_soon || pressed)
-        Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] {
-            if (!r.evict_soon) return r.EvictTextures(pressed ? pressed : 64);
-            const u32 cap = r.evict_binding >= kStorageBinding ? kStorage : kTextures;
-            if (r.free_elements[r.evict_binding].size() < cap / 8)
-                for (u32 age : {16u, 4u, 1u})
-                    if (r.EvictTextures(age), r.free_elements[r.evict_binding].size() >= cap / 8) break;
-            if (pressed) r.EvictTextures(pressed);
-        }), r.evict_soon = false;
-    if (r.frame % (r.Pressed() ? 32 : 128) == 0) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.CompactImageBlocks(); });
+    if (!r.stats.replay) {
+        if (const u32 pressed = r.PressureAge(); r.frame % 64 == 0 || r.evict_soon || pressed)
+            Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] {
+                if (!r.evict_soon) return r.EvictTextures(pressed ? pressed : 64);
+                const u32 cap = r.evict_binding >= kStorageBinding ? kStorage : kTextures;
+                if (r.free_elements[r.evict_binding].size() < cap / 8)
+                    for (u32 age : {16u, 4u, 1u})
+                        if (r.EvictTextures(age), r.free_elements[r.evict_binding].size() >= cap / 8) break;
+                if (pressed) r.EvictTextures(pressed);
+            }), r.evict_soon = false;
+        if (r.frame % (r.Pressed() ? 32 : 128) == 0) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.CompactImageBlocks(); });
+    }
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
     if (r.stats.trace) r.BeginTraceProbes();
     // Guest ranges the CPU wrote since the last frame, and the last frame's GPU writes: textures over them are uploaded again.
@@ -1461,6 +1486,8 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     const auto temp_setup = DiagNow();
     const Impl::Pos end{chain.size(), 0};
     std::chrono::steady_clock::time_point temp_walked{}, temp_recorded{};
+    const auto saved_regs = r.stats.replay ? std::make_unique<Impl::Regs>() : nullptr;
+    if (saved_regs) Impl::SaveRegs(*saved_regs);
     if (r.threads.empty() || r.stats.trace || r.prof) {  // serial: everything in the primary
         vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
@@ -1651,6 +1678,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         for (auto& b : r.blocks)
             for (const auto& w : b.writes) r.PushGpuWrite(w);
     }
+    if (saved_regs) Impl::LoadRegs(*saved_regs);
     r.FlushLinearSyncs();
     for (auto& [op, u] : unhandled)  // once per opcode (first frame that has it)
         if (const std::string tag = std::format("PM4 op {:#x} ", op);
@@ -1685,7 +1713,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     }
     if (staged) staged();
     temp_ts(r.primary, 4);
-    const u64 rb_total = r.RecordReadback(bi);
+    const u64 rb_total = r.stats.replay ? 0 : r.RecordReadback(bi);
     const bool rb_async = r.rbq && rb_total;
     if (r.prof) vkCmdWriteTimestamp2(r.primary, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, r.prof_pool, r.prof_base + 2);
     temp_ts(r.primary, 5), r.TempCheck(r.primary, 7, 0);
@@ -1841,10 +1869,11 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (r.stats.trace) r.Retire();  // probes below, and the dump reads the targets
     // This frame's query blocks get the last retired frame's counts, in order: the CPU reads them two frames later, past
     // the label after this Submit (this frame's own counts arrive only with the next one, after that read may have run).
-    for (size_t k = 0; r.readback && k < std::min(r.query_blocks.size(), r.query_counts.size()); ++k) {
-        const u64 block[16]{0, r.query_counts[k]};  // 8 {begin, end} pairs: one count
-        r.readback(r.query_blocks[k], block, sizeof(block));
-    }
+    if (!r.stats.replay)
+        for (size_t k = 0; r.readback && k < std::min(r.query_blocks.size(), r.query_counts.size()); ++k) {
+            const u64 block[16]{0, r.query_counts[k]};  // 8 {begin, end} pairs: one count
+            r.readback(r.query_blocks[k], block, sizeof(block));
+        }
     if (!r.probes.empty() || !r.index_probes.empty()) r.CollectTraceProbes();
     GOW3_DIAG {
         std::scoped_lock lock(r.note_lock);
@@ -1936,12 +1965,16 @@ void Renderer::Impl::BoomUser(const u32* user, const CpuRead& cpu) {
 
 void Renderer::Impl::BeginTraceProbes() {
     Retire();
+    for (auto& b : probe_old_bufs) FreeBuffer(b);
+    probe_old_bufs.clear();
+    for (auto& img : probe_old_imgs) FreeImage(img);
+    probe_old_imgs.clear();
     if (!q_stat) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_PIPELINE_STATISTICS, kProbes, kStats};
         vkCreateQueryPool(dev, &qi, nullptr, &q_stat);
         qi.queryType = VK_QUERY_TYPE_OCCLUSION, qi.pipelineStatistics = 0;
         vkCreateQueryPool(dev, &qi, nullptr, &q_occ);
-        probe_buf = MakeBuffer(kProbes * kProbeBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        probe_buf = MakeBuffer(kProbes * kProbeBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         vertex_probe = MakeBuffer(kProbes * kVertexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         // TEMP index probe: the record's address comes in the first push constant (the mirror's, in a guest program).
         index_probe = MakeBuffer(kProbes * kIndexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
@@ -1968,18 +2001,126 @@ void main() {
     }
     if (index_probe.ptr)
         for (u32* p = (u32*)index_probe.ptr, *end = p + kProbes * kIndexProbe / 4; p < end; p += 3) p[0] = 0, p[1] = ~0u, p[2] = 0;
-    index_probes.clear(), traced_tex.clear();
+    probes.clear(), stat_count = 0, index_probes.clear(), traced_tex.clear();
     if (vertex_probe.ptr) std::memset(vertex_probe.ptr, 0, kProbes * kVertexProbe);
     vkResetQueryPool(dev, q_stat, 0, kProbes), vkResetQueryPool(dev, q_occ, 0, kProbes);
 }
 
-// After a traced draw: one texel of `t` (multisampled targets resolved) into the probe buffer: the scissor centre, or with
-// GOW3_PROBE_XY=<x>:<y> (fractions of the target) the 16x16 texels from there, hashed: the draws that write that spot.
-void Renderer::Impl::ProbeColor(const Target* t, const VkRect2D& sc) {
+void Renderer::Impl::EnsureProbeHash() {
+    if (probe_hash_cs || probe_hash_pl) return;
+    std::string err;
+    const auto spirv = compiler.Spirv(R"(#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar) readonly buffer Src { uint w[]; };
+layout(buffer_reference, scalar) buffer Dst { uint h[]; };
+layout(push_constant, scalar) uniform PC { Src src; Dst dst; uint bytes; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint nwords = (bytes + 3u) >> 2u;
+    if (i >= nwords) return;
+    uint v = src.w[i];
+    if (i + 1u == nwords && (bytes & 3u) != 0u) v &= (1u << ((bytes & 3u) * 8u)) - 1u;
+    uint m = (v ^ (i * 0x9e3779b1u + 0x85ebca6bu)) * 0x85ebca6bu;
+    m ^= m >> 13u;
+    m *= 0xc2b2ae35u;
+    atomicXor(dst.h[0], m);
+    atomicAdd(dst.h[1], m ^ (v * 0x27d4eb2du));
+    if (i == 0u) dst.h[2] = v;
+}
+)", shaderc_compute_shader, err);
+    if (spirv.empty()) return Report("Probe hash shader: " + err.substr(0, 300));
+    if (caps.path == ShaderPath::Objects) probe_hash_cs = Create(spirv, VK_SHADER_STAGE_COMPUTE_BIT, 0);
+    else probe_hash_pl = CreateComputePipeline(spirv);
+}
+
+// After a traced draw/dispatch: one texel of `t` (multisampled targets resolved) into the probe buffer: the scissor centre,
+// GOW3_PROBE_XY=<x>:<y> (16x16), or stats.probe_rect (<=16x16 direct or GPU-hashed arbitrary rect) for draws that touch it.
+void Renderer::Impl::ProbeColor(const Target* t, const VkRect2D& sc, u32 stat_idx, bool px) {
     const u64 at_buf = probes.size() * kProbeBytes;
-    probes.push_back({stats.trace_lines.size() - 1, t && sc.extent.width && sc.extent.height ? std::min(16u, TexelBytes(t->fmt)) : 0});
+    probes.push_back({stats.trace_lines.size() - 1, t && sc.extent.width && sc.extent.height ? std::min(16u, TexelBytes(t->fmt)) : 0, 0, px, stat_idx});
     if (!probes.back().bytes || !probe_buf.buf) return;
     EndRendering();
+    if (stat_idx == ~0u) Barrier(cmd);
+    auto resolve_copy = [&](std::map<VkFormat, Tex>& cache, VkExtent2D alloc_ext, VkOffset3D at, VkExtent3D ext, VkBuffer dst_buf, u64 dst_off) -> bool {
+        VkImage src = t->t.img;
+        VkOffset3D from = at;
+        if (t->samples > 1) {
+            Tex& one = cache[t->fmt];
+            if (!one.img) {
+                one = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, t->fmt, alloc_ext.width, alloc_ext.height, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+                if (!one.img) return false;
+                ToGeneral(cmd, one.img, VK_IMAGE_ASPECT_COLOR_BIT);
+            }
+            const VkImageResolve rs{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, at, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, ext};
+            vkCmdResolveImage(cmd, t->t.img, VK_IMAGE_LAYOUT_GENERAL, one.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
+            Barrier(cmd);
+            src = one.img, from = {};
+        }
+        const VkBufferImageCopy bc{dst_off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, from, ext};
+        vkCmdCopyImageToBuffer(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst_buf, 1, &bc);
+        return true;
+    };
+    if (stats.probe_rect_enable) {
+        const int rx0 = std::clamp(int(stats.probe_rect[0] * float(t->w)), 0, int(t->w) - 1);
+        const int ry0 = std::clamp(int(stats.probe_rect[1] * float(t->h)), 0, int(t->h) - 1);
+        const u32 rw = std::clamp(u32(std::ceil(stats.probe_rect[2] * float(t->w))), 1u, t->w - u32(rx0));
+        const u32 rh = std::clamp(u32(std::ceil(stats.probe_rect[3] * float(t->h))), 1u, t->h - u32(ry0));
+        if (sc.offset.x + int(sc.extent.width) <= rx0 || rx0 + int(rw) <= sc.offset.x ||
+            sc.offset.y + int(sc.extent.height) <= ry0 || ry0 + int(rh) <= sc.offset.y) {
+            probes.back().bytes = 0;
+            return;
+        }
+        if (rw <= 16 && rh <= 16) {
+            probes.back().rect = rw * rh * probes.back().bytes;
+            if (!resolve_copy(probe_img, {16, 16}, {rx0, ry0, 0}, {rw, rh, 1}, probe_buf.buf, at_buf)) {
+                probes.back().bytes = 0, probes.back().rect = 0;
+                return;
+            }
+            Barrier(cmd);
+            return;
+        }
+        EnsureProbeHash();
+        if (!probe_hash_cs && !probe_hash_pl) {
+            probes.back().bytes = 0;
+            return;
+        }
+        const u64 need = u64(rw) * rh * 16;
+        if (probe_scratch.size < need) {
+            if (probe_scratch.buf) probe_old_bufs.push_back(probe_scratch);
+            probe_scratch = MakeBuffer(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, "probe_scratch");
+            if (!probe_scratch.buf) {
+                probes.back().bytes = 0;
+                return;
+            }
+        }
+        if (t->samples > 1 && (rw > probe_resolve_ext.width || rh > probe_resolve_ext.height)) {
+            for (auto& [f, img] : probe_resolve) probe_old_imgs.push_back(img);
+            probe_resolve.clear();
+            probe_resolve_ext = {std::max(rw, probe_resolve_ext.width), std::max(rh, probe_resolve_ext.height)};
+        }
+        if (!resolve_copy(probe_resolve, probe_resolve_ext, {rx0, ry0, 0}, {rw, rh, 1}, probe_scratch.buf, 0)) {
+            probes.back().bytes = 0;
+            return;
+        }
+        vkCmdFillBuffer(cmd, probe_buf.buf, at_buf, 16, 0);
+        Barrier(cmd);
+        if (caps.path == ShaderPath::Objects) {
+            const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            BindShaders(cmd, 1, &stage, &probe_hash_cs);
+        } else {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, probe_hash_pl);
+        }
+        struct { u64 src, dst; u32 bytes; } pc{probe_scratch.addr, probe_buf.addr + at_buf, rw * rh * probes.back().bytes};
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
+        dyn.pushed = false;
+        vkCmdDispatch(cmd, (((pc.bytes + 3u) >> 2) + 255u) / 256u, 1, 1);
+        Barrier(cmd);
+        probes.back().rect = ~0u;
+        return;
+    }
     static const float* xy = [] {
         static float f[2];
         char* y;
@@ -1992,53 +2133,52 @@ void Renderer::Impl::ProbeColor(const Target* t, const VkRect2D& sc) {
                              : VkOffset3D{sc.offset.x + (int)sc.extent.width / 2, sc.offset.y + (int)sc.extent.height / 2, 0};
     const VkExtent3D ext = xy ? VkExtent3D{std::min(16u, t->w - at.x), std::min(16u, t->h - at.y), 1} : VkExtent3D{1, 1, 1};
     if (xy) probes.back().rect = ext.width * ext.height * probes.back().bytes;
-    VkImage src = t->t.img;
-    VkOffset3D from = at;
-    if (t->samples > 1) {
-        Tex& one = probe_img[t->fmt];
-        if (!one.img) {
-            one = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, t->fmt, 16, 16, 1, 1, VK_SAMPLE_COUNT_1_BIT,
-                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
-            if (!one.img) return;
-            ToGeneral(cmd, one.img, VK_IMAGE_ASPECT_COLOR_BIT);
-        }
-        const VkImageResolve rs{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, at, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, ext};
-        vkCmdResolveImage(cmd, t->t.img, VK_IMAGE_LAYOUT_GENERAL, one.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
-        Barrier(cmd);
-        src = one.img, from = {};
-    }
-    const VkBufferImageCopy bc{at_buf, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, from, ext};
-    vkCmdCopyImageToBuffer(cmd, src, VK_IMAGE_LAYOUT_GENERAL, probe_buf.buf, 1, &bc);
+    if (!resolve_copy(probe_img, {16, 16}, at, ext, probe_buf.buf, at_buf)) return;
     Barrier(cmd);
 }
 
 void Renderer::Impl::CollectTraceProbes() {
-    if (const u32 n = (u32)probes.size()) {
+    if (!probes.empty()) {
         // prims, VS invocations, clipping in/out, FS invocations; samples passing depth/stencil; texel (hex, high byte first).
         // The frame has retired: no wait (a draw inside an occlusion query of the frame never began its own).
-        std::vector<u64> st((size_t)n * 5), occ(n);
-        vkGetQueryPoolResults(dev, q_stat, 0, n, st.size() * 8, st.data(), 40, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        vkGetQueryPoolResults(dev, q_occ, 0, n, occ.size() * 8, occ.data(), 8, VK_QUERY_RESULT_64_BIT);
-        for (u32 i = 0; i < n; ++i) {
-            const u64* s = &st[(size_t)i * 5];
-            std::string& l = stats.trace_lines[probes[i].line];
-            l += std::format(" || prims {} vs {} clip {}/{} fs {} px {}", s[0], s[1], s[2], s[3], s[4], probes[i].px ? std::to_string(occ[i]) : "-");
+        std::vector<u64> st((size_t)stat_count * 5), occ(stat_count);
+        if (stat_count) {
+            vkGetQueryPoolResults(dev, q_stat, 0, stat_count, st.size() * 8, st.data(), 40, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            vkGetQueryPoolResults(dev, q_occ, 0, stat_count, occ.size() * 8, occ.data(), 8, VK_QUERY_RESULT_64_BIT);
+        }
+        for (u32 i = 0; i < (u32)probes.size(); ++i) {
+            const Probe& p = probes[i];
+            std::string& l = stats.trace_lines[p.line];
+            if (p.stat_idx != ~0u) {
+                const u64* s = &st[(size_t)p.stat_idx * 5];
+                l += std::format(" || prims {} vs {} clip {}/{} fs {} px {}", s[0], s[1], s[2], s[3], s[4], p.px ? std::to_string(occ[p.stat_idx]) : "-");
+            } else {
+                l += " || dispatch";
+            }
             if (probe_buf.ptr) {
                 const u8* texels = probe_buf.ptr + (size_t)i * kProbeBytes;
-                if (probes[i].bytes) l += " c ";
-                for (u32 k = probes[i].bytes; k--;) l += std::format("{:02x}", texels[k]);
-                if (probes[i].rect) l += std::format(" h {:08x}", (u32)::Gpu::PieceHash::DebugHash(texels, probes[i].rect));
+                if (p.rect == ~0u) {
+                    if (p.bytes) {
+                        const u32* h = (const u32*)texels;
+                        l += std::format(" c {:08x} h {:08x}{:08x}", h[2], h[0], h[1]);
+                    }
+                } else {
+                    if (p.bytes) l += " c ";
+                    for (u32 k = p.bytes; k--;) l += std::format("{:02x}", texels[k]);
+                    if (p.rect) l += std::format(" h {:08x}", (u32)::Gpu::PieceHash::DebugHash(texels, p.rect));
+                }
             }
-            if (!vertex_probe.ptr) continue;
-            const float* vp = (const float*)(vertex_probe.ptr + (size_t)i * kVertexProbe);
+            if (!vertex_probe.ptr || p.stat_idx == ~0u) continue;
+            const float* vp = (const float*)(vertex_probe.ptr + (size_t)p.stat_idx * kVertexProbe);
             const u32* vu = (const u32*)vp;
             if (!vu[4]) continue;
             l += std::format(" pos {:g} {:g} {:g} {:g} @{}", vp[0], vp[1], vp[2], vp[3], vu[5]);
             if (vu[6]) l += std::format(" BOOM {} @{} ({:g} {:g} {:g} {:g})", vu[6], vu[7], vp[68], vp[69], vp[70], vp[71]);  // exploded vertices
-            if (static const char* want = DebugOption("GOW3_PROBE_DRAW"); want && std::strtoull(want, nullptr, 10) == probes[i].line)
+            if (static const char* want = DebugOption("GOW3_PROBE_DRAW"); want && std::strtoull(want, nullptr, 10) == p.line)
                 for (u32 k = 0; k < 64; ++k) l += std::format("{}v{}={:x}/{:g}", k % 8 ? " " : "\n  ", k, vu[8 + k], vp[8 + k]);
         }
         probes.clear();  // read once: the dump takes the lines after this Submit
+        stat_count = 0;
     }
     if (!index_probes.empty()) {  // TEMP index probe: per way {invocations, lowest, highest}; a way that differs from the CPU's range is marked
         if (!index_probe.ptr) {

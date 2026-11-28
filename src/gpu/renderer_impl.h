@@ -1305,14 +1305,22 @@ struct Renderer::Impl {
     // Texels; per draw {vec4 gl_Position, taken, gl_VertexIndex, pad[2], v0..v63} of the first VS invocation
     // (GOW3_PROBE_DRAW=<draw> prints the registers of that draw).
     static constexpr u32 kVertexProbe = 288;
-    Buffer probe_buf, vertex_probe;
-    std::map<VkFormat, Tex> probe_img;  // 16x16 resolve images of multisampled targets
+    Buffer probe_buf, vertex_probe, probe_scratch;
+    std::vector<Buffer> probe_old_bufs;
+    std::map<VkFormat, Tex> probe_img;     // 16x16 resolve images of multisampled targets
+    std::map<VkFormat, Tex> probe_resolve; // arbitrary-rect resolve images of multisampled targets
+    std::vector<Tex> probe_old_imgs;
+    VkExtent2D probe_resolve_ext{};
+    VkShaderEXT probe_hash_cs = VK_NULL_HANDLE;
+    VkPipeline probe_hash_pl = VK_NULL_HANDLE;
     static constexpr u32 kProbeBytes = 16 * 16 * 16;  // per draw: up to 16x16 texels of up to 16 bytes
     struct Probe {
         size_t line;
-        u32 bytes, rect = 0;  // texel size; bytes of the hashed rectangle (GOW3_PROBE_XY)
+        u32 bytes, rect = 0;  // texel size; bytes of the hashed rectangle (~0u: GPU hash in probe_buf)
         bool px = true;       // samples passed and the texel: not for a draw inside one of the frame's own occlusion queries
+        u32 stat_idx = ~0u;   // index into q_stat/q_occ/vertex_probe (~0u for compute dispatches)
     };
+    u32 stat_count = 0;
     std::vector<Probe> probes;
     // TEMP index probe (F9): each traced indexed draw runs again without rasterizing, once per way of binding the mirror as its
     // index buffer (0 the window to the buffer's end; 1 the draw's own address; 2 the window with its size, as the draw with
@@ -1330,7 +1338,8 @@ struct Renderer::Impl {
     std::vector<IndexProbe> index_probes;
     std::unordered_set<u64> traced_tex;  // guest textures the traced frame bound (ReadTextures)
     void BeginTraceProbes();
-    void ProbeColor(const Target* t, const VkRect2D& sc);
+    void EnsureProbeHash();
+    void ProbeColor(const Target* t, const VkRect2D& sc, u32 stat_idx, bool px = true);
     void CollectTraceProbes();
 
     // Exploded vertices (GOW3_BOOM=1, +44% GPU at 4K; frames not traced): per draw {exploded vertices, first one's index, its load count,

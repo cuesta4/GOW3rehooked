@@ -95,6 +95,10 @@ struct Stats {
     std::vector<std::string> notes;  // first occurrence of each unsupported case
     std::vector<std::string> report;  // TEMP diagnostics (debug runs): lines for the log; the caller clears them
     bool trace = false;              // one line per draw in `trace_lines` (offline replay diagnostics)
+    bool replay = false;             // re-rendering a frozen frame (keep registers, skip guest readbacks and evictions)
+    bool trace_spirv_enable = true;  // collect translated SPIR-V during trace (disabled by live capture unless requested)
+    bool probe_rect_enable = false;  // probe an arbitrary normalized rect [x, y, w, h] per traced draw/dispatch
+    float probe_rect[4] = {};        // normalized {x, y, w, h} in [0, 1]
     std::uint64_t stop = ~0ull;      // draws after this index of each frame are not executed (diagnostics)
     std::vector<std::string> trace_lines;
     std::vector<std::pair<std::string, std::string>> trace_spirv;  // name, SPIR-V bytes of each translated program (trace only)
