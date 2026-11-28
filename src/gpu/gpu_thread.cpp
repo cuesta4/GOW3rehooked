@@ -231,10 +231,11 @@ Gpu::Renderer* Renderer() {
 #ifdef _WIN32
     GuestMemory::Install();
 #endif
-    r->SetTracker([p = r.get()](u64 lo, u64 hi) {
-        if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::NoteGpuRead(lo, hi);
-        return GuestMemory::Track(*p, lo, hi);
-    });
+    r->SetTracker([p = r.get()](u64 lo, u64 hi) { return GuestMemory::Track(*p, lo, hi); });
+    if (DebugEnabled())
+        r->SetReadObserver([](u64 lo, u64 hi) {
+            if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::NoteGpuRead(lo, hi);
+        });
     r->SetReadback(GuestMemory::Store);
     live.store(r.get(), std::memory_order_release);
     return r.release();

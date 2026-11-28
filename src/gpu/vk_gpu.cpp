@@ -379,6 +379,7 @@ bool Renderer::Init(const External& e, std::string& error) {
     return d->Setup(error);
 }
 void Renderer::SetTracker(std::function<bool(std::uint64_t, std::uint64_t)> track) { d->track = std::move(track); }
+void Renderer::SetReadObserver(void (*observe)(std::uint64_t, std::uint64_t)) { d->read_observer = observe; }
 void Renderer::SetReadback(std::function<std::uint64_t(std::uint64_t, const void*, std::uint64_t)> readback) { d->readback = std::move(readback); }
 void Renderer::SetQueries(std::uint64_t lo, std::uint64_t hi) { d->query_lo = lo, d->query_hi = hi; }
 void Renderer::SetAnisotropy(unsigned level) {

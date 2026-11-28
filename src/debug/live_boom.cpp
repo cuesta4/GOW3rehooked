@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "debug/live_boom.h"
 #include "debug/debug.h"
@@ -170,21 +169,17 @@ struct StagedSnap {
 };
 constexpr u32 kMaxStagedSnaps = 8;
 
-struct PoseKey {
-    u64 vs = 0;
-    u32 n_verts = 0;
-    u32 bones = 0;
-    bool operator==(const PoseKey&) const = default;
-};
-struct PoseKeyHash {
-    size_t operator()(const PoseKey& k) const noexcept {
-        return std::hash<u64>{}(k.vs ^ (u64(k.n_verts) << 32) ^ (u64(k.bones) << 17));
-    }
-};
 struct PoseEntry {
     u64 frame = 0;
+    std::array<float, 3> anchor{};
     std::vector<std::array<float, 3>> pos;
 };
+
+struct RecentGuard {
+    u64 p0 = 0;
+    u64 p1 = 0;
+};
+constexpr u32 kRecentGuards = 64;
 
 class SpinLock {
     std::atomic_flag flag = ATOMIC_FLAG_INIT;
@@ -217,15 +212,18 @@ struct DrawRead {
 constexpr u32 kReadFrames = 8;
 std::vector<DrawRead> draw_reads[kReadFrames];
 u64 draw_reads_frame[kReadFrames]{};
-// The renderer's reads of the frame being recorded (tracker), and their sorted, merged form for queries (GPU thread).
+// The renderer's reads of each recent frame (tracker), and their sorted, merged form for queries (GPU thread).
 std::atomic<u64> gpu_frame{0};
-std::vector<std::pair<u64, u64>> gpu_reads, gpu_sorted;
-u64 gpu_reads_of = 0, gpu_sorted_of = 0;
+std::vector<std::pair<u64, u64>> gpu_reads[kReadFrames], gpu_sorted[kReadFrames];
+u64 gpu_reads_frame[kReadFrames]{}, gpu_sorted_frame[kReadFrames]{};
 // Incidents whose readers are known only once their frame is staged: guard faults (raised mid-frame) and the
 // previous half's stale bytes (read by the frame being recorded).
 constexpr u32 kMaxPendingFaults = 64;
 StagedSnap staged_snaps[kMaxStagedSnaps]{};
 std::vector<u8> staged_bytes[kMaxStagedSnaps];  // each staged snapshot's bytes as staged (stale-read diff)
+RecentGuard recent_guards[kRecentGuards]{};
+u32 recent_guard_head = 0;
+std::atomic<bool> ever_armed_guard{false};
 SpinLock guard_lock;
 SpinLock emit_lock;
 std::atomic<u32> active_guard_slots{0};
@@ -242,10 +240,12 @@ Info info{
 
 // Game-thread only state (BeforeSubmit).
 u32 sh_regs[0x400]{};
-std::unordered_map<PoseKey, std::vector<PoseEntry>, PoseKeyHash> pose_history;
-std::vector<std::pair<PoseKey, PoseEntry>> pose_pending;
+std::unordered_map<u32, std::vector<PoseEntry>> pose_history;
+std::vector<std::pair<u32, PoseEntry>> pose_pending;
 std::unordered_set<u64> seen_palettes;
 std::unordered_set<u64> seen_streams;
+std::unordered_set<u64> seen_vel_palettes;
+std::unordered_set<u64> seen_jump_palettes;
 std::vector<std::pair<u64, u64>> sorted_resting;
 std::vector<std::pair<u64, u64>> sorted_regions;
 
@@ -357,17 +357,18 @@ SpinLock gpu_reads_lock;
 // The merged GPU reads of `frame`, or null when they are not (or no longer) recorded. GPU thread only.
 const std::vector<std::pair<u64, u64>>* GpuReadsOf(u64 frame) {
     if (!frame) return nullptr;
-    if (gpu_sorted_of != frame) {
+    const u32 slot = u32(frame % kReadFrames);
+    if (gpu_sorted_frame[slot] != frame) {
         {
             SpinGuard lk(gpu_reads_lock);
-            if (gpu_reads_of != frame) return nullptr;
-            gpu_sorted = gpu_reads;
+            if (gpu_reads_frame[slot] != frame) return nullptr;
+            gpu_sorted[slot] = gpu_reads[slot];
         }
-        std::sort(gpu_sorted.begin(), gpu_sorted.end());
-        gpu_sorted.erase(std::unique(gpu_sorted.begin(), gpu_sorted.end()), gpu_sorted.end());
-        gpu_sorted_of = frame;
+        std::sort(gpu_sorted[slot].begin(), gpu_sorted[slot].end());
+        gpu_sorted[slot].erase(std::unique(gpu_sorted[slot].begin(), gpu_sorted[slot].end()), gpu_sorted[slot].end());
+        gpu_sorted_frame[slot] = frame;
     }
-    return &gpu_sorted;
+    return &gpu_sorted[slot];
 }
 // The smallest declared range (sorted by start, unmerged) overlapping [lo, hi), into [best_lo, best_hi).
 void SmallestOverlap(const std::vector<std::pair<u64, u64>>& sorted, u64 lo, u64 hi, u64& best_lo, u64& best_hi) {
@@ -472,6 +473,9 @@ bool NoteFinding(const Incident& inc) {
     Finding& f = findings[FindingKey(inc)];
     if (!f.count++) f.reason = inc.reason, f.first = inc.frame, std::memcpy(f.note, inc.note, sizeof(f.note));
     f.last = inc.frame;
+    if ((inc.reason & (kBoomGuardFault | kBoomPostSubmitWrite | kBoomStaleRead)) &&
+        (inc.elem_idx & kGpuKnown) && !(inc.elem_idx & kGpuRead))
+        return false;
     const auto now = std::chrono::steady_clock::now();
     if (f.collected || collections >= kMaxCollections || !(cfg.trigger_mask & inc.reason) ||
         (collections && now - last_collection < std::chrono::seconds(2)))
@@ -557,11 +561,12 @@ LONG CALLBACK OnGuardFault(PEXCEPTION_POINTERS ex) {
     if (ex->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     if (ex->ExceptionRecord->NumberParameters < 2 || ex->ExceptionRecord->ExceptionInformation[0] != 1)
         return EXCEPTION_CONTINUE_SEARCH;
-    if (info.armed_guards.load(std::memory_order_relaxed) == 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (!ever_armed_guard.load(std::memory_order_relaxed)) return EXCEPTION_CONTINUE_SEARCH;
 
     const u64 fault_addr = u64(ex->ExceptionRecord->ExceptionInformation[1]);
     GuardSlot hit{};
     bool matched = false;
+    bool in_recent = false;
     {
         SpinGuard lk(guard_lock);
         for (GuardSlot& s : guard_slots) {
@@ -576,8 +581,23 @@ LONG CALLBACK OnGuardFault(PEXCEPTION_POINTERS ex) {
             matched = true;
             break;
         }
+        if (!matched) {
+            for (const RecentGuard& rg : recent_guards) {
+                if (rg.p1 > rg.p0 && fault_addr >= rg.p0 && fault_addr < rg.p1) {
+                    in_recent = true;
+                    break;
+                }
+            }
+        }
     }
-    if (!matched) return EXCEPTION_CONTINUE_SEARCH;
+    if (!matched) {
+        if (!in_recent) return EXCEPTION_CONTINUE_SEARCH;
+        MEMORY_BASIC_INFORMATION mi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(fault_addr), &mi, sizeof(mi)) &&
+            (mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)))
+            return EXCEPTION_CONTINUE_EXECUTION;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
 
     info.guard_faults.fetch_add(1, std::memory_order_relaxed);
     Incident inc{};
@@ -680,6 +700,20 @@ void CheckStaleRange(u64 submit_id, u32 draw_idx, u64 vs_addr, u64 addr, u64 byt
     }
 }
 
+std::array<float, 3> ComputeAnchor(const std::vector<std::array<float, 3>>& pos) noexcept {
+    if (pos.empty()) return {};
+    if (pos.size() < 3) return pos[0];
+    const size_t n = std::min<size_t>(pos.size(), 512);
+    float buf[512]{};
+    std::array<float, 3> out{};
+    for (u32 ax = 0; ax < 3; ++ax) {
+        for (size_t i = 0; i < n; ++i) buf[i] = pos[i][ax];
+        std::nth_element(buf, buf + n / 2, buf + n);
+        out[ax] = buf[n / 2];
+    }
+    return out;
+}
+
 void AuditDraw(u64 submit_id, u32 draw_idx, u32 n_verts, u32 flags, u32& frame_emits) {
     const u64 vs_addr = (u64(sh_regs[0x48]) | u64(sh_regs[0x49]) << 32) << 8;
     if (!vs_addr) return;
@@ -722,6 +756,7 @@ void AuditDraw(u64 submit_id, u32 draw_idx, u32 n_verts, u32 flags, u32& frame_e
             const u32 nfmt = (user[g + 3] >> 12) & 7;
             const u32 comps = df == 4 ? 1 : df == 11 ? 2 : df == 13 ? 3 : df == 14 ? 4 : 0;
             if (nfmt != 7 || !comps || stride < comps * 4) continue;
+            if (stride == 0x10 && df == 14) continue;  // GNM constant buffer (vec4 uniforms: ints, masks, colors, 0xFEFEFEFE fill)
             const u64 bytes = u64(raw_n) * stride;
             if (flags & kRaceGuard) CheckStaleRange(submit_id, draw_idx, vs_addr, base, bytes, g, frame_emits);
             if (!RangeIntersects(sorted_regions, base, base + bytes)) continue;
@@ -798,34 +833,38 @@ void AuditDraw(u64 submit_id, u32 draw_idx, u32 n_verts, u32 flags, u32& frame_e
 
     if (n_pal == 2) {
         const u32 shared = std::min(count[0], count[1]);
-        const float split_lim = cfg.velocity_split_dist;
-        for (u32 r = 0; r < shared; ++r) {
-            const float* a = pal[0] + r * 16 + 12;
-            const float* b = pal[1] + r * 16 + 12;
-            const float d = std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]);
-            if (!(d < split_lim) && frame_emits < 16) {
-                Incident inc{};
-                inc.frame = submit_id;
-                inc.reason = kBoomVelocitySplit;
-                inc.draw_idx = draw_idx;
-                inc.vs_addr = vs_addr;
-                inc.addr = bases[0] + u64(r) * 0x40;
-                inc.end_addr = bases[1] + u64(r) * 0x40;
-                inc.elem_idx = r;
-                inc.aux0 = count[0];
-                inc.aux1 = count[1];
-                inc.val0 = d;
-                std::memcpy(inc.dwords, pal[0] + r * 16, 64);
-                std::snprintf(inc.note, sizeof(inc.note), "velocity palette split bone #%u d=%g", r, d);
-                if (EmitIncident(inc)) ++frame_emits;
-                break;
+        const u64 vkey = bases[0] ^ (u64(shared) << 48);
+        if (seen_vel_palettes.insert(vkey).second) {
+            const float split_lim = cfg.velocity_split_dist;
+            for (u32 r = 0; r < shared; ++r) {
+                const float* a = pal[0] + r * 16 + 12;
+                const float* b = pal[1] + r * 16 + 12;
+                const float d = std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]);
+                if (!(d < split_lim) && frame_emits < 16) {
+                    Incident inc{};
+                    inc.frame = submit_id;
+                    inc.reason = kBoomVelocitySplit;
+                    inc.draw_idx = draw_idx;
+                    inc.vs_addr = vs_addr;
+                    inc.addr = bases[0] + u64(r) * 0x40;
+                    inc.end_addr = bases[1] + u64(r) * 0x40;
+                    inc.elem_idx = r;
+                    inc.aux0 = count[0];
+                    inc.aux1 = count[1];
+                    inc.val0 = d;
+                    std::memcpy(inc.dwords, pal[0] + r * 16, 64);
+                    std::snprintf(inc.note, sizeof(inc.note), "velocity palette split bone #%u d=%g", r, d);
+                    if (EmitIncident(inc)) ++frame_emits;
+                    break;
+                }
             }
         }
     }
 
-    // Root-relative bone jump detection across frames, per {vs, n_verts, bones}.
+    // Root-relative bone jump detection across frames, keyed by bone count (one check per palette per frame).
     const u32 nb = count[0];
-    if (nb >= 2 && vs_addr) {
+    const u64 jkey = bases[0] ^ (u64(nb) << 48);
+    if (nb >= 2 && vs_addr && seen_jump_palettes.insert(jkey).second) {
         PoseEntry cur;
         cur.frame = submit_id;
         cur.pos.resize(nb);
@@ -839,52 +878,53 @@ void AuditDraw(u64 submit_id, u32 draw_idx, u32 n_verts, u32 flags, u32& frame_e
             cur.pos[r] = {m[12], m[13], m[14]};
         }
         if (all_finite) {
-            const PoseKey key{vs_addr, n_verts, nb};
-            // Instances of one model share the key and often the root (object space): the pose is compared with every
-            // candidate of the last frames and judged against the one it matches best. The note counts the bones over
-            // the threshold: a stale or torn palette moves all of them at once.
-            if (const auto it = pose_history.find(key); it != pose_history.end()) {
+            cur.anchor = ComputeAnchor(cur.pos);
+            // Instances of one model share bone count and often bone 0 at object origin: pair by coordinate-wise median
+            // anchor so another instance or a single exploding bone cannot hijack matching, and measure jumps from it.
+            if (const auto it = pose_history.find(nb); it != pose_history.end()) {
                 const float jump_lim = cfg.jump_threshold;
-                float best_worst = INFINITY, best_root = 0.0f;
+                float best_worst = INFINITY, best_anchor = 0.0f;
                 u32 best_bone = 0, best_over = 0;
+                bool matched_prev = false;
                 for (const PoseEntry& prev : it->second) {
                     if (prev.frame >= submit_id || submit_id - prev.frame > 3 || prev.pos.size() != nb) continue;
-                    const float dx = cur.pos[0][0] - prev.pos[0][0], dy = cur.pos[0][1] - prev.pos[0][1], dz = cur.pos[0][2] - prev.pos[0][2];
+                    const float dx = cur.anchor[0] - prev.anchor[0], dy = cur.anchor[1] - prev.anchor[1], dz = cur.anchor[2] - prev.anchor[2];
                     const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
                     if (d > cfg.root_match_dist) continue;
-                    float worst = 0.0f;
+                    float worst = -1.0f;
                     u32 bone = 0, over = 0;
-                    for (u32 r = 1; r < nb; ++r) {
-                        const float jx = (cur.pos[r][0] - cur.pos[0][0]) - (prev.pos[r][0] - prev.pos[0][0]);
-                        const float jy = (cur.pos[r][1] - cur.pos[0][1]) - (prev.pos[r][1] - prev.pos[0][1]);
-                        const float jz = (cur.pos[r][2] - cur.pos[0][2]) - (prev.pos[r][2] - prev.pos[0][2]);
+                    for (u32 r = 0; r < nb; ++r) {
+                        const float jx = (cur.pos[r][0] - cur.anchor[0]) - (prev.pos[r][0] - prev.anchor[0]);
+                        const float jy = (cur.pos[r][1] - cur.anchor[1]) - (prev.pos[r][1] - prev.anchor[1]);
+                        const float jz = (cur.pos[r][2] - cur.anchor[2]) - (prev.pos[r][2] - prev.anchor[2]);
                         const float j = std::sqrt(jx * jx + jy * jy + jz * jz);
                         over += j >= jump_lim;
                         if (j > worst) worst = j, bone = r;
                     }
-                    if (worst < best_worst) best_worst = worst, best_root = d, best_bone = bone, best_over = over;
+                    if (!matched_prev || worst < best_worst)
+                        matched_prev = true, best_worst = worst, best_anchor = d, best_bone = bone, best_over = over;
                 }
                 const float worst_jump = best_worst;
-                const u32 worst_bone = best_worst >= jump_lim ? best_bone : 0;
-                if (worst_bone && frame_emits < 16) {
+                const bool has_jump = matched_prev && std::isfinite(best_worst) && best_worst >= jump_lim;
+                if (has_jump && frame_emits < 16) {
                     Incident inc{};
                     inc.frame = submit_id;
                     inc.reason = kBoomBoneJump;
                     inc.draw_idx = draw_idx;
                     inc.vs_addr = vs_addr;
-                    inc.addr = bases[0] + u64(worst_bone) * 0x40;
+                    inc.addr = bases[0] + u64(best_bone) * 0x40;
                     inc.end_addr = bases[0] + u64(nb) * 0x40;
-                    inc.elem_idx = worst_bone;
+                    inc.elem_idx = best_bone;
                     inc.aux0 = nb;
                     inc.aux1 = n_verts;
                     inc.val0 = worst_jump;
-                    inc.val1 = best_root;
-                    std::memcpy(inc.dwords, pal[0] + worst_bone * 16, 64);
-                    std::snprintf(inc.note, sizeof(inc.note), "bone #%u/%u jumped %g (root d=%g, %u bones over)", worst_bone, nb, worst_jump, best_root, best_over);
+                    inc.val1 = best_anchor;
+                    std::memcpy(inc.dwords, pal[0] + best_bone * 16, 64);
+                    std::snprintf(inc.note, sizeof(inc.note), "bone #%u/%u jumped %g (anchor d=%g, %u bones over)", best_bone, nb, worst_jump, best_anchor, best_over);
                     if (EmitIncident(inc)) ++frame_emits;
                 }
             }
-            pose_pending.emplace_back(key, std::move(cur));
+            pose_pending.emplace_back(nb, std::move(cur));
         }
     }
 }
@@ -1004,6 +1044,8 @@ void ArmGuards(u64 submit_id, const std::vector<std::pair<u64, u64>>& guard_aren
                 dst->old_prot = u32(old_p);
                 dst->ro_armed = true;
                 info.armed_guards.fetch_add(1, std::memory_order_acq_rel);
+                recent_guards[recent_guard_head++ & (kRecentGuards - 1)] = {dst->p0, dst->p1};
+                ever_armed_guard.store(true, std::memory_order_release);
             }
         }
 #endif
@@ -1021,7 +1063,7 @@ void FlushPendingPoses(u64 submit_id) {
     }
     for (auto& [key, entry] : pose_pending) {
         auto& vec = pose_history[key];
-        if (vec.size() < 32) vec.push_back(std::move(entry));
+        if (vec.size() < 256) vec.push_back(std::move(entry));
     }
     pose_pending.clear();
 }
@@ -1329,6 +1371,8 @@ void BeforeSubmit(u64 submit_id,
     if (f & (kCheckBones | kCheckStream | kRaceGuard)) {
         seen_palettes.clear();
         seen_streams.clear();
+        seen_vel_palettes.clear();
+        seen_jump_palettes.clear();
         pose_pending.clear();
         if (f & (kRaceGuard | kCheckStream)) BuildRegionLists(resting_arenas, regions);
 
@@ -1396,26 +1440,37 @@ void EmitPending(u64 submit_id) {
 }
 
 void BeginGpuFrame(u64 submit_id) {
-    SpinGuard lk(gpu_reads_lock);
-    gpu_reads.clear();
-    gpu_reads_of = submit_id;
+    if (!submit_id) {
+        gpu_frame.store(0, std::memory_order_release);
+        return;
+    }
+    const u32 slot = u32(submit_id % kReadFrames);
+    {
+        SpinGuard lk(gpu_reads_lock);
+        gpu_reads[slot].clear();
+        gpu_reads_frame[slot] = submit_id;
+        gpu_sorted_frame[slot] = 0;
+    }
     gpu_frame.store(submit_id, std::memory_order_release);
 }
 void NoteGpuRead(u64 lo, u64 hi) {
-    if (!gpu_frame.load(std::memory_order_relaxed) || hi <= lo) return;
+    const u64 f = gpu_frame.load(std::memory_order_acquire);
+    if (!f || hi <= lo) return;
+    const u32 slot = u32(f % kReadFrames);
     SpinGuard lk(gpu_reads_lock);
-    gpu_reads.push_back({lo, hi});
+    if (gpu_reads_frame[slot] != f) return;
+    gpu_reads[slot].push_back({lo, hi});
 }
 
 void AfterStage(u64 submit_id) {
 #ifdef _WIN32
     if (veh_to_front.exchange(false, std::memory_order_acq_rel) && veh_handle) {
-        RemoveVectoredExceptionHandler(veh_handle);
-        veh_handle = AddVectoredExceptionHandler(1, OnGuardFault);
+        if (void* fresh = AddVectoredExceptionHandler(1, OnGuardFault)) {
+            RemoveVectoredExceptionHandler(veh_handle);
+            veh_handle = fresh;
+        }
     }
 #endif
-    if (Wanted(kRaceGuard)) EmitPending(submit_id);
-    if (active_guard_slots.load(std::memory_order_relaxed) == 0) return;
     struct Released {
         GuardSlot s;
         u32 prot = 0;  // of the guarded pages at the copy (0: not queried)
@@ -1424,7 +1479,7 @@ void AfterStage(u64 submit_id) {
     Released released[kMaxGuards]{};
     static thread_local std::vector<u8> snaps[kMaxGuards];  // swapped with the slots' copies (no reallocation per frame)
     u32 n_rel = 0;
-    {
+    if (active_guard_slots.load(std::memory_order_relaxed) != 0) {
         SpinGuard lk(guard_lock);
         for (GuardSlot& s : guard_slots) {
             if (!s.active || s.submit_id > submit_id) continue;
@@ -1504,6 +1559,7 @@ void AfterStage(u64 submit_id) {
                 bytes.clear();
         }
     }
+    EmitPending(submit_id);
 }
 
 } // namespace Gow3::LiveBoom
@@ -1545,8 +1601,10 @@ GOW3_EXPORT u64 gow3_boom_config(u32 op_flags) {
         // tracker reopens a faulting page and resumes) would take a guard's fault for its own and the guard would never
         // see the write. Back to the front each time the guards are turned on.
         if ((cfg.flags & kEnabled) && (cfg.flags & kRaceGuard)) {
-            if (veh_handle) RemoveVectoredExceptionHandler(veh_handle);
-            veh_handle = AddVectoredExceptionHandler(1, OnGuardFault);
+            if (void* fresh = AddVectoredExceptionHandler(1, OnGuardFault)) {
+                if (veh_handle) RemoveVectoredExceptionHandler(veh_handle);
+                veh_handle = fresh;
+            }
         }
 #endif
         gpu_delay_us.store((cfg.flags & kEnabled) ? std::min(cfg.gpu_delay_us, 50000u) : 0u, std::memory_order_release);

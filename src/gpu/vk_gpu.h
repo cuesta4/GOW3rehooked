@@ -163,6 +163,8 @@ public:
     // descriptor tables), from every recording thread at once; it Writes what the mirror lacks (serialized) and returns
     // true when it staged new bytes.
     void SetTracker(std::function<bool(std::uint64_t lo, std::uint64_t hi)> track);
+    // Live: unrounded guest ranges [lo, hi) a frame's GPU work declares before alignment/dedup (diagnostic coverage).
+    void SetReadObserver(void (*observe)(std::uint64_t lo, std::uint64_t hi));
     // Live linear readback: after each Submit, the bytes of every guest range the GPU wrote (storage images, linear
     // color targets), for the caller to store in guest memory.
     void SetReadback(std::function<std::uint64_t(std::uint64_t addr, const void* data, std::uint64_t size)> readback);

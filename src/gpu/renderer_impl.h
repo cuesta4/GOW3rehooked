@@ -274,6 +274,7 @@ struct Renderer::Impl {
     // ---- Mirror, guest tracking, staging, buffers and draw tables (buffers.cpp) ----
     std::function<bool(u64, u64)> track;                  // live: makes guest ranges the GPU reads resident (SetTracker), thread-safe
     std::function<u64(u64, const void*, u64)> readback;   // live: GPU-written ranges back to guest memory
+    void (*read_observer)(u64, u64) = nullptr;            // live diagnostic observer: unrounded [lo, hi) before page/block align
     // Submit's deferred spans (the prepared arenas: the GPU reads about a third of their bytes), each with its first word in
     // the bitmaps every recording thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
     struct Deferred { u64 lo, hi, word; };
@@ -298,6 +299,15 @@ struct Renderer::Impl {
     bool Track(u64 lo, u64 hi) {
         if (!track || hi <= lo) return false;
         if (boom_on) NoteGpuRead(lo, hi);  // TEMP coverage of the offer
+        if (read_observer) {
+            thread_local u64 raw_last[4][2], raw_frame = ~0ull;
+            thread_local u32 raw_at = 0;
+            if (raw_frame != frame) std::memset(raw_last, 0, sizeof(raw_last)), raw_frame = frame;
+            bool dup = false;
+            for (const auto& e : raw_last)
+                if (e[0] == lo && e[1] == hi) { dup = true; break; }
+            if (!dup) raw_last[raw_at][0] = lo, raw_last[raw_at][1] = hi, raw_at = (raw_at + 1) & 3, read_observer(lo, hi);
+        }
         // GuestMemory tracks whole pages, the deferred spans' bitmaps 512-byte blocks. A range this thread already tracked
         // this frame (in pages, in blocks over the spans) is skipped: its last four without a lookup (consecutive draws read
         // the same pages: the data ring), the others by hash (entries tagged with the frame).
