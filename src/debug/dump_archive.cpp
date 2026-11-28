@@ -33,7 +33,7 @@ std::unordered_set<std::string> committed_names;
 std::filesystem::path session_path;
 bool session_written = false;
 
-// Part `n` (from 1) of an archive too big for one .zip: gow3-<stamp>.part<n>.zip.
+// Part `n` (from 1) of an archive too big for one .zip: GOW3-debug-<stamp>.part<n>.zip.
 std::filesystem::path PartPath(std::filesystem::path archive, u32 n) { return archive.replace_extension(std::format(".part{}.zip", n)); }
 
 const std::filesystem::path& EnsureSessionPathLocked() {
@@ -42,7 +42,7 @@ const std::filesystem::path& EnsureSessionPathLocked() {
     std::tm tm{};
     Gow3::LocalTime(tm, now);
     char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &tm);
     const std::filesystem::path dir = PortDirectory();
     std::error_code ec;
     std::filesystem::path candidate = dir / std::format("{}-{}{}", ArchivePrefix, stamp, ArchiveExtension);
@@ -300,7 +300,7 @@ bool ReadWholeFile(const std::filesystem::path& path, std::vector<u8>& out) {
     return read == out.size();
 }
 
-// The compressed archive: gow3-<stamp>.dmp stored in gow3-<stamp>.zip or, past kPartBytes, its pieces gow3-<stamp>.dmp.001,
+// The compressed archive: GOW3-debug-<stamp>.dmp stored in GOW3-debug-<stamp>.zip or, past kPartBytes, its pieces .dmp.001,
 // .002... stored one per part (joined back in order, they make the .dmp).
 bool WriteArchive(const std::vector<u8>& zst, const std::filesystem::path& archive) {
     const size_t parts = std::max<size_t>(1, (zst.size() + kPartBytes - 1) / kPartBytes);

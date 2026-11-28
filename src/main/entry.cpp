@@ -30,12 +30,85 @@
 #include <format>
 #include <stdexcept>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <csignal>
+#include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#include <dbghelp.h>
+#endif
 
 namespace {
 #ifdef _WIN32
+// Crash dumps: _rehooked_\GOW3-crash-<date>_<time>.dmp whenever the process dies of an error: an exception nothing handled, abort
+// and std::terminate (SIGABRT; the renderer's ASSERTs abort with no dialog), an invalid CRT parameter, a pure virtual
+// call. Threads, their stacks and the memory they point at, not the gigabytes of guest memory: small enough to attach
+// to an issue. Written by a thread of its own (the failing one may have no stack left), once.
+wchar_t crash_dir[MAX_PATH]{};
+std::filesystem::path crash_log;
+std::atomic<bool> crash_dumped{false};
+wchar_t crash_file[64]{};
+struct CrashJob {
+    EXCEPTION_POINTERS* info;
+    DWORD thread;
+};
+DWORD WINAPI WriteCrashDumpThread(void* param) {
+    const auto* job = static_cast<const CrashJob*>(param);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    swprintf(crash_file, std::size(crash_file), L"GOW3-crash-%04u-%02u-%02u_%02u-%02u-%02u.dmp", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+             t.wSecond);
+    wchar_t path[MAX_PATH];
+    swprintf(path, std::size(path), L"%ls\\%ls", crash_dir, crash_file);
+    const HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return crash_file[0] = 0, 1;
+    MINIDUMP_EXCEPTION_INFORMATION ex{job->thread, job->info, FALSE};
+    const auto type = MINIDUMP_TYPE(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithUnloadedModules |
+                                    MiniDumpWithProcessThreadData);
+    const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, type, job->info ? &ex : nullptr, nullptr, nullptr);
+    CloseHandle(f);
+    if (!ok) crash_file[0] = 0;
+    return 0;
+}
+// `why` names the path in gow3.log; without exception pointers the calling thread's context stands in for them.
+void WriteCrashDump(EXCEPTION_POINTERS* info, const char* why) {
+    if (!crash_dir[0] || crash_dumped.exchange(true)) return;
+    CONTEXT context{};
+    EXCEPTION_RECORD record{};
+    EXCEPTION_POINTERS here{&record, &context};
+    if (!info) {
+        RtlCaptureContext(&context);
+        record.ExceptionCode = 0xE0000001;  // "no exception": abort, terminate, CRT check
+        record.ExceptionAddress = reinterpret_cast<void*>(context.Rip);
+        info = &here;
+    }
+    CrashJob job{info, GetCurrentThreadId()};
+    if (const HANDLE h = CreateThread(nullptr, 1 << 20, WriteCrashDumpThread, &job, 0, nullptr)) {
+        WaitForSingleObject(h, 60000);
+        CloseHandle(h);
+    }
+    try {
+        char name[64]{};
+        for (size_t i = 0; i < std::size(name) - 1 && crash_file[i]; ++i) name[i] = char(crash_file[i]);
+        Gow3::TryLog(std::format("Crash ({}): {}", why, name[0] ? name : "no dump written"));
+        Gow3::FlushLog(crash_log);
+    } catch (...) {
+    }
+}
+void OnAbort(int) { WriteCrashDump(nullptr, "abort or std::terminate"); }
+void OnInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    WriteCrashDump(nullptr, "invalid CRT parameter");
+    std::abort();
+}
+void OnPureCall() {
+    WriteCrashDump(nullptr, "pure virtual call");
+    std::abort();
+}
+
 // The error mode below hides Windows' crash dialog, so without this a crash closes the game silently.
 LONG WINAPI ReportUnhandledCrash(EXCEPTION_POINTERS* info) {
+    WriteCrashDump(info, "unhandled exception");
     const auto* record = info->ExceptionRecord;
     const auto address = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
     std::string where = std::format("{:#x}", address);
@@ -53,7 +126,12 @@ LONG WINAPI ReportUnhandledCrash(EXCEPTION_POINTERS* info) {
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2)
         text += std::format(" ({} {:#x})", record->ExceptionInformation[0] ? "writing" : "reading",
                             record->ExceptionInformation[1]);
-    if (Gow3::DebugEnabled()) Gow3::TryLog(text);  // the dialog's text, kept in the log
+    Gow3::TryLog(text);  // the dialog's text, kept in the log
+    if (crash_file[0]) {
+        char name[64]{};
+        for (size_t i = 0; i < std::size(name) - 1 && crash_file[i]; ++i) name[i] = char(crash_file[i]);
+        text += std::format("\n\nCrash dump: _rehooked_\\{} (attach it to an issue).", name);
+    }
     text += "\n\nIf it happens while the game starts, make sure the Windows pagefile is enabled (system managed).";
     ShowFatalError(text.c_str());
     return EXCEPTION_EXECUTE_HANDLER; // ends the process
@@ -130,6 +208,11 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
 #ifdef _WIN32
         SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
         SetUnhandledExceptionFilter(ReportUnhandledCrash);
+        swprintf(crash_dir, std::size(crash_dir), L"%ls", log_path.parent_path().wstring().c_str());
+        crash_log = log_path;
+        std::signal(SIGABRT, OnAbort);
+        _set_invalid_parameter_handler(OnInvalidParameter);
+        _set_purecall_handler(OnPureCall);
 #endif
         const auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
         Extras::LoadFromConfig(config);

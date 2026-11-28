@@ -6,14 +6,14 @@
 #include <string_view>
 #include "orbis/common/types.h"
 
-// Session dump archive: gow3-<YYYYMMDD-HHMMSS>.dmp, a POSIX ustar TAR compressed with Zstandard (level 3, no dictionary),
-// stored in <port>/gow3-<YYYYMMDD-HHMMSS>.zip, or split into .part1.zip, .part2.zip... of up to 24 MB each (GitHub's
+// Session dump archive: GOW3-debug-<YYYY-MM-DD_HH-MM-SS>.dmp, a POSIX ustar TAR compressed with Zstandard (level 3, no dictionary),
+// stored in <port>/GOW3-debug-<YYYY-MM-DD_HH-MM-SS>.zip, or split into .part1.zip, .part2.zip... of up to 24 MB each (GitHub's
 // attachment limit is 25 MB) holding its pieces .dmp.001, .dmp.002... to join in order.
 // All diagnostic dumps (F9 frame dumps, GOW3_TEMP_TRACE_EVERY traces, exit frame/cpu/render/video probes, and
 // streaming traces like shadow-*.bin, draws-*.bin, s4-gpu-written.txt) stage or adopt their outputs here so
 // bug reporters only have to attach gow3.log and the session's .zip files.
 namespace Gow3::DumpArchive {
-inline constexpr const char* ArchivePrefix = "gow3";
+inline constexpr const char* ArchivePrefix = "GOW3-debug";
 inline constexpr const char* ArchiveExtension = ".zip";
 
 std::filesystem::path Path();
