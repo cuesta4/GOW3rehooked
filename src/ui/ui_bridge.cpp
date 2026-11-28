@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ui/imgui_layer.h"
 #include "ui/imgui_texture.h"

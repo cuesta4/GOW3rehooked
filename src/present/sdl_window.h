@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // GOW3 interface at the upstream path: the window size used by input/input_mouse.cpp; kept current by
 // window/window.cpp, which owns the SDL window and event loop.
