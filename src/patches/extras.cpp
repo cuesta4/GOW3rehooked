@@ -167,16 +167,14 @@ size_t BuildCheatStub(u8* out, std::span<const u8> orig, std::span<const u8> rep
     return EmitAbsJump(out, n, resume);
 }
 
-// ---- QTE stubs (ported from SpartanPort qte_hook.h) ----
-
 void BuildQteRotationStub(u8* out, uintptr_t flag, uintptr_t resume) {
-    static constexpr u8 kOrig[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56}; // push rbp; mov rbp, rsp; push r14
+    static constexpr u8 kOrig[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};
     static constexpr u8 kBody[]{
-        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,       // movabs rax, flag
-        0x80, 0x38, 0x00,                         // cmp byte ptr [rax], 0
-        0x74, 0x06,                               // je orig
-        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
-        0xc3,                                     // ret
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x80, 0x38, 0x00,
+        0x74, 0x06,
+        0xb8, 0x01, 0x00, 0x00, 0x00,
+        0xc3,
     };
     size_t n = sizeof(kBody);
     std::memcpy(out, kBody, n);
@@ -188,19 +186,19 @@ void BuildQteRotationStub(u8* out, uintptr_t flag, uintptr_t resume) {
 
 void BuildQteTimedStub(u8* out, uintptr_t flag, uintptr_t resume) {
     static constexpr u8 kBody[]{
-        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,       // movabs rax, flag
-        0x80, 0x38, 0x00,                         // cmp byte ptr [rax], 0
-        0x75, 0x12,                               // jne automatic
-        0x8b, 0x87, 0x98, 0x00, 0x00, 0x00,       // mov eax, [rdi+0x98]
-        0x89, 0xc1,                               // mov ecx, eax
-        0xf7, 0xd1,                               // not ecx
-        0x23, 0x8f, 0x94, 0x00, 0x00, 0x00,       // and ecx, [rdi+0x94]
-        0xeb, 0x10,                               // jmp back
-        0x0f, 0xb7, 0x4b, 0x10,                   // automatic: movzx ecx, word ptr [rbx+0x10]
-        0x83, 0xc1, 0x04,                         // add ecx, 4
-        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
-        0xd3, 0xe0,                               // shl eax, cl
-        0x89, 0xc1,                               // mov ecx, eax
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x80, 0x38, 0x00,
+        0x75, 0x12,
+        0x8b, 0x87, 0x98, 0x00, 0x00, 0x00,
+        0x89, 0xc1,
+        0xf7, 0xd1,
+        0x23, 0x8f, 0x94, 0x00, 0x00, 0x00,
+        0xeb, 0x10,
+        0x0f, 0xb7, 0x4b, 0x10,
+        0x83, 0xc1, 0x04,
+        0xb8, 0x01, 0x00, 0x00, 0x00,
+        0xd3, 0xe0,
+        0x89, 0xc1,
     };
     std::memcpy(out, kBody, sizeof(kBody));
     EmitPtr(out + 2, flag);
@@ -209,13 +207,16 @@ void BuildQteTimedStub(u8* out, uintptr_t flag, uintptr_t resume) {
 
 void BuildQteRepeatStub(u8* out, uintptr_t flag, uintptr_t orig_callee) {
     static constexpr u8 kBody[]{
-        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,       // movabs rax, flag
-        0x80, 0x38, 0x00,                         // cmp byte ptr [rax], 0
-        0x74, 0x10,                               // je original
-        0xc5, 0xfa, 0x10, 0x45, 0xc4,             // vmovss xmm0, [rbp-0x3c]
-        0xc5, 0xfa, 0x11, 0x43, 0x08,             // vmovss [rbx+8], xmm0
-        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
-        0xc3,                                     // ret
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x80, 0x38, 0x00,
+        0x74, 0x1b,
+        0xc5, 0xfa, 0x10, 0x45, 0xc4,
+        0x83, 0xfe, 0x0c,
+        0x75, 0x06,
+        0xc4, 0xc1, 0x7a, 0x10, 0x47, 0x14,
+        0xc5, 0xfa, 0x11, 0x43, 0x08,
+        0xb8, 0x01, 0x00, 0x00, 0x00,
+        0xc3,
     };
     std::memcpy(out, kBody, sizeof(kBody));
     EmitPtr(out + 2, flag);
@@ -224,11 +225,11 @@ void BuildQteRepeatStub(u8* out, uintptr_t flag, uintptr_t orig_callee) {
 
 void BuildQteChargedStub(u8* out, uintptr_t flag, uintptr_t resume) {
     static constexpr u8 kBody[]{
-        0x49, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,       // movabs r9, flag
-        0x41, 0x80, 0x39, 0x00,                   // cmp byte ptr [r9], 0
-        0x45, 0x8b, 0x8e, 0x94, 0x00, 0x00, 0x00, // mov r9d, [r14+0x94]
-        0x74, 0x04,                               // je back
-        0x41, 0x0f, 0xab, 0xc1,                   // bts r9d, eax
+        0x49, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x41, 0x80, 0x39, 0x00,
+        0x45, 0x8b, 0x8e, 0x94, 0x00, 0x00, 0x00,
+        0x74, 0x04,
+        0x41, 0x0f, 0xab, 0xc1,
     };
     std::memcpy(out, kBody, sizeof(kBody));
     EmitPtr(out + 2, flag);
@@ -237,13 +238,13 @@ void BuildQteChargedStub(u8* out, uintptr_t flag, uintptr_t resume) {
 
 void BuildQteCircleStub(u8* out, uintptr_t flag, uintptr_t pressed, uintptr_t skip) {
     static constexpr u8 kBody[]{
-        0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,       // movabs rcx, flag
-        0x80, 0x39, 0x00,                         // cmp byte ptr [rcx], 0
-        0x75, 0x12,                               // jne pressed
-        0xf6, 0x80, 0x94, 0x00, 0x00, 0x00, 0x20, // test byte ptr [rax+0x94], 0x20
-        0x74, 0x17,                               // je skip
-        0xf6, 0x80, 0x98, 0x00, 0x00, 0x00, 0x20, // test byte ptr [rax+0x98], 0x20
-        0x75, 0x0e,                               // jne skip
+        0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x80, 0x39, 0x00,
+        0x75, 0x12,
+        0xf6, 0x80, 0x94, 0x00, 0x00, 0x00, 0x20,
+        0x74, 0x17,
+        0xf6, 0x80, 0x98, 0x00, 0x00, 0x00, 0x20,
+        0x75, 0x0e,
     };
     std::memcpy(out, kBody, sizeof(kBody));
     EmitPtr(out + 2, flag);
@@ -261,7 +262,6 @@ struct StubHookSpec {
 };
 
 constexpr StubHookSpec kStubHooks[]{
-    // Celogamez's GoldHEN cheats made live-toggleable (adapted from SpartanPort cheat_hook.h).
     {
         Toggle::InfiniteHealth,
         {"c4 c1 7a 11 85 cc 01 00 00 49 8b 45 00 4c 89 ef", 0},
@@ -306,7 +306,6 @@ constexpr StubHookSpec kStubHooks[]{
         {0xc5, 0xfa, 0x11, 0x87, 0xe8, 0x01, 0x00, 0x00},
         {0xc7, 0x87, 0xe8, 0x01, 0x00, 0x00, 0xf0, 0x23, 0x74, 0x49},
     },
-    // SpartanPort cheats: Unlock Chaos Difficulty & Infinite Double Jumps.
     {
         Toggle::UnlockChaos,
         {"48 8b 08 b8 03 00 00 00 f6 c1 08 75 1b b8 02 00 00 00", 3},
