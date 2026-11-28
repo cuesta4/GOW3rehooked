@@ -252,7 +252,7 @@ void Open(const Config& config, bool splash) {
     restart_event += 16;
     main_menu_event = restart_event + 1;
     tools_event = restart_event + 2;
-    // The window starts at the game resolution, scaled down to fit the desktop work area when windowed.
+    // Keep the restored window size within the desktop work area.
     const auto& resolution = Resolutions[config.resolution];
     int width = resolution.width, height = resolution.height;
     if (SDL_Rect area{}; config.display_mode == DisplayMode::Windowed && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &area)) {
@@ -265,7 +265,8 @@ void Open(const Config& config, bool splash) {
     const bool sets_mode = config.display_mode == DisplayMode::Fullscreen || (config.display_mode == DisplayMode::Borderless && config.vrr);
     if (config.display_mode == DisplayMode::Borderless) SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     window = SDL_CreateWindow("God of War III Remastered", width, height, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
-                              (config.display_mode == DisplayMode::Windowed ? 0 : SDL_WINDOW_FULLSCREEN) | (sets_mode ? SDL_WINDOW_HIDDEN : 0));
+                              (config.display_mode == DisplayMode::Windowed ? SDL_WINDOW_MAXIMIZED : SDL_WINDOW_FULLSCREEN) |
+                              (sets_mode ? SDL_WINDOW_HIDDEN : 0));
     if (!window) throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
     if (sets_mode) SetDisplayMode(config), SDL_ShowWindow(window);
     SetGameIcon();
