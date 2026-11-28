@@ -95,6 +95,7 @@ private:
         s64 flip_arg;
         s32 index;
         bool eop;
+        bool cinematic;
         u64 frame_id;
     };
 

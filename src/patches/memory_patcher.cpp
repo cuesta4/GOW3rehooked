@@ -13,6 +13,7 @@
 #include <format>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace Gow3 {
 namespace {
@@ -27,6 +28,35 @@ struct PatchRecord {
 std::mutex patch_table_mutex;
 std::deque<MemoryPatch> applied_patches;  // stable addresses for the records' byte pointers
 std::vector<PatchRecord> patch_records;
+
+void AddUltrawideProjection(Core::Module& eboot, std::vector<MemoryPatch>& patches, float scale) {
+    constexpr u64 rva = 0x1cc20f;
+    u8 code[]{0xc5, 0xfa, 0x5e, 0x85, 0x2c, 0xff, 0xff, 0xff, // vdivss xmm0, xmm0, [rbp-0xd4]
+              0xc5, 0xfa, 0x59, 0x05, 5, 0, 0, 0,              // vmulss xmm0, xmm0, [rip+5]
+              0xe9, 0, 0, 0, 0,                                // jmp site + 8
+              0, 0, 0, 0};                                     // aspect scale
+    const auto site = eboot.GetBaseAddress() + rva;
+    void* page{};
+    constexpr u64 page_size = 0x4000;
+    if (eboot.memory->MapMemory(&page, eboot.GetBaseAddress(), page_size, Core::MemoryProt::CpuReadWrite,
+                                Core::MemoryMapFlags::NoFlags, Core::VMAType::System, "gow3 ultrawide projection"))
+        throw std::runtime_error("Map ultrawide projection");
+    const auto stub = reinterpret_cast<uintptr_t>(page);
+    const s64 to_stub = s64(stub) - s64(site + 5), to_site = s64(site + 8) - s64(stub + 21);
+    if (!std::in_range<s32>(to_stub) || !std::in_range<s32>(to_site))
+        throw std::runtime_error("Ultrawide projection stub out of rel32 range");
+
+    const s32 back = s32(to_site), forward = s32(to_stub);
+    std::memcpy(code + 17, &back, sizeof(back));
+    std::memcpy(code + 21, &scale, sizeof(scale));
+    std::memcpy(page, code, sizeof(code));
+    if (eboot.memory->Protect(stub, page_size, Core::MemoryProt::CpuRead | Core::MemoryProt::CpuExec))
+        throw std::runtime_error("Protect ultrawide projection");
+
+    std::vector<u8> jump{0xe9, 0, 0, 0, 0, 0x0f, 0x1f, 0x00};
+    std::memcpy(jump.data() + 1, &forward, sizeof(forward));
+    patches.push_back({rva, {code, code + 8}, std::move(jump)});
+}
 } // namespace
 } // namespace Gow3
 
@@ -142,6 +172,16 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
             const u32 divisor = site.half ? 2 : 1;
             value(site.rva, (site.height ? 1080 : 1920) / divisor, u32(site.height ? resolution.height : resolution.width) / divisor, site.size);
         }
+        // The guest initializes both aspect ratios to 16:9 regardless of the buffer size. Allow one pixel of rounding for 480p.
+        const int width_error = resolution.AspectDifference();
+        if (width_error > 9 || width_error < -9) {
+            const u32 aspect = std::bit_cast<u32>(float(resolution.width) / float(resolution.height));
+            // Exactly 4:3 in the second field selects the original 16:9 letterbox mode.
+            value(0x1f0c77, 0x3fe38e39, aspect);
+            value(0x1f0c7b, 0x3fe38e39, aspect + (resolution.aspect == AspectRatio::Standard));
+        }
+        if (width_error > 9)
+            AddUltrawideProjection(eboot, patches, float(resolution.width * 9) / (resolution.height * 16));
     }
     value(0x3cd918, 0x50000000, VideoArenaHighByte(config) << 24);
     if (config.msaa != 2) value(0x3cdcd0, 1, std::countr_zero(config.msaa));

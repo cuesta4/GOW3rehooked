@@ -296,6 +296,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .flip_arg = flip_arg,
             .index = index,
             .eop = is_eop,
+            .cinematic = Gow3::GpuThread::CinematicActive(),
             .frame_id = Gow3::Presenter::FrameForFlip(),
         });
 #ifndef _WIN32
@@ -378,9 +379,10 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
                     const auto& slot = request.port->buffer_slots[request.index];
                     // A8R8G8B8: bytes B, G, R, A in memory, the order the renderer's image holds.
                     Gow3::Presenter::Flipped(slot.address_left, slot.group_index >= 0 &&
-                        request.port->groups[slot.group_index].attrib.pixel_format == PixelFormat::A8R8G8B8Srgb, request.frame_id);
+                        request.port->groups[slot.group_index].attrib.pixel_format == PixelFormat::A8R8G8B8Srgb,
+                        request.frame_id, request.cinematic);
                 } else {
-                    Gow3::Presenter::Flipped(0, false, request.frame_id);
+                    Gow3::Presenter::Flipped(0, false, request.frame_id, false);
                 }
                 FRAME_END;
                 flip_us = us(flip_start, Gow3::DiagNow());

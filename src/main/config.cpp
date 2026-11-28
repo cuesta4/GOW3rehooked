@@ -59,7 +59,11 @@ Config LoadConfig(const std::filesystem::path& path) {
         bool valid{};
         if (!seen.insert(key).second) Log("Duplicate config option: " + key);
         if (key == "resolution") {
-            const auto it = std::ranges::find(Resolutions, value, &Resolution::name);
+            // Retire the two test modes while preserving the selected aspect.
+            std::string_view preset = value;
+            if (preset == "1904x816") preset = "2560x1080";
+            if (preset == "1728x1080") preset = "1920x1200";
+            const auto it = std::ranges::find(Resolutions, preset, &Resolution::name);
             if ((valid = it != Resolutions.end())) config.resolution = unsigned(it - Resolutions.begin());
         } else if (key == "fps") {
             const auto it = std::ranges::find_if(FrameRates, [&](const auto& rate) {

@@ -1,11 +1,12 @@
 # EBOOT VA	name	note (gowscope sym add/rm; used by every gowscope output)
-0107c710	MoveCollisionStep	ledge/grapple release: candidate position in xmm0, collision query at 0107CAF4 (#41)
 0105f920	RebaseActor	vtable+0x28 rebase: copies the translation into actor+0xA0 and shifts +0x2E0/+0x150/+0xF0/+0x100 (#41)
 01073180	ActorController	actor's controller: actor+0x238 when actor+0x1C7 & 0x10
+0107c710	MoveCollisionStep	ledge/grapple release: candidate position in xmm0, collision query at 0107CAF4 (#41)
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
 011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta (detoured by the port for #116)
 0117b6d0	AnimationDelta	returns the frame dt for the animation (xmm0)
-0120c350	PadRead	scePadReadState -> PS3-style mask + pressures
+011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)
+0120c350	PadRead	scePadReadState -> PS3-style mask + pressures

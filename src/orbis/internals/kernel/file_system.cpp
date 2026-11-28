@@ -31,7 +31,7 @@
 #include "orbis/core/memory.h"
 #include "ui/game_language.h"
 #include "kernel.h"
-#include "patches/hooks.h" // TEMP shadow trace
+#include "patches/hooks.h"
 #include "present/splash.h"
 #include "gpu/shaders/shader_cache.h"
 #include "gpu/shaders/shader_recipes.h"
@@ -355,7 +355,8 @@ static thread_local std::vector<u8> file_buf{};
 s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
     const auto* memory = Core::Memory::Instance();
     // Invalidate up to the actual number of bytes that could be read.
-    const auto remaining = file->GetSize() - file->Tell();
+    const auto offset = file->Tell();
+    const auto remaining = file->GetSize() - offset;
     memory->InvalidateMemory(reinterpret_cast<VAddr>(buf), std::min<u64>(nbytes, remaining));
     if (file_buf.capacity() < nbytes) {
         file_buf.reserve(nbytes);
@@ -364,6 +365,7 @@ s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
     if (bytes < 0) {
         return bytes;
     }
+    Gow3::PatchAspectAssets(file->m_guest_name, offset, {file_buf.data(), size_t(bytes)});
     std::memcpy(buf, file_buf.data(), bytes);
     // Without page protection on cached images, an upload during the read would keep the partial contents.
     memory->InvalidateMemory(reinterpret_cast<VAddr>(buf), u64(bytes));

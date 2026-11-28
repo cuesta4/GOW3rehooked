@@ -13,9 +13,8 @@ enum class AntiAliasing { None, Cmaa2, Faaa };
 enum class ScalingFilter { Bilinear, Fsr1 };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
-// Output resolutions of the resolution patches (God_of_War_III_Remastered.xml, kvicken + cuesta4).
 // Base video arena in the stock eboot is 0x50000000 (1280 MiB), high byte 0x50.
-// Every option enlarges the Video Arena (`arena` is the high byte of its size, where 1 unit = 16 MiB).
+// The arena size is encoded in units of 16 MiB.
 // Extra DMEM is aligned strictly 1:1 with the additional video memory requested over base.
 inline constexpr unsigned BaseVideoArenaHighByte = 0x50;
 inline constexpr unsigned BaseVideoArenaMb = BaseVideoArenaHighByte * 16; // 1280 MiB
@@ -24,27 +23,43 @@ inline constexpr unsigned CalculateExtraDmemMb(unsigned arena_high_byte) {
     return arena_high_byte > BaseVideoArenaHighByte ? (arena_high_byte - BaseVideoArenaHighByte) * 16 : 0;
 }
 
+enum class AspectRatio { Wide, Tall, Ultrawide, SuperUltrawide, Standard, Classic };
+inline constexpr std::string_view AspectRatioNames[]{"16:9", "16:10", "21:9", "32:9", "4:3", "5:4"};
+
 struct Resolution {
     std::string_view name;
     int width, height;
-    unsigned arena;
-    unsigned dmem_mb;
-
-    constexpr Resolution(std::string_view n, int w, int h, unsigned a)
-        : name(n), width(w), height(h), arena(a), dmem_mb(CalculateExtraDmemMb(a)) {}
-
-    constexpr Resolution(std::string_view n, int w, int h, unsigned a, unsigned d)
-        : name(n), width(w), height(h), arena(a), dmem_mb(d) {}
+    AspectRatio aspect = AspectRatio::Wide;
+    constexpr int AspectDifference() const { return width * 9 - height * 16; }
 };
-inline constexpr std::array<Resolution, 6> Resolutions{{
-    {"480p", 854, 480, 0x70},
-    {"720p", 1280, 720, 0x70},
-    {"1080p", 1920, 1080, 0x70},
-    {"1440p", 2560, 1440, 0x78},
-    {"1800p", 3200, 1800, 0x82},
-    {"2160p", 3840, 2160, 0x8e},
-}};
-inline constexpr unsigned NativeResolution = 2;
+inline constexpr auto Resolutions = std::to_array<Resolution>({
+    {"480p", 854, 480},
+    {"720p", 1280, 720},
+    {"1366x768", 1366, 768},
+    {"900p", 1600, 900},
+    {"1080p", 1920, 1080},
+    {"1440p", 2560, 1440},
+    {"1800p", 3200, 1800},
+    {"2160p", 3840, 2160},
+    {"1280x800", 1280, 800, AspectRatio::Tall},
+    {"1440x900", 1440, 900, AspectRatio::Tall},
+    {"1680x1050", 1680, 1050, AspectRatio::Tall},
+    {"1920x1200", 1920, 1200, AspectRatio::Tall},
+    {"2560x1600", 2560, 1600, AspectRatio::Tall},
+    {"2560x1080", 2560, 1080, AspectRatio::Ultrawide},
+    {"3440x1440", 3440, 1440, AspectRatio::Ultrawide},
+    {"3840x1600", 3840, 1600, AspectRatio::Ultrawide},
+    {"5120x2160", 5120, 2160, AspectRatio::Ultrawide},
+    {"3840x1080", 3840, 1080, AspectRatio::SuperUltrawide},
+    {"5120x1440", 5120, 1440, AspectRatio::SuperUltrawide},
+    {"1280x960", 1280, 960, AspectRatio::Standard},
+    {"1440x1080", 1440, 1080, AspectRatio::Standard},
+    {"1920x1440", 1920, 1440, AspectRatio::Standard},
+    {"2048x1536", 2048, 1536, AspectRatio::Standard},
+    {"2560x1920", 2560, 1920, AspectRatio::Standard},
+    {"1280x1024", 1280, 1024, AspectRatio::Classic},
+});
+inline constexpr unsigned NativeResolution = 4;
 inline constexpr std::array<unsigned, 3> MsaaLevels{1, 2, 4};
 inline constexpr std::array<unsigned, 4> AnisotropyLevels{0, 4, 8, 16}; // 0 keeps the game's samplers
 struct FrameRate {
@@ -95,9 +110,16 @@ struct Config {
 // headroom in proportion to the frame's pixels, 256 MiB at 3840x2160 (about 32 bytes a pixel).
 inline constexpr unsigned VideoArenaHighByte(const Config& c) {
     const Resolution& r = Resolutions[c.resolution];
-    const unsigned long long msaa = c.msaa > 2 ? 13ull * r.width * r.height * (c.msaa - 2) : 0;
-    const unsigned long long headroom = (256ull << 20) * r.width * r.height / (3840ull * 2160ull);
-    return r.arena + unsigned((msaa + headroom + (16ull << 20) - 1) >> 24);
+    constexpr auto pixels_1080p = 1920ull * 1080, pixels_4k = 3840ull * 2160;
+    constexpr auto span = pixels_4k - pixels_1080p;
+    const auto pixels = static_cast<unsigned long long>(r.width) * r.height;
+    // Keep the 1080p floor and grow at the rate of the original 1080p and 4K presets.
+    const auto above_1080p = pixels > pixels_1080p ? pixels - pixels_1080p : 0;
+    const auto arena = 0x70 + ((0x8e - 0x70) * above_1080p + span - 1) / span;
+    const auto msaa = c.msaa > 2 ? 13 * pixels * (c.msaa - 2) : 0;
+    // Reserve another 128 MiB at every resolution for the title-menu corruption test.
+    const auto headroom = (128ull << 20) + (256ull << 20) * pixels / pixels_4k;
+    return unsigned(arena + ((msaa + headroom + (16ull << 20) - 1) >> 24));
 }
 Config LoadConfig(const std::filesystem::path& path);
 void SaveMenuConfig(const std::filesystem::path& path, const Config& config);

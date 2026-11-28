@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "patches/hooks_internal.h"
+#include <algorithm>
+#include <cmath>
+#include <immintrin.h>
+
+namespace Gow3::Hooks {
+namespace {
+struct alignas(16) CollisionHit {
+    __m128 point, normal;
+    float distance;
+    u32 unknown;
+    uintptr_t node, surface;
+    u8 extra[40];
+};
+static_assert(sizeof(CollisionHit) == 0x60 && offsetof(CollisionHit, node) == 0x28);
+using RayQuery = u32(PS4_SYSV_ABI*)(__m128, __m128, u64, u64, u64, u64, u64, u64);
+using ContactQuery = u64(PS4_SYSV_ABI*)(__m128, __m128, u64, u64, u64, u64, u64, u64);
+using ModeQuery = u64(PS4_SYSV_ABI*)(uintptr_t, u32, u32, uintptr_t, __m128*);
+using MotionPhysics = __m128(PS4_SYSV_ABI*)(uintptr_t, uintptr_t);
+RayQuery original_ray_query;
+ContactQuery original_hang_query;
+ModeQuery original_mode_query;
+MotionPhysics original_motion_physics, original_air_motion;
+using AnimationStep = float(PS4_SYSV_ABI*)(uintptr_t);
+AnimationStep original_animation_step;
+using EntrySensor = void(PS4_SYSV_ABI*)(const u8*, uintptr_t, int);
+EntrySensor original_entry_sensor;
+struct CornerMotion { uintptr_t actor; __m128 offset; bool valid{}; };
+thread_local CornerMotion* corner_motion{};
+struct AirFrame { uintptr_t actor, context; __m128 offset; float weight; bool applied{}; };
+thread_local AirFrame* air_frame{};
+
+uintptr_t MainActor() {
+    const auto table = *Guest<const uintptr_t*>(0x44c098);
+    return table ? *reinterpret_cast<const uintptr_t*>(table + 0x18) : 0;
+}
+
+// The forge approach replaces the active WAD list. Returning to the dock bypasses LoadHds125,
+// even when the checkpoint has retained Hds125's entity state (#119).
+void PS4_SYSV_ABI EnterHadesRopeZone(const u8* sensor, uintptr_t actor, int event) {
+    original_entry_sensor(sensor, actor, event);
+    if (event != 2 || !actor || actor != *Guest<const uintptr_t*>(0x40d110) || *Guest<const u32*>(0x44cbb0) != 5)
+        return;
+
+    const auto id = *reinterpret_cast<const u16*>(sensor + 0x52);
+    // Hds100's rope tutorial, drop prompt and three encounters share the entry sensor class.
+    if (id != 429 && id != 431 && (id < 505 || id > 507)) return;
+    const auto* area = *reinterpret_cast<const u8* const*>(sensor + 0x78);
+    const auto* wad = *reinterpret_cast<const u8* const*>(area + 0xe8);
+    if (!wad || std::strcmp(*reinterpret_cast<const char* const*>(wad + 0x50) + 0x48, "WAD_Hds100")) return;
+
+    // Global variable 2 in Hds100's script context is SecondVisit, also the guard on LoadHds125.
+    const auto globals = *reinterpret_cast<const s32*>(area + 0x10);
+    const auto visit = Guest<const s16*>(0x40d2d0)[globals + 2];
+    if (visit < 0 || Guest<const u32*>(0x40d910)[visit * 10]) return;
+
+    constexpr u32 requested = 1, visible = 2, ready = 0x80000;
+    auto* row = Guest<u8*>(0x4551f0);
+    for (s32 i = 0, count = *Guest<const s32*>(0x4551c0); i < count; ++i, row += 0x48) {
+        const auto* name = reinterpret_cast<const char*>(row + 0x30);
+        if (std::strcmp(name, "Hds125")) continue;
+        auto& flags = *reinterpret_cast<u32*>(row + 0x14);
+        if ((flags & (requested | visible | ready)) == (requested | visible | ready)) return;
+        // Change just this entry. The native scheduler handles dependencies and the saved entity state.
+        flags |= requested | visible;
+        Guest<void(PS4_SYSV_ABI*)(u8*)>(0x103960)(row);
+        if (flags & ready) {
+            const auto* slot = Guest<const u8*(PS4_SYSV_ABI*)(const u8*)>(0x102f30)(row);
+            if (slot) Guest<void(PS4_SYSV_ABI*)(const void*)>(0x100d90)(*reinterpret_cast<const void* const*>(slot + 0xe8));
+        } else {
+            Guest<void(PS4_SYSV_ABI*)(int, const char* const*)>(0x102f80)(1, &name);
+        }
+        return;
+    }
+}
+__m128 ActorCenterOffset(uintptr_t actor) {
+    const auto offset = _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x180));
+    return _mm_add_ps(_mm_add_ps(
+        _mm_mul_ps(_mm_shuffle_ps(offset, offset, 0), _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x70))),
+        _mm_mul_ps(_mm_shuffle_ps(offset, offset, 0x55), _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x80)))),
+        _mm_mul_ps(_mm_shuffle_ps(offset, offset, 0xaa), _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x90))));
+}
+float Dot3(__m128 a, __m128 b) {
+    const auto p = _mm_mul_ps(a, b);
+    return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(p, _mm_shuffle_ps(p, p, 0x55)), _mm_shuffle_ps(p, p, 0xaa)));
+}
+u32 ContactFlags(uintptr_t surface) {
+    if (!surface) return 0;
+    const auto* p = reinterpret_cast<const u8*>(surface + *Guest<const u32*>(0x420500));
+    return u32(p[0]) << 24 | u32(p[1]) << 16 | u32(p[2]) << 8 | p[3];
+}
+
+// 010970F0: blade air motion. At higher rates the pivot displacement repeats every frame; ProbeMotionPhysics
+// keeps its 59.94 Hz share.
+__m128 PS4_SYSV_ABI ResolveBladeAirMotion(uintptr_t actor, uintptr_t context) {
+    const auto animation = *reinterpret_cast<const uintptr_t*>(actor + 0x508);
+    const float delta = *reinterpret_cast<const float*>(context + 0x148);
+    const float weight = 1.f - delta * 59.94f;
+    const bool correct = actor == MainActor() && (*reinterpret_cast<const u32*>(actor + 0x1c0) & 4) &&
+        !(*reinterpret_cast<const u32*>(actor + 0xb0c) & 0x2000) && animation &&
+        *reinterpret_cast<const u16*>(animation + 0x164) == 0x3c && delta > 0 && weight > 0.0001f &&
+        *reinterpret_cast<const float*>(actor + 0x18c) == 0;
+    AirFrame frame{actor, context, correct ? ActorCenterOffset(actor) : _mm_setzero_ps(), weight};
+    const auto previous = air_frame;
+    air_frame = correct ? &frame : nullptr;
+    const auto result = original_air_motion(actor, context);
+    air_frame = previous;
+    return result;
+}
+// 0109FD20
+__m128 PS4_SYSV_ABI ProbeMotionPhysics(uintptr_t actor, uintptr_t context) {
+    if (air_frame && air_frame->actor == actor && air_frame->context == context && !air_frame->applied) {
+        air_frame->applied = true;
+        alignas(16) float direction[4];
+        _mm_store_ps(direction, _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x90)));
+        const float length = std::hypot(direction[0], direction[2]);
+        if (std::isfinite(length) && length > 0.0001f) {
+            // Air control is horizontal; yaw convergence must not retain the wall's pitch.
+            const float x = direction[0] / length, z = direction[2] / length;
+            _mm_storeu_ps(reinterpret_cast<float*>(actor + 0x70), _mm_setr_ps(z, 0, -x, 0));
+            _mm_storeu_ps(reinterpret_cast<float*>(actor + 0x80), _mm_setr_ps(0, 1, 0, 0));
+            _mm_storeu_ps(reinterpret_cast<float*>(actor + 0x90), _mm_setr_ps(x, 0, z, 0));
+            const auto offset = ActorCenterOffset(actor);
+            // Retain the 59.94 Hz pivot motion instead of repeating its full displacement every frame.
+            const auto correction = _mm_mul_ps(_mm_sub_ps(air_frame->offset, offset), _mm_set1_ps(air_frame->weight));
+            _mm_storeu_ps(reinterpret_cast<float*>(actor + 0xa0), _mm_add_ps(
+                _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0xa0)), correction));
+        }
+    }
+    return original_motion_physics(actor, context);
+}
+
+using PrepareActorMotion = void(PS4_SYSV_ABI*)(uintptr_t, u32, uintptr_t);
+using RebaseActor = void(PS4_SYSV_ABI*)(uintptr_t, const __m128*);
+PrepareActorMotion original_prepare_actor_motion;
+RebaseActor original_rebase_actor;
+struct GrappleRelease { uintptr_t object; bool hanging, blending; };
+struct GrappleMotionStep { uintptr_t actor; float share; };
+thread_local GrappleRelease grapple_release{};
+thread_local GrappleMotionStep* grapple_motion_step{};
+
+// 010800F0 sees the change from grapple motion to collision-only motion before the actor becomes airborne.
+void PS4_SYSV_ABI PrepareGrappleRelease(uintptr_t actor, u32 mode, uintptr_t context) {
+    if (actor != MainActor()) {
+        original_prepare_actor_motion(actor, mode, context);
+        return;
+    }
+    const auto object = *reinterpret_cast<const uintptr_t*>(actor + 8);
+    const auto state = *reinterpret_cast<const u16*>(actor + 0x1c0);
+    const auto motion = *reinterpret_cast<const u32*>(context + 0x16c);
+    const float blend = *reinterpret_cast<const float*>(actor + 0x1a8);
+    const bool releasing = object && grapple_release.object == object && motion == 1 &&
+        ((state == 0x4000 && grapple_release.hanging && blend < 1.f) ||
+         ((state == 0x4000 || state == 8) && grapple_release.blending));
+    // Apply once more when the blend ends. The object can still hold the last blended pose.
+    grapple_release = {object, state == 0x4000 && motion == 0x17, releasing && blend < 1.f};
+    const float share = *reinterpret_cast<const float*>(context + 0x148) * GameFrameRate(60);
+    GrappleMotionStep step{actor, share};
+    const auto previous = grapple_motion_step;
+    grapple_motion_step = releasing && share > 0.f && share < 1.f ? &step : nullptr;
+    original_prepare_actor_motion(actor, mode, context);
+    grapple_motion_step = previous;
+}
+
+// 010E8C99 feeds the actor's own visual origin back into physics. Keep its 59.94 Hz displacement share.
+void PS4_SYSV_ABI RebaseGrappleRelease(uintptr_t actor, const __m128* pose) {
+    const auto* step = grapple_motion_step;
+    if (step && actor == step->actor && Caller(__builtin_return_address(0)) == 0x010e8c9c) {
+        const auto object = *reinterpret_cast<const uintptr_t*>(actor + 8);
+        if (object && *reinterpret_cast<const s16*>(object + 0x80) == -1 &&
+            !*reinterpret_cast<const uintptr_t*>(object + 0x28)) {
+            const auto position = _mm_load_ps(reinterpret_cast<const float*>(actor + 0xa0));
+            const auto delta = _mm_mul_ps(_mm_sub_ps(pose[3], position), _mm_set1_ps(step->share));
+            const __m128 adjusted[]{pose[0], pose[1], pose[2], _mm_blend_ps(_mm_add_ps(position, delta), pose[3], 8)};
+            original_rebase_actor(actor, adjusted);
+            return;
+        }
+    }
+    original_rebase_actor(actor, pose);
+}
+
+// 010597A0: hang contact. During a ledge corner (ResolveLedgeMotion) a rejected hang retries pushed off the wall.
+u64 PS4_SYSV_ABI HangContact(__m128 start, __m128 second, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    const auto caller = Caller(__builtin_return_address(0));
+    auto result = original_hang_query(start, second, a, b, c, d, e, f);
+    if (caller == 0x1098cc1 && result == 8 && (d & 0x30) && corner_motion && corner_motion->actor == a &&
+        (*reinterpret_cast<const u32*>(a + 0x1c0) & 0x14) == 4 && *reinterpret_cast<const float*>(a + 0x124) < 0) {
+        CollisionHit wall;
+        std::memcpy(&wall, Guest<const void*>(0x466330), sizeof(wall));
+        const auto normal = _mm_loadu_ps(reinterpret_cast<const float*>(a + 0x310));
+        const auto position = _mm_loadu_ps(reinterpret_cast<const float*>(b));
+        const float radius = *reinterpret_cast<const float*>(a + 0x178) * 0.5f;
+        const float distance = Dot3(_mm_sub_ps(position, wall.point), normal);
+        const auto bits = *reinterpret_cast<const u32*>(c) & *reinterpret_cast<const u32*>(c + 4) & 31;
+        bool supported = (bits & (bits - 1)) && wall.node &&
+            wall.surface == *reinterpret_cast<const uintptr_t*>(a + 0x330) &&
+            Dot3(wall.normal, normal) > 0.995f && Dot3(normal, normal) > 0.995f && Dot3(normal, normal) < 1.005f &&
+            std::abs(Dot3(normal, _mm_loadu_ps(reinterpret_cast<const float*>(a + 0x80)))) < 0.1f;
+        const auto* contacts = *reinterpret_cast<const CollisionHit* const*>(c + 8);
+        for (u32 i = 0; supported && i < 5; ++i) {
+            if (!(bits & (1u << i))) continue;
+            supported = contacts[i].node &&
+                *reinterpret_cast<const uintptr_t*>(contacts[i].node + 0x28) == *reinterpret_cast<const uintptr_t*>(wall.node + 0x28) &&
+                (ContactFlags(contacts[i].surface) & 1) &&
+                Dot3(contacts[i].normal, _mm_loadu_ps(reinterpret_cast<const float*>(a + 0x80))) > 0.85f;
+        }
+        if (supported && distance >= 0 && distance < radius) {
+            // The mode dispatcher discards this local proposal on failure; publish the offset after it returns.
+            const auto offset = _mm_mul_ps(normal, _mm_set1_ps(radius - distance));
+            const auto retry = original_ray_query(position, _mm_add_ps(position, offset), a, b, c, d, e, f);
+            std::memcpy(Guest<void*>(0x466330), &wall, sizeof(wall));
+            if (!retry) { corner_motion->offset = offset; corner_motion->valid = true; }
+        }
+    }
+    return result;
+}
+// 011517B0, an animation's step of the frame. SCR_ChargedPress (0112BCE0, the push kick's charge in MOV_PushKick) holds the
+// charge at 0112BF25 once the charge animation's time plus two steps reaches its end; the move leaves on that end. At
+// 29.97 Hz the two steps cover 67 ms, at 120 FPS 17 ms, and when the time of the frame before the end fell short of that
+// window the move left with X held, kicking by itself. The step there is the 29.97 Hz one at higher rates.
+float PS4_SYSV_ABI ChargeAnimationStep(uintptr_t animation) {
+    const float step = original_animation_step(animation), dt = *Guest<const float*>(0x3cdca0);
+    if (Caller(__builtin_return_address(0)) != 0x112bf2a || !(dt > 0) || dt * 29.97f >= 1) return step;
+    return step / (dt * 29.97f);
+}
+// 0109AC00
+u64 PS4_SYSV_ABI ResolveLedgeMotion(uintptr_t actor, u32 mode, u32 flags, uintptr_t context, __m128* position) {
+    if (Caller(__builtin_return_address(0)) != 0x109d038 || mode != 5 || !position || actor != MainActor())
+        return original_mode_query(actor, mode, flags, context, position);
+    CornerMotion motion{actor, _mm_setzero_ps()};
+    const auto previous = corner_motion;
+    corner_motion = &motion;
+    const auto result = original_mode_query(actor, mode, flags, context, position);
+    corner_motion = previous;
+    if (!result && motion.valid)
+        _mm_storeu_ps(reinterpret_cast<float*>(position),
+                      _mm_add_ps(_mm_loadu_ps(reinterpret_cast<const float*>(position)), motion.offset));
+    return result;
+}
+// 01156D10: ledge support ray. This call site already accepted both lower wall contacts; bridge only a small,
+// continuous seam.
+u32 PS4_SYSV_ABI QueryLedgeSupport(__m128 start, __m128 end, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    auto result = original_ray_query(start, end, a, b, c, d, e, f);
+    if (result || Caller(__builtin_return_address(0)) != 0x105bfa7) return result;
+    auto actor = MainActor();
+    if (!actor || *Guest<const uintptr_t*>(0x466300) != *reinterpret_cast<const uintptr_t*>(actor + 8) ||
+        !(*reinterpret_cast<const u32*>(actor + 0x1c0) & 0x10) || !(*reinterpret_cast<const u32*>(actor + 0x1c4) & 0x200))
+        return result;
+    const float span = *reinterpret_cast<const float*>(actor + 0x170) / 60.f;
+    const auto offset = _mm_mul_ps(_mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x70)), _mm_set1_ps(span));
+    CollisionHit original, first, second;
+    std::memcpy(&original, Guest<const void*>(0x466330), sizeof(original));
+    const u32 left = original_ray_query(_mm_add_ps(start, offset), _mm_add_ps(end, offset), a, b, c, d, e, f);
+    std::memcpy(&first, Guest<const void*>(0x466330), sizeof(first));
+    const u32 right = original_ray_query(_mm_sub_ps(start, offset), _mm_sub_ps(end, offset), a, b, c, d, e, f);
+    std::memcpy(&second, Guest<const void*>(0x466330), sizeof(second));
+    const auto wall_normal = _mm_loadu_ps(reinterpret_cast<const float*>(actor + 0x310));
+    const auto residual = _mm_sub_ps(_mm_sub_ps(first.point, second.point), _mm_add_ps(offset, offset));
+    const bool bridge = left && right && first.node && second.node &&
+        *reinterpret_cast<const uintptr_t*>(first.node + 0x28) == *reinterpret_cast<const uintptr_t*>(second.node + 0x28) &&
+        (ContactFlags(first.surface) & 0x80218) && (ContactFlags(second.surface) & 0x80218) &&
+        Dot3(first.normal, wall_normal) > 0.995f && Dot3(second.normal, wall_normal) > 0.995f &&
+        Dot3(first.normal, second.normal) > 0.995f && Dot3(residual, residual) <= 4.f * span * span;
+    if (bridge) {
+        first.point = _mm_mul_ps(_mm_add_ps(first.point, second.point), _mm_set1_ps(0.5f));
+        first.normal = _mm_add_ps(first.normal, second.normal);
+        first.normal = _mm_div_ps(first.normal, _mm_sqrt_ps(_mm_set1_ps(Dot3(first.normal, first.normal))));
+        first.distance = (first.distance + second.distance) * 0.5f;
+        std::memcpy(Guest<void*>(0x466330), &first, sizeof(first));
+        return left;
+    }
+    std::memcpy(Guest<void*>(0x466330), &original, sizeof(original));
+    return result;
+}
+} // namespace
+
+void AddGameplayHooks(Detours& detours, const Config& config) {
+    constexpr u8 ray[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                       0x53, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00};
+    constexpr u8 hang[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                        0x53, 0x48, 0x81, 0xec, 0x38, 0x03, 0x00, 0x00};
+    constexpr u8 mode[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                        0x53, 0x48, 0x83, 0xec, 0x78};
+    constexpr u8 physics[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0x49, 0x89, 0xf6, 0x48, 0x89, 0xfb};
+    constexpr u8 air[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x40};
+    original_ray_query = reinterpret_cast<RayQuery>(PrepareTrampoline(0x156d10, ray));
+    original_hang_query = reinterpret_cast<ContactQuery>(PrepareTrampoline(0x597a0, hang));
+    original_mode_query = reinterpret_cast<ModeQuery>(PrepareTrampoline(0x9ac00, mode));
+    original_motion_physics = reinterpret_cast<MotionPhysics>(PrepareTrampoline(0x9fd20, physics));
+    original_air_motion = reinterpret_cast<MotionPhysics>(PrepareTrampoline(0x970f0, air));
+    constexpr u8 entry_sensor[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0xfb};
+    original_entry_sensor = reinterpret_cast<EntrySensor>(PrepareTrampoline(0x11180, entry_sensor));
+    detours.insert(detours.end(), {
+        {0x156d10, reinterpret_cast<const void*>(QueryLedgeSupport)},
+        {0x597a0, reinterpret_cast<const void*>(HangContact)},
+        {0x9ac00, reinterpret_cast<const void*>(ResolveLedgeMotion)},
+        {0x9fd20, reinterpret_cast<const void*>(ProbeMotionPhysics)},
+        {0x970f0, reinterpret_cast<const void*>(ResolveBladeAirMotion)},
+        {0x11180, reinterpret_cast<const void*>(EnterHadesRopeZone)},
+    });
+    if (config.fps > 60) {
+        constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                      0x53, 0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00};
+        constexpr u8 rebase_actor[]{0xc5, 0xf8, 0x28, 0x46, 0x30, 0xc5, 0xf8, 0x5c, 0x87, 0xa0, 0x00, 0x00, 0x00,
+                                   0xc5, 0xf8, 0x58, 0x8f, 0xe0, 0x02, 0x00, 0x00};
+        original_prepare_actor_motion = reinterpret_cast<PrepareActorMotion>(PrepareTrampoline(0x800f0, prepare_motion));
+        original_rebase_actor = reinterpret_cast<RebaseActor>(PrepareTrampoline(0x5f920, rebase_actor));
+        detours.emplace_back(0x800f0, reinterpret_cast<const void*>(PrepareGrappleRelease));
+        detours.emplace_back(0x5f920, reinterpret_cast<const void*>(RebaseGrappleRelease));
+    }
+    if (config.fps > 30) {
+        constexpr u8 step[]{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0xc5, 0xfa, 0x10, 0x47, 0x20,
+                            0xc5, 0xfa, 0x11, 0x45, 0xfc};
+        original_animation_step = reinterpret_cast<AnimationStep>(PrepareTrampoline(0x1517b0, step));
+        detours.emplace_back(0x1517b0, reinterpret_cast<const void*>(ChargeAnimationStep));
+    }
+}
+} // namespace Gow3::Hooks
