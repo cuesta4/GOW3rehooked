@@ -91,10 +91,13 @@ struct Config {
 // MSAA above the game's 2x grows its two color targets and its depth/stencil (4 + 4 + 4 + 1 bytes a sample) inside the
 // Video Arena, and the texture heap (the arena's largest free block - 256 MiB) loses them: at 2160p 4x it fell to 768 MiB
 // and streaming overflowed it, so failed allocations left textures sharing one block (#97). Those bytes go back here.
+// Streaming also overflowed the per-resolution heap at 2160p 1x (banded floor normal maps) until 256 MiB more were added:
+// headroom in proportion to the frame's pixels, 256 MiB at 3840x2160 (about 32 bytes a pixel).
 inline constexpr unsigned VideoArenaHighByte(const Config& c) {
     const Resolution& r = Resolutions[c.resolution];
     const unsigned long long msaa = c.msaa > 2 ? 13ull * r.width * r.height * (c.msaa - 2) : 0;
-    return r.arena + unsigned((msaa + (16ull << 20) - 1) >> 24);
+    const unsigned long long headroom = (256ull << 20) * r.width * r.height / (3840ull * 2160ull);
+    return r.arena + unsigned((msaa + headroom + (16ull << 20) - 1) >> 24);
 }
 Config LoadConfig(const std::filesystem::path& path);
 void SaveMenuConfig(const std::filesystem::path& path, const Config& config);
