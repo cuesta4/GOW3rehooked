@@ -248,6 +248,8 @@ RayQuery original_ray_query;
 ContactQuery original_hang_query;
 ModeQuery original_mode_query;
 MotionPhysics original_motion_physics, original_air_motion;
+using AnimationStep = float(PS4_SYSV_ABI*)(uintptr_t);
+AnimationStep original_animation_step;
 struct CornerMotion { uintptr_t actor; __m128 offset; bool valid{}; };
 thread_local CornerMotion* corner_motion{};
 struct AirFrame { uintptr_t actor, context; __m128 offset; float weight; bool applied{}; };
@@ -516,6 +518,15 @@ u64 PS4_SYSV_ABI HangContact(__m128 start, __m128 second, u64 a, u64 b, u64 c, u
         }
     }
     return result;
+}
+// 011517B0, an animation's step of the frame. SCR_ChargedPress (0112BCE0, the push kick's charge in MOV_PushKick) holds the
+// charge at 0112BF25 once the charge animation's time plus two steps reaches its end; the move leaves on that end. At
+// 29.97 Hz the two steps cover 67 ms, at 120 FPS 17 ms, and when the time of the frame before the end fell short of that
+// window the move left with X held, kicking by itself. The step there is the 29.97 Hz one at higher rates.
+float PS4_SYSV_ABI ChargeAnimationStep(uintptr_t animation) {
+    const float step = original_animation_step(animation), dt = *Guest<const float*>(0x3cdca0);
+    if (Caller(__builtin_return_address(0)) != 0x112bf2a || !(dt > 0) || dt * 29.97f >= 1) return step;
+    return step / (dt * 29.97f);
 }
 // 0109AC00
 u64 PS4_SYSV_ABI ResolveLedgeMotion(uintptr_t actor, u32 mode, u32 flags, uintptr_t context, __m128* position) {
@@ -1689,6 +1700,12 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
         original_rebase_actor = reinterpret_cast<RebaseActor>(PrepareTrampoline(0x5f920, rebase_actor));
         detours.emplace_back(0x800f0, reinterpret_cast<const void*>(PrepareGrappleRelease));
         detours.emplace_back(0x5f920, reinterpret_cast<const void*>(RebaseGrappleRelease));
+    }
+    if (config.fps > 30) {
+        constexpr u8 step[]{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0xc5, 0xfa, 0x10, 0x47, 0x20,
+                            0xc5, 0xfa, 0x11, 0x45, 0xfc};
+        original_animation_step = reinterpret_cast<AnimationStep>(PrepareTrampoline(0x1517b0, step));
+        detours.emplace_back(0x1517b0, reinterpret_cast<const void*>(ChargeAnimationStep));
     }
     if (config.nvidia_reflex) {
         constexpr u8 input[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
