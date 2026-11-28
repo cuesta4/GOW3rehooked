@@ -13,8 +13,11 @@ code changes). Output: JSON lines (text for `fn`, `xref`, `grep`, `disasm`); err
 ## Addresses
 
 - A number in `0x01000000..0x02B48000` is an **EBOOT (Ghidra) VA** (`FUN_0112bce0` → `0x0112bce0`); the per-run delta
-  is applied for you. Any other number is a live address. Anything else is JS evaluated in the game:
-  `'G.mainActor().add(0x3f08)'`, `'va(0x0144c098).readPointer()'`.
+  is applied for you. Symbol names from `symbols.tsv` or `gow3.c` (with optional `+0xoff`, e.g. `BuildCameraProjection+0x14`)
+  also resolve in `read`, `disasm`, `trace` (and `--caller`), `probe`, `watch`, and `snap`. Any other number is a live address.
+  Anything else is JS evaluated in the game: `'G.mainActor().add(0x3f08)'`, `'va(0x0144c098).readPointer()'`.
+- Pass `--pid PID` on any command (or set `GOWSCOPE_PID`) to target a specific `gow3.exe`; the daemon switches sessions
+  automatically and fails with exit code 2 if that PID is not running.
 - Names come from `symbols.tsv` first (`gowscope sym VA NAME NOTE` adds one; commit it with the fix), then from the
   decompiled function containing the VA (`FUN_x+0xoff`).
 
@@ -34,11 +37,12 @@ Use `--module libc` or `--module libSceFios2` with `fn`, `xref` and `grep` to in
 
 ```
 gowscope state                                   # frame, dt, delta, Kratos actor, position, move name, move frames, buttons
-gowscope eval 'G.dt() * 60'                      # expression...
+gowscope eval 'G.dt() * 60'                      # expression... (Promises/await supported; --timeout S)
 gowscope eval 'const a = G.mainActor(); return {pos: G.position(a), x: (G.buttons(a) >> 6) & 1}'   # ...or body
 gowscope read 'G.mainActor()' 0x100              # per qword: hex, u32 x2, f32 x2, pointer + what it points to
 gowscope disasm 0x0112bf1c 20                    # live code; call/jmp targets and rip-relative operands named
-gowscope trace 0x0117b6d0 --leave 'step=retf' --leave 'dt=G.dt()' --max 20
+gowscope trace BuildCameraProjection --let 'cam=args[0]' --enter 'fov=cam.add(0x10).readFloat()' --max 20
+gowscope trace SCR_RepeatPress --state --when 'G.buttons(actor) !== 0' --max 10   # event-triggered state capture
 gowscope trace 0x01073180 --caller 0x01141da8 --enter 'a0=args[0]' --leave 'ret=ret' --max 5
 gowscope trace 0x0117b6d0 --do-leave 'c.retf = 0' --max 100   # change the call: args (c.setArg/setF) or the return
 gowscope probe 0x0117b71b --field 'x0=r.f(0)' --field 'rax=r.rax.toInt32()' --field 'zf=r.zf'   # mid-function registers

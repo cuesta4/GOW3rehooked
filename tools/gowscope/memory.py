@@ -7,7 +7,7 @@
 Integers below 0x01000000..0x02B48000 are live addresses; inside it they are EBOOT VAs (+delta), as in gow3_probe.
 Reads are thread-safe; on free-threaded Python they run in parallel.
 """
-import ctypes, ctypes.wintypes as wt, struct, sys, time, pathlib
+import ctypes, ctypes.wintypes as wt, os, struct, sys, time, pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import names as wad_names
@@ -32,24 +32,44 @@ class PE32(ctypes.Structure):
                 ('threads', wt.DWORD), ('parent', wt.DWORD), ('prio', ctypes.c_long), ('flags', wt.DWORD), ('exe', ctypes.c_wchar * 260)]
 
 
-def find_pid(name='gow3.exe'):
-    snap = k32.CreateToolhelp32Snapshot(2, 0)
+def find_pids(name='gow3.exe'):
+    snap, out = k32.CreateToolhelp32Snapshot(2, 0), []
     try:
         e = PE32(size=ctypes.sizeof(PE32))
         ok = k32.Process32FirstW(snap, ctypes.byref(e))
         while ok:
-            if e.exe.lower() == name: return e.pid
+            if e.exe.lower() == name: out.append(e.pid)
             ok = k32.Process32NextW(snap, ctypes.byref(e))
     finally:
         k32.CloseHandle(snap)
+    return out
+
+
+def find_pid(name='gow3.exe'):
+    pids = find_pids(name)
+    return pids[0] if pids else None
 
 
 class Game:
-    def __init__(self, wait=True):
-        while not (pid := find_pid()):
-            if not wait: raise RuntimeError('gow3.exe is not running')
-            time.sleep(1)
-        self.pid, self.handle = pid, k32.OpenProcess(0x0410, False, pid)  # QUERY_INFORMATION | VM_READ
+    def __init__(self, wait=True, pid=None):
+        if pid is None and os.environ.get('GOWSCOPE_PID'):
+            pid = int(os.environ['GOWSCOPE_PID'])
+        if pid is not None:
+            handle = k32.OpenProcess(0x0410, False, pid)
+            if not handle: raise RuntimeError(f'target process {pid} is not running')
+            self.pid, self.handle = pid, handle
+        else:
+            while True:
+                pids = find_pids()
+                if len(pids) > 1:
+                    raise RuntimeError(f'{len(pids)} gow3.exe processes ({pids}): close one or pass --pid / set GOWSCOPE_PID')
+                if pids:
+                    pid = pids[0]
+                    break
+                if not wait: raise RuntimeError('gow3.exe is not running')
+                time.sleep(1)
+            self.pid, self.handle = pid, k32.OpenProcess(0x0410, False, pid)  # QUERY_INFORMATION | VM_READ
+            if not self.handle: raise RuntimeError(f'could not open gow3.exe ({pid})')
         self.delta = self._find_delta()
         self.names = None
 
@@ -150,11 +170,12 @@ def main():  # `python3.14t memory.py find KIND VALUE [--all] [--max N]`: one JS
     ap.add_argument('value')
     ap.add_argument('--all', action='store_true')
     ap.add_argument('--max', type=int, default=100)
+    ap.add_argument('--pid', type=int, default=None)
     a = ap.parse_args()
     pattern = {'u32': lambda v: struct.pack('<I', int(v, 0) & 0xffffffff), 'u64': lambda v: struct.pack('<Q', int(v, 0)),
                'f32': lambda v: struct.pack('<f', float(v)), 'str': lambda v: v.encode(),
                'bytes': lambda v: bytes.fromhex(v)}[a.kind](a.value)
-    try: g = Game(wait=False)
+    try: g = Game(wait=False, pid=a.pid)
     except RuntimeError as e: print(json.dumps({'error': str(e)}), file=sys.stderr); sys.exit(2)
     t = time.perf_counter()
     hits, scanned = g.find(pattern, writable=not a.all, limit=a.max)
@@ -162,7 +183,7 @@ def main():  # `python3.14t memory.py find KIND VALUE [--all] [--max N]`: one JS
         row = {'addr': hex(addr), 'region': kind}
         if (va := addr - g.delta) in VA_RANGE: row['va'] = hex(va)
         print(json.dumps(row))
-    print(json.dumps({'hits': len(hits), 'scanned_mb': round(scanned / 2**20), 'seconds': round(time.perf_counter() - t, 2),
+    print(json.dumps({'pid': g.pid, 'hits': len(hits), 'scanned_mb': round(scanned / 2**20), 'seconds': round(time.perf_counter() - t, 2),
                       'gil': getattr(sys, '_is_gil_enabled', lambda: True)()}), file=sys.stderr)
 
 

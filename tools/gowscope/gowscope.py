@@ -1,19 +1,21 @@
 """gowscope: one CLI for investigating the running GOW3 port — decompiled code, symbols, live memory, hooks.
 
-Static (no game needed)
+Static (no game needed; --module gow3|libc|libSceFios2 on fn/xref/grep)
   fn FUNC                      decompiled C of a function (VA inside it, FUN_ name, symbol or unique substring)
-  xref NAME|VA                 functions whose code mentions it (callers, users of a DAT_)
+  xref NAME|VA                 textual search in decompiled C for callers/users of a FUN_/DAT_/symbol/VA
   grep REGEX [--max N]         matching decompiled lines, with their function
   sym [VA [NAME [NOTE]]] [--rm] list / show / name a VA (symbols.tsv, used by every output)
-Live (gow3.exe running; one persistent Frida session in a background daemon)
-  state                        frame, dt, delta, Kratos, position, move, buttons
-  eval JS                      expression or body with `return`, result as JSON
+Live (gow3.exe running; one persistent Frida session in a background daemon; pass --pid PID or GOWSCOPE_PID)
+  state                        pid, frame, dt, delta, Kratos, position, move, buttons
+  eval JS [--timeout S]        expression or body with `return` (awaits Promises/await up to --timeout), result as JSON
   read ADDR [LEN]              hex + u32/f32 per qword, pointers annotated (code/data symbol or range)
-  disasm ADDR [N]              live code, call/jmp targets and rip-relative operands named
-  trace VA [--caller VA] [--enter K=JS] [--leave K=JS] [--do-enter JS] [--do-leave JS] [--seconds N] [--max N]
-                               one JSON line per call; JS sees args[i], f(i) (xmm float), ret, retf, actor, c;
-                               --do-* statements may change the call (c.setArg, c.setF, c.ret =, c.retf =)
-  probe ADDR [--field K=JS] [--do JS] [--hw] [--seconds N] [--max N]
+  disasm ADDR [N]              live code (aligns to instruction start in known functions), targets & rip-refs named
+  trace VA [--caller VA] [--let K=JS] [--when JS] [--state] [--enter K=JS] [--leave K=JS]
+           [--do-enter JS] [--do-leave JS] [--seconds N] [--max N]
+                               one JSON line per call (with pid & frame); --let computes once per hit (shared across
+                               --when/--enter/--leave/--do-*); --when filters hits; --state adds move/buttons/dt/pos;
+                               JS sees args[i], f(i) (xmm float), ret, retf, actor, c (c.setArg/setF, c.ret =, c.retf =)
+  probe ADDR [--let K=JS] [--when JS] [--state] [--field K=JS] [--do JS] [--hw] [--dry] [--seconds N] [--max N]
                                registers at any instruction: r.rax.., r.f(i), r.zf.., writable (r.setF, r.rax =)
   watch ADDR [SIZE] [--rw] [--seconds N] [--max N]
                                hardware watchpoint: which instructions write (or touch) it, with values
@@ -23,8 +25,9 @@ Live (gow3.exe running; one persistent Frida session in a background daemon)
                                the port's applied patches (needs a build with the gow3_patches export); off writes the
                                game's original bytes back, on the port's again: A/B a fix without rebuilding
   frame status|freeze|step|thaw|screen|capture|pick|draw
-                               live frame freeze, swapchain/RT/texture PNGs, rect pixel-change probing & writers
-  boom status|on|off|watch|list|ignore|clear
+                               live frame freeze, swapchain/RT/texture PNGs (--out resolved from client cwd & verified),
+                               rect pixel-change probing & writers
+  boom status|on|off|watch|list|explain|report|ignore|clear
                                live bone/stream/race detector (CPU audit, VEH write guards, GPU delay, auto-freeze)
   snap ADDR LEN NAME / diff NAME NAME [--as u8|u32|f32]
                                save a region / offsets that differ between two saves
@@ -32,9 +35,11 @@ Live (gow3.exe running; one persistent Frida session in a background daemon)
                                long hooks script, reloaded on save, rows to CSV (runs in this process)
   daemon stop|status
 
-ADDR/VA: a number in 0x01000000..0x02B48000 is an EBOOT (Ghidra) VA; any other number is a live address; anything
-else is JS evaluated in the game (e.g. 'G.mainActor().add(0x3f08)'). Output is JSON lines (text for fn/xref/grep/
-disasm); errors are JSON on stderr. Exit codes: 0 ok, 1 error, 2 gow3.exe not running.
+ADDR/VA: a number in 0x01000000..0x02B48000 is an EBOOT (Ghidra) VA; symbol names from symbols.tsv or gow3.c (with
+optional +0xoff, e.g. BuildCameraProjection+0x14) resolve to VAs; any other number is a live address; anything else is
+JS evaluated in the game (e.g. 'G.mainActor().add(0x3f08)'). Pass --pid PID before or after any subcommand to target a
+specific gow3.exe (overrides GOWSCOPE_PID). Output is JSON lines (text for fn/xref/grep/disasm); errors are JSON on
+stderr. Exit codes: 0 ok, 1 error, 2 gow3.exe/target PID not running.
 """
 import argparse, csv, datetime, json, os, pathlib, re, socket, socketserver, subprocess, sys, threading, time
 
@@ -58,42 +63,86 @@ def version():  # the daemon restarts when its code changes
     return max(p.stat().st_mtime for p in (HERE / 'gowscope.py', HERE / 'static.py', HERE / 'names.py', HERE / 'frame.py', HERE / 'boom.py'))
 
 
-def js_addr(text):
-    """ADDR argument as JS: numbers stay numbers (A() applies the address rule), the rest is an expression."""
-    try: return str(int(text, 0))
-    except ValueError: return f'({text})'
+def js_addr(text, decomp=None):
+    """ADDR argument as JS: VAs and symbol names (with optional +off) resolve to numbers; the rest is a JS expression."""
+    try:
+        va = static.resolve_symbol_va(text, decomp=decomp)
+    except LookupError as e:
+        raise Fail(str(e))
+    return str(va) if va is not None else f'({text})'
+
+
+def resolve_va_int(text, decomp=None):
+    try:
+        va = static.resolve_symbol_va(text, decomp=decomp)
+    except LookupError as e:
+        raise Fail(str(e))
+    if va is None:
+        raise Fail(f'expected VA or symbol, got {text!r}')
+    return va
 
 
 # ---------------------------------------------------------------------------------------------------------- live
 
 class Live:
-    """One Frida session to gow3.exe, reattached when the game restarts. Scripts are per request."""
+    """One Frida session to gow3.exe, reattached when the game restarts or the requested PID changes."""
     def __init__(self):
-        self.lock, self.session, self.decomp, self.modules = threading.Lock(), None, None, None
+        self.lock, self.session, self.pid, self.decomp, self.modules = threading.Lock(), None, None, None, None
 
-    def attach(self):
+    def get_decomp(self):
+        if self.decomp is None:
+            try: self.decomp = static.Decomp()
+            except FileNotFoundError: return None
+        return self.decomp
+
+    def _detach_unlocked(self):
+        if self.session is not None and not self.session.is_detached:
+            try: self.session.detach()
+            except Exception: pass
+        self.session = None
+        self.pid = None
+
+    def attach(self, target_pid=None):
         import frida
         with self.lock:
-            if self.session is not None and not self.session.is_detached: return self.session
             device = frida.get_local_device()
-            pids = [p.pid for p in device.enumerate_processes() if p.name.lower() == 'gow3.exe']
-            if os.environ.get('GOWSCOPE_PID'): pids = [int(os.environ['GOWSCOPE_PID'])]
-            if not pids: raise Fail('gow3.exe is not running', 2)
-            if len(pids) > 1: raise Fail(f'{len(pids)} gow3.exe processes ({pids}): close one or set GOWSCOPE_PID')
-            pid = pids[0]
-            self.session = device.attach(pid)
-            self.session.on('detached', lambda reason, crash: print(
-                f'{datetime.datetime.now():%H:%M:%S} detached from {pid}: {reason}' + (f'\n{crash.report}' if crash else ''), flush=True))
+            procs = device.enumerate_processes()
+            by_pid = {p.pid: p for p in procs}
+            gow3_pids = [p.pid for p in procs if p.name.lower() == 'gow3.exe']
+            if target_pid is not None:
+                if target_pid not in by_pid:
+                    if self.pid == target_pid: self._detach_unlocked()
+                    raise Fail(f'target process {target_pid} is not running', 2)
+                if self.session is not None and not self.session.is_detached and self.pid == target_pid:
+                    return self.session
+                if self.session is not None: self._detach_unlocked()
+                pid = target_pid
+            else:
+                if not gow3_pids:
+                    self._detach_unlocked()
+                    raise Fail('gow3.exe is not running', 2)
+                if len(gow3_pids) > 1:
+                    raise Fail(f'{len(gow3_pids)} gow3.exe processes ({gow3_pids}): close one or pass --pid / set GOWSCOPE_PID')
+                pid = gow3_pids[0]
+                if self.session is not None and not self.session.is_detached and self.pid == pid:
+                    return self.session
+                if self.session is not None: self._detach_unlocked()
+            try:
+                self.session = device.attach(pid)
+            except frida.ProcessNotFoundError:
+                raise Fail(f'target process {pid} is not running', 2)
+            except (frida.TransportError, frida.ServerNotRunningError, frida.ProcessNotRespondingError, frida.PermissionDeniedError) as e:
+                raise Fail(f'cannot attach to {pid}: {e}', 2)
+            self.pid = pid
+            self.session.on('detached', lambda reason, crash, p=pid: print(
+                f'{datetime.datetime.now():%H:%M:%S} detached from {p}: {reason}' + (f'\n{crash.report}' if crash else ''), flush=True))
             print(f'{datetime.datetime.now():%H:%M:%S} attached to {pid}', flush=True)
             return self.session
 
     def close(self):
         """Detaches cleanly (the agent unloads its hooks inside the game) — never just exit with a session open."""
         with self.lock:
-            if self.session is not None and not self.session.is_detached:
-                try: self.session.detach()
-                except Exception: pass
-            self.session = None
+            self._detach_unlocked()
 
     def tables(self):
         """One JS line setting the names and symbols, so hooks name things from their first call."""
@@ -109,38 +158,71 @@ class Live:
                 f'ENTRIES = {json.dumps(self.decomp.entries)}; ENAMES = {json.dumps([f[1] for f in self.decomp.funcs])}; '
                 f'MODFUNCS = {json.dumps(self.modules)};')
 
-    def load(self, code, on_message, name='gowscope'):
+    def load(self, code, on_message, name='gowscope', target_pid=None):
         import frida
         errors = []
         def handler(message, data):
             if message['type'] == 'error': errors.append(user_lines(message.get('stack') or message.get('description') or ''))
             else: on_message(message['payload'])
-        session = self.attach()
+        session = self.attach(target_pid)
         try:
             script = session.create_script(prefix(self.tables()) + code, name=name)
             script.on('message', handler)
             script.load()
+        except (frida.TransportError, frida.ProcessNotFoundError, frida.ServerNotRunningError) as e:
+            self.close()
+            raise Fail(f'gow3.exe closed or detached ({e})', 2)
         except (frida.InvalidArgumentError, frida.InvalidOperationError, frida.core.RPCException) as e:
+            if session.is_detached:
+                self.close()
+                raise Fail(f'gow3.exe closed or detached ({e})', 2)
             raise Fail(user_lines(str(e)))
         if errors:
             unload(script)
             raise Fail(errors[0])
         return script, errors
 
-    def call(self, body):
-        """Runs a JS body (`return` value) once names and symbols are set; returns the value."""
+    def call(self, body, target_pid=None, timeout=15.0):
+        """Runs a JS body (`return` value) once names and symbols are set; awaits Promises with timeout."""
         import frida
-        code = (f"rpc.exports.run = () => {{ try {{ return {{value: plain((() => {{ {body} }})())}}; }}"
-                f" catch (e) {{ return {{error: String(e.stack || e)}}; }} }};")
-        script, _ = self.load(code, lambda p: None)
+        async_body = bool(re.search(r'\bawait\b', body))
+        iife = f'(async () => {{ {body} }})()' if async_body else f'(() => {{ {body} }})()'
+        timeout_ms = max(100, int(timeout * 1000))
+        code = (
+            f"rpc.exports.run = async () => {{ try {{ let res = {iife}; "
+            f"if (res && typeof res.then === 'function') {{ "
+            f"let tid; const timer = new Promise((_, rej) => {{ tid = setTimeout(() => rej(new Error('eval: async operation timed out after {timeout:g}s')), {timeout_ms}); }}); "
+            f"try {{ res = await Promise.race([res, timer]); }} finally {{ clearTimeout(tid); }} }} "
+            f"return {{value: plain(res)}}; }} "
+            f"catch (e) {{ return {{error: String(e && e.stack ? e.stack : e)}}; }} }};"
+        )
+        script, _ = self.load(code, lambda p: None, target_pid=target_pid)
         try:
             r = script.exports_sync.run()
-        except frida.core.RPCException as e:
+        except (frida.TransportError, frida.ProcessNotFoundError, frida.ServerNotRunningError) as e:
+            self.close()
+            raise Fail(f'gow3.exe closed or detached ({e})', 2)
+        except (frida.InvalidOperationError, frida.core.RPCException) as e:
+            if self.session is None or self.session.is_detached:
+                self.close()
+                raise Fail(f'gow3.exe closed or detached ({e})', 2)
             raise Fail(user_lines(str(e)))
         finally:
             unload(script)
         if 'error' in r: raise Fail(user_lines(r['error']))
         return r.get('value')
+
+
+class LiveRequest:
+    """Per-request binding of target_pid and client cwd over a shared Live session."""
+    def __init__(self, live, target_pid=None, cwd=None):
+        self._live, self.target_pid, self.cwd = live, target_pid, cwd or os.getcwd()
+    @property
+    def pid(self): return self._live.pid
+    def get_decomp(self): return self._live.get_decomp()
+    def attach(self): return self._live.attach(self.target_pid)
+    def load(self, code, on_message, name='gowscope'): return self._live.load(code, on_message, name, self.target_pid)
+    def call(self, body, timeout=15.0): return self._live.call(body, self.target_pid, timeout=timeout)
 
 
 def unload(script):
@@ -165,30 +247,33 @@ def body_of(expr): return expr if re.search(r'\breturn\b', expr) else f'return (
 
 
 def cmd_state(a, io, live): io.json(live.call('return G.snapshot();'))
-def cmd_eval(a, io, live): io.json(live.call(body_of(a.js)))
+def cmd_eval(a, io, live): io.json(live.call(body_of(a.js), timeout=a.timeout))
 def cmd_read(a, io, live):
-    for row in live.call(f'return T.read({js_addr(a.addr)}, {int(a.len, 0)});'): io.json(row)
+    for row in live.call(f'return T.read({js_addr(a.addr, live.get_decomp())}, {int(a.len, 0)});'): io.json(row)
 def cmd_disasm(a, io, live):
-    for r in live.call(f'return T.disasm({js_addr(a.addr)}, {a.count});'):
-        notes = [x for x in (r.get('target') and '-> ' + r['target'], r.get('ref')) if x]
-        io.out(f"{r['va']:>10}  {r.get('bytes', ''):<32} {r.get('asm', r.get('error', ''))}" + ('  ; ' + ' '.join(notes) if notes else '')
-               + ('' if '+' in r['where'] else f"   <{r['where']}>"))
+    for r in live.call(f'return T.disasm({js_addr(a.addr, live.get_decomp())}, {a.count});'):
+        where_str = r.get('where', '')
+        notes = [x for x in (r.get('target') and '-> ' + r['target'], r.get('ref'), r.get('note')) if x]
+        tag = '' if not where_str or '+' in where_str else f'   <{where_str}>'
+        io.out(f"{r.get('va', '?'):>10}  {r.get('bytes', ''):<32} {r.get('asm', r.get('error', ''))}" + ('  ; ' + ' '.join(notes) if notes else '') + tag)
 def cmd_find(a, io, live):
     """Runs memory.py on free-threaded Python: resident pages only, read in parallel from outside the game."""
     import shutil
     exe = shutil.which('python3.14t') or shutil.which('python3.13t')
     if not exe: raise Fail('free-threaded Python not found (uv python install 3.14t)')
-    argv = [exe, '-I', str(HERE / 'memory.py'), 'find', a.kind, a.value, '--max', str(a.max)] + (['--all'] if a.all else [])
+    argv = [exe, '-I', str(HERE / 'memory.py'), 'find', a.kind, a.value, '--max', str(a.max)]
+    if a.all: argv.append('--all')
+    if live.target_pid is not None: argv += ['--pid', str(live.target_pid)]
     p = subprocess.run(argv, capture_output=True, text=True)
     for line in p.stdout.splitlines(): io.out(line)
     for line in p.stderr.splitlines(): io.err(line)
     if p.returncode: raise Fail(f'memory.py find failed ({p.returncode})', p.returncode)
 def cmd_watch(a, io, live):
-    io.json(live.call(f'return T.watch({js_addr(a.addr)}, {a.size}, {json.dumps("rw" if a.rw else "w")}, {a.seconds}, {a.max});'))
+    io.json(live.call(f'return T.watch({js_addr(a.addr, live.get_decomp())}, {a.size}, {json.dumps("rw" if a.rw else "w")}, {a.seconds}, {a.max});'))
 
 
 def cmd_snap(a, io, live):
-    meta = live.call(f'const p = A({js_addr(a.addr)}); return {{addr: p.toString(), frame: G.frame(), '
+    meta = live.call(f'const p = A({js_addr(a.addr, live.get_decomp())}); return {{pid: Process.id, addr: p.toString(), frame: G.frame(), '
                      f'bytes: Array.from(new Uint8Array(p.readByteArray({int(a.len, 0)})))}};')
     d = LOCAL / 'snaps'; d.mkdir(parents=True, exist_ok=True)
     (d / f'{a.name}.bin').write_bytes(bytes(meta.pop('bytes')))
@@ -222,6 +307,16 @@ def js_fields(pairs):
     return ', '.join(out)
 
 
+def js_lets(pairs):
+    names, stmts = [], []
+    for p in pairs:
+        k, sep, e = p.partition('=')
+        if not sep or not k.isidentifier(): raise Fail(f'bad --let {p!r}: use NAME=JS')
+        names.append(k)
+        stmts.append(f'const {k} = (() => {{ try {{ return ({e}); }} catch (_) {{ return null; }} }})();')
+    return names, ' '.join(stmts)
+
+
 def stream_rows(live, code, io, a, stream):
     """Loads code that emits rows on `stream`; prints them until --seconds or --max."""
     count = [0]
@@ -244,35 +339,47 @@ def stream_rows(live, code, io, a, stream):
 
 def cmd_probe(a, io, live):
     if a.hw and a.do: raise Fail('--hw registers are a snapshot taken by the trap: use the inline probe (no --hw) for --do')
+    target = js_addr(a.addr, live.get_decomp())
+    if a.dry:
+        if a.hw: raise Fail('--dry applies to the inline probe (--hw changes no code)')
+        io.json(live.call(f'return probe({target}, () => {{}}, {{dry: true}});'))
+        return
+    _, let_stmts = js_lets(a.let)
+    when_check = f'if (!(() => {{ try {{ return Boolean({a.when}); }} catch (_) {{ return false; }} }})()) return;' if a.when else ''
+    state_spread = '...G.brief(actor), ' if a.state else ''
     do = '; '.join(a.do)
     code = f"""
 let left = {a.max};
-const onHit = (r, d) => {{ if (left <= 0) return; left--; const actor = G.mainActor();
-    const row = {{frame: G.frame(), {js_fields(a.field)}}}; {do}; emit('probe', row); }};
-const info = {'bp' if a.hw else 'probe'}({js_addr(a.addr)}, onHit{', {dry: true}' if a.dry else ''});
+const onHit = (r, d) => {{ if (left <= 0) return; const actor = G.mainActor(); {let_stmts} {when_check} left--;
+    const row = {{pid: Process.id, frame: G.frame(), {state_spread}{js_fields(a.field)}}}; {do}; emit('probe', row); }};
+const info = {'bp' if a.hw else 'probe'}({target}, onHit);
 log(JSON.stringify(plain(info)));
 """
-    if a.dry:
-        if a.hw: raise Fail('--dry applies to the inline probe (--hw changes no code)')
-        io.json(live.call(f'return probe({js_addr(a.addr)}, () => {{}}, {{dry: true}});'))
-        return
-    io.err(json.dumps({'hits': stream_rows(live, code, io, a, 'probe')}))
+    hits = stream_rows(live, code, io, a, 'probe')
+    io.err(json.dumps({'pid': live.pid, 'hits': hits}))
 
 
 def cmd_trace(a, io, live):
-    target = js_addr(a.va)
-    caller = f', {{caller: {int(a.caller, 0)}}}' if a.caller else ''
+    decomp = live.get_decomp()
+    target = js_addr(a.va, decomp)
+    caller = f', {{caller: {resolve_va_int(a.caller, decomp)}}}' if a.caller else ''
     scope = 'const args = [0, 1, 2, 3, 4, 5].map(i => c.arg(i)), f = i => c.f(i), actor = G.mainActor();'
+    let_names, let_stmts = js_lets(a.let)
+    save_lets = f'c.data._let = {{{", ".join(let_names)}}};' if let_names else ''
+    load_lets = f'const {{{", ".join(let_names)}}} = c.data._let;' if let_names else ''
+    when_check = f'if (!(() => {{ try {{ return Boolean({a.when}); }} catch (_) {{ return false; }} }})()) return;' if a.when else ''
+    state_spread = '...G.brief(actor), ' if a.state else ''
     code = f"""
 let left = {a.max};
 hookx({target}, {{
-    onEnter(c) {{ if (left <= 0) return; {scope}
-        c.data.row = {{frame: G.frame(), caller: where(c.caller), {js_fields(a.enter)}}}; {'; '.join(a.do_enter)}; }},
-    onLeave(c) {{ if (!c.data.row || left <= 0) return; left--; {scope} const ret = c.ret, retf = c.retf;
+    onEnter(c) {{ if (left <= 0) return; {scope} {let_stmts} {when_check} {save_lets}
+        c.data.row = {{pid: Process.id, frame: G.frame(), caller: where(c.caller), {state_spread}{js_fields(a.enter)}}}; {'; '.join(a.do_enter)}; }},
+    onLeave(c) {{ if (!c.data.row || left <= 0) return; left--; {scope} {load_lets} const ret = c.ret, retf = c.retf;
         Object.assign(c.data.row, {{{js_fields(a.leave)}}}); {'; '.join(a.do_leave)}; emit('trace', c.data.row); }},
 }}{caller});
 """
-    io.err(json.dumps({'calls': stream_rows(live, code, io, a, 'trace')}))
+    calls = stream_rows(live, code, io, a, 'trace')
+    io.err(json.dumps({'pid': live.pid, 'calls': calls}))
 
 
 def cmd_patch(a, io, live):
@@ -288,7 +395,7 @@ def cmd_patch(a, io, live):
 
 def cmd_frame(a, io, live):
     try:
-        frame.cmd_frame(a, io, live, LOCAL)
+        frame.cmd_frame(a, io, live, LOCAL, cwd=live.cwd)
     except (ValueError, FileNotFoundError, KeyError) as e:
         raise Fail(str(e))
 
@@ -325,7 +432,9 @@ def cmd_xref(a, io, live):
             if not lines or (f[0] == v and t.startswith('FUN_')): continue  # the function's own header and signature
             io.out(f'{static.where(f[0], d, syms)} ({f[1]} @ {f[0]:#x}): {len(lines)}x  ' + ' | '.join(lines[:3]))
             seen += 1
-    if not seen: raise Fail(f'no references to {key}')
+    io.err(json.dumps({'search': 'textual', 'module': a.module, 'tokens': tokens, 'matches': seen}))
+    if not seen:
+        raise Fail(f'no textual references to {key} in {a.module}.c (tokens: {", ".join(tokens)}; indirect/vtable calls are not found by textual search)')
 
 
 def cmd_grep(a, io, live):
@@ -392,7 +501,7 @@ def cmd_run(a, io, live):
                 time.sleep(0.5)
             if script and not session.is_detached:
                 try: script.exports_sync.flush(); time.sleep(0.2)
-                except frida.InvalidOperationError: pass
+                except (frida.InvalidOperationError, frida.TransportError): pass
                 unload(script)
             if session.is_detached: log('[gowscope] game closed')
             if a.once: break
@@ -418,13 +527,19 @@ class StdIO(IO):
     def err(self, text): print(text, file=sys.stderr, flush=True)
 
 
-def execute(argv, io, live):
+def execute(argv, io, live, cwd=None, env_pid=None):
     try:
         a = parser().parse_args(argv)
     except SystemExit as e:
         return int(e.code or 0)
+    target_pid = getattr(a, 'pid', None)
+    if target_pid is None and env_pid:
+        try: target_pid = int(env_pid)
+        except ValueError:
+            io.err(json.dumps({'error': f'invalid GOWSCOPE_PID: {env_pid!r}'})); return 1
+    req_live = LiveRequest(live, target_pid=target_pid, cwd=cwd)
     try:
-        a.fn(a, io, live)
+        a.fn(a, io, req_live)
         return 0
     except Fail as e:
         io.err(json.dumps({'error': str(e)})); return e.code
@@ -438,15 +553,25 @@ def serve():
         def handle(self):
             line = self.rfile.readline()
             if not line.strip(): return  # a `daemon status` probe
-            request = json.loads(line)
+            req = json.loads(line)
             idle[0] = time.monotonic()
             lock = threading.Lock()
             def write(msg):
                 with lock: self.wfile.write((json.dumps(msg) + '\n').encode()); self.wfile.flush()
-            if request['argv'] == ['_stop']:
-                write({'exit': 0}); threading.Thread(target=server.shutdown).start(); return
+            if req['argv'] == ['_stop']:
+                try:
+                    write({'exit': 0})
+                    self.request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                threading.Thread(target=server.shutdown).start()
+                return
+            if req['argv'] == ['_status']:
+                try: write({'o': json.dumps({'attached_pid': live.pid}), 'exit': 0})
+                except OSError: pass
+                return
             try:
-                write({'exit': execute(request['argv'], IO(write), live)})
+                write({'exit': execute(req['argv'], IO(write), live, cwd=req.get('cwd'), env_pid=req.get('env_pid'))})
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
     socketserver.ThreadingTCPServer.daemon_threads = True
@@ -474,16 +599,26 @@ def connect():
         return None, None
 
 
-def request(s, argv):
-    s.sendall((json.dumps({'argv': argv}) + '\n').encode())
-    code = 1
-    for line in s.makefile('r', encoding='utf-8'):
-        m = json.loads(line)
-        if 'o' in m: print(m['o'], flush=True)
-        elif 'e' in m: print(m['e'], file=sys.stderr, flush=True)
-        elif 'exit' in m: code = m['exit']; break
-    s.close()
-    return code
+def request(s, argv, env_pid=None, cwd=None):
+    payload = {'argv': argv, 'cwd': cwd or os.getcwd(), 'env_pid': env_pid if env_pid is not None else os.environ.get('GOWSCOPE_PID')}
+    code, got_exit = 1, False
+    try:
+        s.sendall((json.dumps(payload) + '\n').encode())
+        for line in s.makefile('r', encoding='utf-8'):
+            m = json.loads(line)
+            if 'o' in m: print(m['o'], flush=True)
+            elif 'e' in m: print(m['e'], file=sys.stderr, flush=True)
+            if 'exit' in m: code, got_exit = m['exit'], True; break
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError) as e:
+        if argv == ['_stop']:
+            return 0
+        if not got_exit:
+            print(json.dumps({'error': f'daemon connection closed: {e}'}), file=sys.stderr, flush=True)
+            return 1
+    finally:
+        try: s.close()
+        except OSError: pass
+    return 0 if argv == ['_stop'] and not got_exit else code
 
 
 def daemon_client(argv):
@@ -510,28 +645,37 @@ def daemon_client(argv):
 
 
 def parser():
+    pid_parent = argparse.ArgumentParser(add_help=False)
+    pid_parent.add_argument('--pid', type=int, default=argparse.SUPPRESS, help='target gow3.exe PID (overrides GOWSCOPE_PID)')
     ap = argparse.ArgumentParser(prog='gowscope', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--pid', type=int, default=None, help='target gow3.exe PID (overrides GOWSCOPE_PID)')
     sub = ap.add_subparsers(dest='cmd', required=True)
     def cmd(name, fn, help, *args):
-        p = sub.add_parser(name, help=help); p.set_defaults(fn=fn)
+        p = sub.add_parser(name, help=help, parents=[pid_parent]); p.set_defaults(fn=fn)
         for names, kw in args: p.add_argument(*names, **kw)
     module_arg = (['--module'], {'choices': static.MODULES, 'default': 'gow3', 'help': 'decompilation module'})
     cmd('fn', cmd_fn, 'decompiled C of a function', (['func'], {}), module_arg)
-    cmd('xref', cmd_xref, 'functions mentioning a FUN_/DAT_/symbol/VA', (['name'], {}), module_arg)
+    cmd('xref', cmd_xref, 'functions mentioning a FUN_/DAT_/symbol/VA (textual search)', (['name'], {}), module_arg)
     cmd('grep', cmd_grep, 'regex over the decompiled code', (['regex'], {}), (['--max'], {'type': int, 'default': 50}), module_arg)
     cmd('sym', cmd_sym, 'list / show / set / remove symbols', (['va'], {'nargs': '?'}), (['name'], {'nargs': '?'}),
         (['note'], {'nargs': '*'}), (['--rm'], {'action': 'store_true'}))
     cmd('state', cmd_state, 'engine snapshot')
-    cmd('eval', cmd_eval, 'evaluate JS in the game', (['js'], {}))
+    cmd('eval', cmd_eval, 'evaluate JS in the game', (['js'], {}), (['--timeout'], {'type': float, 'default': 15.0, 'help': 'async Promise timeout in seconds'}))
     cmd('read', cmd_read, 'annotated memory dump', (['addr'], {}), (['len'], {'nargs': '?', 'default': '0x40'}))
     cmd('disasm', cmd_disasm, 'disassemble live code', (['addr'], {}), (['count'], {'nargs': '?', 'type': int, 'default': 24}))
-    cmd('trace', cmd_trace, 'hook a VA, one JSON line per call', (['va'], {}), (['--caller'], {}),
+    cmd('trace', cmd_trace, 'hook a VA or symbol, one JSON line per call', (['va'], {}), (['--caller'], {}),
+        (['--let'], {'action': 'append', 'default': [], 'metavar': 'K=JS', 'help': 'compute once per hit, shared by --when/--enter/--leave/--do-*'}),
+        (['--when'], {'default': None, 'metavar': 'JS', 'help': 'only record/count hits where JS is truthy'}),
+        (['--state'], {'action': 'store_true', 'help': 'include compact engine state (move, buttons, dt, position) in each row'}),
         (['--enter'], {'action': 'append', 'default': [], 'metavar': 'K=JS'}),
         (['--leave'], {'action': 'append', 'default': [], 'metavar': 'K=JS'}),
         (['--do-enter'], {'action': 'append', 'default': [], 'metavar': 'JS'}),
         (['--do-leave'], {'action': 'append', 'default': [], 'metavar': 'JS'}),
         (['--seconds'], {'type': float, 'default': 10}), (['--max'], {'type': int, 'default': 1000}))
     cmd('probe', cmd_probe, 'registers at any instruction (inline stub, or --hw breakpoint)', (['addr'], {}),
+        (['--let'], {'action': 'append', 'default': [], 'metavar': 'K=JS', 'help': 'compute once per hit, shared by --when/--field/--do'}),
+        (['--when'], {'default': None, 'metavar': 'JS', 'help': 'only record/count hits where JS is truthy'}),
+        (['--state'], {'action': 'store_true', 'help': 'include compact engine state (move, buttons, dt, position) in each row'}),
         (['--field'], {'action': 'append', 'default': [], 'metavar': 'K=JS'}),
         (['--do'], {'action': 'append', 'default': [], 'metavar': 'JS'}), (['--hw'], {'action': 'store_true'}),
         (['--dry'], {'action': 'store_true', 'help': 'show the stub and the bytes it would write, change nothing'}),
@@ -539,10 +683,10 @@ def parser():
     cmd('patch', cmd_patch, "the port's applied patches: list, or switch one off/on live", (['action'], {'choices': ['list', 'on', 'off']}),
         (['key'], {'nargs': '?', 'help': '#INDEX or VA'}), (['--source'], {'choices': ['hooks', 'game', 'extras']}),
         (['--kind'], {'choices': ['detour', 'bytes']}))
-    fp = sub.add_parser('frame', help='freeze frames, capture swapchain/RT/texture PNGs, and cross-reference a screen rect')
+    fp = sub.add_parser('frame', help='freeze frames, capture swapchain/RT/texture PNGs, and cross-reference a screen rect', parents=[pid_parent])
     fsub = fp.add_subparsers(dest='action', required=True)
     def fcmd(name, help, *args):
-        p = fsub.add_parser(name, help=help); p.set_defaults(fn=cmd_frame)
+        p = fsub.add_parser(name, help=help, parents=[pid_parent]); p.set_defaults(fn=cmd_frame)
         for names, kw in args: p.add_argument(*names, **kw)
     fcmd('status', 'show freeze state, held submit, frame, and swapchain/game area geometry')
     fcmd('freeze', 'hold the game thread on the next submit', (['--timeout'], {'type': float, 'default': 60.0}))
@@ -568,10 +712,10 @@ def parser():
          (['index'], {'type': int}), (['--dir'], {'help': 'capture directory or draws.txt path (default: latest)'}),
          (['--buffers'], {'action': 'store_true'}),
          (['--writers'], {'nargs': '?', 'const': 0.5, 'type': float, 'help': 'watch constant/buffer/PM4 addresses (seconds)'}))
-    bm = sub.add_parser('boom', help='live bone/stream/race detector and auto-freeze')
+    bm = sub.add_parser('boom', help='live bone/stream/race detector and auto-freeze', parents=[pid_parent])
     bsub = bm.add_subparsers(dest='action', required=True)
     def bcmd(name, help_, *opts):
-        p = bsub.add_parser(name, help=help_)
+        p = bsub.add_parser(name, help=help_, parents=[pid_parent])
         for args, kw in opts:
             p.add_argument(*args, **kw)
         p.set_defaults(fn=cmd_boom)
@@ -645,13 +789,29 @@ def main():
     if argv[:1] == ['daemon']:
         s, info = connect()
         if argv[1:2] == ['stop']: return request(s, ['_stop']) if s else 0
-        if s: s.close()
-        print(json.dumps({'running': bool(s), **(info or {})})); return 0
+        extra = {}
+        if s:
+            try:
+                s.sendall((json.dumps({'argv': ['_status']}) + '\n').encode())
+                line = s.makefile('r', encoding='utf-8').readline()
+                if line:
+                    m = json.loads(line)
+                    if 'o' in m: extra = json.loads(m['o'])
+            except (OSError, ValueError):
+                pass
+            finally:
+                try: s.close()
+                except OSError: pass
+        print(json.dumps({'running': bool(s), **(info or {}), **extra})); return 0
     if not argv or argv[0] in LOCAL_COMMANDS or tuple(argv[:2]) in LOCAL_ACTIONS or os.environ.get('GOWSCOPE_DIRECT'):
         live = Live()
-        try: return execute(argv, StdIO(), live)
+        try: return execute(argv, StdIO(), live, cwd=os.getcwd(), env_pid=os.environ.get('GOWSCOPE_PID'))
         finally: live.close()
-    parser().parse_args(argv)  # usage errors here, not in the daemon's log
+    a = parser().parse_args(argv)  # usage errors here, not in the daemon's log
+    if a.cmd in LOCAL_COMMANDS or (a.cmd, getattr(a, 'action', None)) in LOCAL_ACTIONS:
+        live = Live()
+        try: return execute(argv, StdIO(), live, cwd=os.getcwd(), env_pid=os.environ.get('GOWSCOPE_PID'))
+        finally: live.close()
     return daemon_client(argv)
 
 

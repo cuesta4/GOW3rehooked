@@ -10,6 +10,8 @@ CACHE = HERE.parent / 'local' / 'gowscope'
 SYMBOLS = HERE / 'symbols.tsv'
 MODULES = ('gow3', 'libc', 'libSceFios2')
 _HEADER = re.compile(rb'^/\* =+\r?\n \* Function: (\S+)\r?\n \* Entry: ([0-9a-fA-F]+)', re.M)
+_SYM_ADDR_RE = re.compile(r'^([A-Za-z_]\w*)(?:\+(0x[0-9a-fA-F]+|\d+))?$')
+_JS_GLOBALS = {'G', 'T', 'A', 'delta', 'dataRange', 'NAMES', 'SYMS', 'ENTRIES', 'ENAMES', 'MODFUNCS', 'Process', 'Memory', 'Module', 'ptr', 'va', 'toVa'}
 
 
 def decomp_path(module='gow3') -> pathlib.Path:
@@ -113,3 +115,33 @@ def where(va, decomp=None, syms=None):
     if not f: return f'{va:#x}'
     name = syms.get(f[0], (f[1],))[0]
     return name if va == f[0] else f'{name}+{va - f[0]:#x}'
+
+
+def resolve_symbol_va(text, decomp=None):
+    """Resolves a VA, symbol name, function name, or SYMBOL+OFF to an int VA; returns None for JS expressions."""
+    s = text.strip()
+    try: return int(s, 0)
+    except ValueError: pass
+    if (va := parse_va(s)) is not None: return va
+    m = _SYM_ADDR_RE.match(s)
+    if not m or m.group(1) in _JS_GLOBALS:
+        return None
+    name, off = m.group(1), int(m.group(2), 0) if m.group(2) else 0
+    syms = load_symbols()
+    for va, (sym_name, _) in syms.items():
+        if sym_name == name: return va + off
+    ci_syms = [va for va, (sym_name, _) in syms.items() if sym_name.lower() == name.lower()]
+    if len(ci_syms) == 1: return ci_syms[0] + off
+    if decomp is None:
+        try: decomp = Decomp()
+        except FileNotFoundError: decomp = None
+    if decomp is not None:
+        if name in decomp.by_name: return decomp.by_name[name][0] + off
+        sym_hits = [(va, sym_name) for va, (sym_name, _) in syms.items() if name.lower() in sym_name.lower()]
+        if len(sym_hits) == 1: return sym_hits[0][0] + off
+        fn_hits = [f for f in decomp.funcs if name.lower() in f[1].lower()]
+        if len(fn_hits) == 1: return fn_hits[0][0] + off
+        candidates = [n for _, n in sym_hits] + [f[1] for f in fn_hits]
+        if candidates:
+            raise LookupError(f'{name!r}: {len(candidates)} matches: ' + ', '.join(candidates[:20]))
+    raise LookupError(f'unknown symbol {name!r}')

@@ -1,5 +1,5 @@
 """Live frame capture, swapchain/RT/texture PNGs, and draw/buffer/writer cross-referencing for gowscope."""
-import datetime, json, pathlib, re, shutil, struct
+import datetime, json, pathlib, re, shutil, struct, tempfile
 
 FOP_DRAWS = 1 << 0
 FOP_TARGETS = 1 << 1
@@ -309,7 +309,29 @@ def _latest_dir(local_root):
     return pathlib.Path(p.read_text(encoding='utf-8').strip())
 
 
-def cmd_frame(a, io, live, local_root):
+_PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+def _resolve_path(path_str, cwd=None):
+    p = pathlib.Path(path_str)
+    if not p.is_absolute():
+        p = (pathlib.Path(cwd) if cwd else pathlib.Path.cwd()) / p
+    return p.resolve()
+
+
+def _verify_png(path):
+    p = pathlib.Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f'capture reported success but PNG was not written: {p}')
+    size = p.stat().st_size
+    with p.open('rb') as f:
+        head = f.read(8)
+    if size <= 8 or head != _PNG_MAGIC:
+        raise ValueError(f'captured PNG is empty or invalid ({size} bytes): {p}')
+    return size
+
+
+def cmd_frame(a, io, live, local_root, cwd=None):
     act = a.action
     if act == 'status':
         io.json(live.call('return T.frameStatus();'))
@@ -325,20 +347,29 @@ def cmd_frame(a, io, live, local_root):
         return
 
     if act == 'screen':
-        out = pathlib.Path(a.out) if a.out else _default_dir(local_root)
+        out = _resolve_path(a.out, cwd) if a.out else _default_dir(local_root)
         png_dest = out if out.suffix.lower() == '.png' else out / 'screen.png'
-        cap_dir = png_dest.parent
-        cap_dir.mkdir(parents=True, exist_ok=True)
-        res = live.call(f'return T.frameCapture({json.dumps({"flags": FOP_SCREEN, "out_dir": str(cap_dir)})});')
-        produced = cap_dir / 'screen.png'
-        if png_dest != produced and produced.exists():
-            shutil.move(str(produced), str(png_dest))
+        png_dest.parent.mkdir(parents=True, exist_ok=True)
+        if png_dest.name.lower() == 'screen.png':
+            if png_dest.exists():
+                png_dest.unlink()
+            res = live.call(f'return T.frameCapture({json.dumps({"flags": FOP_SCREEN, "out_dir": str(png_dest.parent)})});')
+        else:
+            stage_dir = pathlib.Path(tempfile.mkdtemp(prefix='.gowscope-screen-', dir=str(png_dest.parent)))
+            try:
+                res = live.call(f'return T.frameCapture({json.dumps({"flags": FOP_SCREEN, "out_dir": str(stage_dir)})});')
+                produced = stage_dir / 'screen.png'
+                _verify_png(produced)
+                shutil.move(str(produced), str(png_dest))
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
         res['png'] = str(png_dest)
+        res['png_bytes'] = _verify_png(png_dest)
         io.json(res)
         return
 
     if act == 'capture':
-        out_dir = pathlib.Path(a.out) if a.out else _default_dir(local_root)
+        out_dir = _resolve_path(a.out, cwd) if a.out else _default_dir(local_root)
         out_dir.mkdir(parents=True, exist_ok=True)
         flags = 0
         if a.screen:
@@ -371,12 +402,14 @@ def cmd_frame(a, io, live, local_root):
             _record_latest(local_root, out_dir)
         res['dir'] = str(out_dir)
         if flags & FOP_SCREEN:
-            res['screen_png'] = str(out_dir / 'screen.png')
+            screen_png = out_dir / 'screen.png'
+            res['screen_png'] = str(screen_png)
+            res['screen_bytes'] = _verify_png(screen_png)
         io.json(res)
         return
 
     if act == 'pick':
-        out_dir = pathlib.Path(a.out) if a.out else _default_dir(local_root)
+        out_dir = _resolve_path(a.out, cwd) if a.out else _default_dir(local_root)
         out_dir.mkdir(parents=True, exist_ok=True)
         st = live.call('return T.frameStatus();')
         rect = parse_rect(a.rect, st)
@@ -405,6 +438,7 @@ def cmd_frame(a, io, live, local_root):
                 io.err(json.dumps({'note': 'game is frozen; hardware watchpoints only observe threads not paused in Hold'}))
             find_writers(live, hits, seconds=a.writers, max_addrs=a.watch_max)
         summary = {
+            'pid': res.get('pid'),
             'dir': str(out_dir),
             'rect': [round(v, 5) for v in rect],
             'held': res.get('held', False),
@@ -412,14 +446,16 @@ def cmd_frame(a, io, live, local_root):
             'hits': len(hits),
         }
         if a.screen:
-            summary['screen_png'] = str(out_dir / 'screen.png')
+            screen_png = out_dir / 'screen.png'
+            summary['screen_png'] = str(screen_png)
+            summary['screen_bytes'] = _verify_png(screen_png)
         io.json(summary)
         for h in hits:
             io.json(h)
         return
 
     if act == 'draw':
-        dpath = pathlib.Path(a.dir) if a.dir else _latest_dir(local_root)
+        dpath = _resolve_path(a.dir, cwd) if a.dir else _latest_dir(local_root)
         draws_file = dpath / 'draws.txt' if dpath.is_dir() else dpath
         draws = parse_draws(draws_file)
         match = next((d for d in draws if d['draw'] == a.index), None)

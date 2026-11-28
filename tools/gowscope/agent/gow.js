@@ -35,15 +35,26 @@ const G = {
         return input.isNull() ? 0 : input.add(0x94).readU32();
     },
     snapshot() {
-        const actor = G.mainActor(), s = { frame: G.frame(), dt: G.dt(), delta: delta, actor };
+        const actor = G.mainActor(), s = { pid: Process.id, frame: G.frame(), dt: G.dt(), delta: delta, actor };
         if (!actor.isNull())
             Object.assign(s, { position: G.position(actor), move: nameOf(G.move(actor)), move_frames: G.moveFrames(actor),
                                buttons: hex(G.buttons(actor)) });
         return s;
     },
+    brief(actor = G.mainActor()) {
+        const ok = !actor.isNull();
+        return {
+            dt: G.dt(),
+            position: ok ? G.position(actor) : null,
+            move: ok ? nameOf(G.move(actor)) : null,
+            move_frames: ok ? G.moveFrames(actor) : null,
+            buttons: ok ? hex(G.buttons(actor)) : '0x0',
+        };
+    },
 };
 // JSON-safe copy: pointers become hex strings, Uint8Arrays/ArrayBuffers hex bytes.
-const plain = v => v instanceof NativePointer ? v.toString() : v instanceof ArrayBuffer ? plain(new Uint8Array(v))
+const plain = v => v instanceof NativePointer ? v.toString() : v instanceof Error ? String(v.stack || v)
+    : v instanceof ArrayBuffer ? plain(new Uint8Array(v))
     : v instanceof Uint8Array ? Array.from(v, b => b.toString(16).padStart(2, '0')).join(' ')
     : Array.isArray(v) ? v.map(plain)
     : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)])) : v;
@@ -124,12 +135,35 @@ const T = {  // reclass-style tools, used by the CLI
     },
     disasm(addr, count) {
         let p = A(addr); const out = [];
+        let misalignedFrom = null, misalignedOff = 0;
+        const startVa = vaOf(p);
+        if (startVa !== null) {
+            const idx = entryIndex(startVa);
+            if (idx >= 0 && startVa > ENTRIES[idx] && startVa - ENTRIES[idx] <= 0x10000) {
+                try {
+                    let q = va(ENTRIES[idx]);
+                    while (q.compare(p) < 0) {
+                        const ins = Instruction.parse(q);
+                        if (ins.next.compare(p) > 0) {
+                            misalignedFrom = hex(startVa);
+                            misalignedOff = p.sub(q).toUInt32();
+                            p = q;
+                            break;
+                        }
+                        q = ins.next;
+                    }
+                } catch (e) { }
+            }
+        }
         for (let i = 0; i < count; i++) {
+            const v = vaOf(p), vaStr = v !== null ? hex(v) : p.toString(), w = where(p);
             let ins;
-            try { ins = Instruction.parse(p); } catch (e) { out.push({ va: where(p), error: String(e) }); break; }
-            const v = vaOf(p), row = { va: v !== null ? hex(v) : p.toString(), where: where(p),
+            try { ins = Instruction.parse(p); } catch (e) { out.push({ va: vaStr, where: w, error: String(e) }); break; }
+            const row = { va: vaStr, where: w,
                 bytes: Array.from(new Uint8Array(p.readByteArray(ins.size)), x => x.toString(16).padStart(2, '0')).join(' '),
                 asm: ins.toString() };
+            if (i === 0 && misalignedFrom)
+                row.note = `requested ${misalignedFrom} is mid-instruction (+${misalignedOff} B)`;
             const imm = ins.operands?.find(o => o.type === 'imm');
             if (/^(call|j)/.test(ins.mnemonic) && imm) row.target = where(ptr(imm.value));
             const rip = ins.operands?.find(o => o.type === 'mem' && o.value.base === 'rip');
@@ -197,7 +231,8 @@ const T = {  // reclass-style tools, used by the CLI
             if (s.held) return s;
             Thread.sleep(0.01);
         }
-        throw new Error('frameFreeze: game did not submit a frame within 5s');
+        const s = readFrameInfo();
+        throw new Error(`frameFreeze: game did not submit a frame within 5s (pid=${s.pid}, held=${s.held}, frame=${s.frame}, submit=${s.held_submit})`);
     },
     frameThaw() {
         const f = frameApi();
@@ -223,7 +258,8 @@ const T = {  // reclass-style tools, used by the CLI
             if (s.held && s.held_submit >= prev + count) return s;
             Thread.sleep(0.01);
         }
-        throw new Error('frameStep: game did not advance and re-freeze within 5s');
+        const s = readFrameInfo();
+        throw new Error(`frameStep: game did not advance and re-freeze within 5s (pid=${s.pid}, held=${s.held}, submit=${s.held_submit}, want>=${prev + count}, frame=${s.frame})`);
     },
     frameCapture(opts = {}) {
         const f = frameApi(), r = f.req;
@@ -253,7 +289,14 @@ const T = {  // reclass-style tools, used by the CLI
             }
             Thread.sleep(0.01);
         }
-        throw new Error('frameCapture: timed out waiting for frame');
+        const s = readFrameInfo();
+        const stage = s.seq < wantSeq ? `waiting for frame submit (seq ${s.seq} < ${wantSeq})`
+            : s.busy && s.screen_busy ? 'waiting for GPU capture and swapchain PNG write'
+            : s.busy ? `waiting for GPU capture to finish (draws=${s.draws})`
+            : s.screen_busy ? 'waiting for swapchain PNG write to finish'
+            : 'waiting for capture state to clear';
+        const errNote = s.last_error ? `; last_error=${s.last_error} (${s.error})` : '';
+        throw new Error(`frameCapture: timed out during ${stage} (pid=${s.pid}, held=${s.held}, frame=${s.frame}, busy=${s.busy}, screen_busy=${s.screen_busy}${errNote})`);
     },
     boomStatus: () => boomStatus(),
     boomConfig: (opts = {}) => boomConfig(opts),
@@ -293,6 +336,7 @@ function frameApi() {
 function readFrameInfo() {
     const f = frameApi(), i = f.info, state = i.add(40).readU32(), err = i.add(44).readU32();
     return {
+        pid: Process.id,
         held: !!(state & 1),
         busy: !!(state & 2),
         screen_busy: !!(state & 4),
@@ -376,6 +420,7 @@ function boomStatus() {
     let frame = null;
     try { frame = readFrameInfo(); } catch (_) {}
     return {
+        pid: Process.id,
         version: b.version,
         ringCap: b.ringCap,
         incidentSize: b.incidentSize,
@@ -544,6 +589,7 @@ function boomRead(sinceSeq = 0, maxCount = 64) {
     let frame = null;
     try { frame = readFrameInfo(); } catch (_) {}
     return {
+        pid: Process.id,
         seq: head,
         auditsRun: b.info.add(48).readU64().toNumber(),
         armedGuards: b.info.add(72).readU32(),
@@ -942,7 +988,7 @@ function watch(addr, size, cond, seconds, max) {
     } finally {
         setTrap(0, 'off');
     }
-    return { addr: p.toString(), threads, total, lost, writers: [...hits.values()].sort((a, b) => b.count - a.count) };
+    return { pid: Process.id, addr: p.toString(), threads, total, lost, writers: [...hits.values()].sort((a, b) => b.count - a.count) };
 }
 
 // The port's applied patches (gow3_patches export of builds with the patch table): list, and switch off/on live.
@@ -999,3 +1045,24 @@ function flush() {
 setInterval(flush, 100);
 rpc.exports.flush = flush;
 const log = (...parts) => send({ t: 'log', text: parts.join(' ') });
+
+// Include target address and operation on memory read/write traps (e.g. single-step triggered, access violation).
+for (const op of ['readU8', 'readS8', 'readU16', 'readS16', 'readU32', 'readS32', 'readU64', 'readS64',
+                  'readFloat', 'readDouble', 'readPointer', 'readByteArray', 'readCString', 'readUtf8String',
+                  'writeU8', 'writeU16', 'writeU32', 'writeU64', 'writeFloat', 'writeDouble', 'writePointer', 'writeByteArray']) {
+    const orig = NativePointer.prototype[op];
+    if (typeof orig !== 'function') continue;
+    NativePointer.prototype[op] = function (a, b) {
+        try { return a === undefined ? orig.call(this) : b === undefined ? orig.call(this, a) : orig.call(this, a, b); }
+        catch (e) {
+            const msg = e && e.message ? e.message : String(e), addr = this.toString();
+            if (!msg.includes(addr)) {
+                const extra = a === undefined ? '' : b === undefined ? `, ${a}` : `, ${a}, ${b}`;
+                const err = new Error(`${op}(${addr}${extra}): ${msg}`);
+                if (e && e.stack) err.stack = `${err.message}\n${e.stack}`;
+                throw err;
+            }
+            throw e;
+        }
+    };
+}
