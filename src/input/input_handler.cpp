@@ -684,7 +684,7 @@ void ParseInputConfig(const std::string& game_id) {
         auto button_it = string_to_cbutton_map.find(output_string);
         auto hotkey_it = string_to_hotkey_map.find(output_string);
         auto axis_it = string_to_axis_map.find(output_string);
-        if (button_it != string_to_cbutton_map.end()) {
+        if (button_it != string_to_cbutton_map.end() && button_it->second != SDL_GAMEPAD_BUTTON_GUIDE) {
             connection = BindingConnection(
                 binding,
                 &*std::ranges::find(output_arrays[std::clamp(output_gamepad_id - 1, 0, 3)].data,

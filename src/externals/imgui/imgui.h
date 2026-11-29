@@ -1729,6 +1729,7 @@ enum ImGuiKey : int
     ImGuiKey_GamepadR2,             // R Trigger   | ZR      | R2       | [Analog]
     ImGuiKey_GamepadL3,             // L Stick     | L3      | L3       |
     ImGuiKey_GamepadR3,             // R Stick     | R3      | R3       |
+    ImGuiKey_GamepadGuide,          // Xbox       | Home    | PS       |
     ImGuiKey_GamepadLStickLeft,     //             |         |          | [Analog] Move Window (in Windowing mode)
     ImGuiKey_GamepadLStickRight,    //             |         |          | [Analog] Move Window (in Windowing mode)
     ImGuiKey_GamepadLStickUp,       //             |         |          | [Analog] Move Window (in Windowing mode)

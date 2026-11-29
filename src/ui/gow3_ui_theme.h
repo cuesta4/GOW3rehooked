@@ -135,14 +135,14 @@ inline void DrawOmegaSymbol(ImDrawList* list, ImVec2 center, float radius, ImU32
 
 enum class PS4Symbol { Cross, Circle, Square, Triangle };
 
-inline void DrawPadFaceButton(ImDrawList* list, ImVec2 center, float radius, PS4Symbol symbol) {
-    // Outer disc
+inline void DrawPadButtonDisc(ImDrawList* list, ImVec2 center, float radius) {
     list->AddCircleFilled(center, radius, Theme::PS4BtnBg, 32);
-    // Outer border
     list->AddCircle(center, radius, Theme::PS4BtnBorder, 32, 1.5f);
-    // Subtle inner bevel
     list->AddCircle(center, radius - 1.2f, IM_COL32(255, 255, 255, 22), 32, 1.0f);
+}
 
+inline void DrawPadFaceButton(ImDrawList* list, ImVec2 center, float radius, PS4Symbol symbol) {
+    DrawPadButtonDisc(list, center, radius);
     const float d = radius * 0.44f;
     if (!ImGui::Core::PlayStationPrompts()) {
         const float scale = radius * 0.50f;
@@ -281,7 +281,7 @@ inline void DrawFocusCard(ImDrawList* draw, ImVec2 min, ImVec2 max, float t, flo
 
 // The other controller inputs, drawn like the face buttons. `h` is the height; the shoulder, options and touchpad buttons are
 // wider than the round ones.
-enum class PadGlyph { Cross, Circle, Square, Triangle, L1, R1, L2, R2, L3, R3, Options, Touchpad,
+enum class PadGlyph { Cross, Circle, Square, Triangle, L1, R1, L2, R2, L3, R3, Guide, Options, Touchpad,
                       DpadUp, DpadDown, DpadLeft, DpadRight, StickUp, StickDown, StickLeft, StickRight };
 
 inline float PadGlyphWidth(PadGlyph glyph, float h) {
@@ -291,6 +291,63 @@ inline float PadGlyphWidth(PadGlyph glyph, float h) {
     case PadGlyph::Touchpad: return h * 2.1f;
     default: return h;
     }
+}
+
+inline void DrawPadGuideButton(ImDrawList* list, ImVec2 center, float radius, bool ps) {
+    DrawPadButtonDisc(list, center, radius);
+    const float scale = radius * (ps ? 0.68f : 0.615f);
+    const ImVec2 origin{center.x, center.y - (ps ? radius * 0.035f : 0.0f)};
+    const auto point = [&](ImVec2 p) { return origin + p * scale; };
+    const auto line = [&](ImVec2 p) { list->PathLineTo(point(p)); };
+    const auto curve = [&](ImVec2 a, ImVec2 b, ImVec2 end) {
+        list->PathBezierCubicCurveTo(point(a), point(b), point(end));
+    };
+    if (ps) {
+        // Upright P and the two visible parts of the S below it.
+        line({-0.24f, -0.88f});
+        line({0.08f, -0.77f});
+        curve({0.51f, -0.64f}, {0.73f, -0.48f}, {0.73f, -0.12f});
+        curve({0.73f, 0.16f}, {0.54f, 0.22f}, {0.33f, 0.09f});
+        line({0.33f, -0.40f});
+        curve({0.33f, -0.53f}, {0.17f, -0.57f}, {0.17f, -0.45f});
+        line({0.17f, 0.88f});
+        line({-0.24f, 0.75f});
+        list->PathFillConcave(Theme::GoldLight);
+
+        line({-0.37f, 0.07f});
+        line({-0.37f, 0.24f});
+        line({-0.61f, 0.33f});
+        curve({-0.66f, 0.35f}, {-0.70f, 0.38f}, {-0.67f, 0.40f});
+        curve({-0.60f, 0.44f}, {-0.46f, 0.46f}, {-0.37f, 0.43f});
+        line({-0.37f, 0.63f});
+        curve({-0.43f, 0.64f}, {-0.52f, 0.64f}, {-0.63f, 0.61f});
+        curve({-0.94f, 0.55f}, {-1.18f, 0.36f}, {-0.79f, 0.23f});
+        list->PathFillConcave(Theme::GoldLight);
+
+        line({0.30f, 0.21f});
+        curve({0.48f, 0.14f}, {0.72f, 0.18f}, {0.90f, 0.25f});
+        curve({1.06f, 0.32f}, {1.11f, 0.45f}, {0.88f, 0.55f});
+        line({0.30f, 0.77f});
+        line({0.30f, 0.56f});
+        line({0.73f, 0.39f});
+        curve({0.81f, 0.36f}, {0.77f, 0.32f}, {0.68f, 0.32f});
+        curve({0.60f, 0.30f}, {0.42f, 0.35f}, {0.30f, 0.40f});
+        list->PathFillConcave(Theme::GoldLight);
+        return;
+    }
+
+    // The Xbox symbol is a sphere with a curved X cut through it.
+    list->AddCircleFilled(origin, scale, Theme::GoldLight);
+    line({-0.78f, -0.70f});
+    curve({-0.57f, -0.82f}, {-0.22f, -0.75f}, {0.0f, -0.60f});
+    curve({0.22f, -0.75f}, {0.57f, -0.82f}, {0.78f, -0.69f});
+    curve({0.57f, -0.72f}, {0.29f, -0.42f}, {0.20f, -0.37f});
+    curve({0.49f, -0.09f}, {0.82f, 0.41f}, {0.68f, 0.78f});
+    curve({0.64f, 0.46f}, {0.29f, 0.08f}, {0.0f, -0.18f});
+    curve({-0.29f, 0.08f}, {-0.64f, 0.46f}, {-0.68f, 0.78f});
+    curve({-0.82f, 0.41f}, {-0.49f, -0.09f}, {-0.20f, -0.37f});
+    curve({-0.29f, -0.42f}, {-0.57f, -0.72f}, {-0.78f, -0.68f});
+    list->PathFillConcave(Theme::PS4BtnBg);
 }
 
 inline void DrawPadGlyph(ImDrawList* list, ImVec2 c, float h, PadGlyph glyph) {
@@ -334,6 +391,7 @@ inline void DrawPadGlyph(ImDrawList* list, ImVec2 c, float h, PadGlyph glyph) {
         list->AddCircle(c, r, Theme::PS4BtnBorder, 32, 1.5f);
         return label(names[ps][glyph == PadGlyph::R3], h * 0.46f);
     }
+    case PadGlyph::Guide: return DrawPadGuideButton(list, c, r, ps);
     case PadGlyph::Options:
         body(h * 1.5f, h * 0.64f);
         for (int k = -1; k <= 1; ++k) list->AddLine({c.x - h * 0.22f, c.y + k * h * 0.13f}, {c.x + h * 0.22f, c.y + k * h * 0.13f}, Theme::GoldLight, line);

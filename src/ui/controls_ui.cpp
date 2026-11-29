@@ -98,6 +98,7 @@ constexpr PadInput pad_inputs[]{
     {"options", Glyph::Options, ImGuiKey_GamepadStart}, {"back", Glyph::Touchpad, ImGuiKey_GamepadBack},
     {"pad_up", Glyph::DpadUp, ImGuiKey_GamepadDpadUp}, {"pad_down", Glyph::DpadDown, ImGuiKey_GamepadDpadDown},
     {"pad_left", Glyph::DpadLeft, ImGuiKey_GamepadDpadLeft}, {"pad_right", Glyph::DpadRight, ImGuiKey_GamepadDpadRight},
+    {"guide", Glyph::Guide, ImGuiKey_GamepadGuide},
 };
 
 // The keyboard keys and mouse buttons a binding can take, by their name in the input config, the key (or mouse button, when
@@ -283,8 +284,8 @@ void DrawKey(ImDrawList* list, ImVec2 c, float h, float max_w, const std::string
 }
 
 bool AnyPadButtonHeld() {
-    for (int key = ImGuiKey_GamepadStart; key <= ImGuiKey_GamepadR3; ++key)
-        if (IsKeyDown(ImGuiKey(key))) return true;
+    for (const PadInput& input : pad_inputs)
+        if (IsKeyDown(input.key)) return true;
     return false;
 }
 
