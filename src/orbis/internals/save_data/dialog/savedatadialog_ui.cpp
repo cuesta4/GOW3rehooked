@@ -534,13 +534,15 @@ void SaveDialogUi::DrawItem(int id, const SaveDialogState::Item& item, bool clic
     const ImRect row_bb{outer_pos, outer_pos + ImVec2{avail_w, row_h}};
 
     ItemSize(ImVec2{avail_w, row_h});
+    if (pin_focus && focused_idx == id) {
+        SetItemCurrentNavFocus(imgui_id);
+        ScrollToRect(&window, row_bb, ImGuiScrollFlags_KeepVisibleEdgeY | ImGuiScrollFlags_NoScrollParent);
+    }
     if (!ItemAdd(row_bb, imgui_id)) {
         return;
     }
 
-    if (pin_focus) {
-        if (focused_idx == id) SetItemCurrentNavFocus();
-    } else if (clickable) {
+    if (clickable && !pin_focus) {
         bool hovered = false, held = false;
         const bool pressed = ButtonBehavior(row_bb, imgui_id, &hovered, &held);
         const bool nav_here = ctx.NavId == imgui_id;
@@ -723,6 +725,9 @@ void SaveDialogUi::DrawList(bool interactive) {
     }
     repin_focus = false;
     BeginChild("##SaveSlotScroll", {left_w, grid_h}, ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
+    const int step = interactive && total_items && IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ? ListNavigationStep() : 0;
+    const bool move = step && !pin_focus;
+    if (move) focused_idx = std::clamp(focused_idx + step, 0, total_items - 1);
     if (!interactive && !pin_focus && total_items > 0) SetItemCurrentNavFocus(GetID(focused_idx));
     if (total_items == 0) {
         auto* body = Gow3::UI::g_font_body ? Gow3::UI::g_font_body : font;
@@ -733,10 +738,10 @@ void SaveDialogUi::DrawList(bool interactive) {
     }
     int item_idx = 0;
     if (state->new_item.has_value()) {
-        DrawItem(item_idx++, state->new_item.value(), interactive, pin_focus);
+        DrawItem(item_idx++, state->new_item.value(), interactive, pin_focus || move);
     }
     for (const auto& item : state->save_list) {
-        DrawItem(item_idx++, item, interactive, pin_focus);
+        DrawItem(item_idx++, item, interactive, pin_focus || move);
     }
     EndChild();
     PopStyleColor(4);

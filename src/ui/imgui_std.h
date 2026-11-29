@@ -57,6 +57,20 @@ inline void KeepNavHighlight() {
     GetCurrentContext()->NavCursorVisible = true;
 }
 
+// Let a scrolling list move by row index even when its focused row is clipped.
+inline int ListNavigationStep() {
+    const ImGuiID owner = GetID("##ListNavigation");
+    SetKeyOwner(ImGuiKey_GamepadDpadUp, owner);
+    SetKeyOwner(ImGuiKey_GamepadDpadDown, owner);
+    SetKeyOwner(ImGuiKey_UpArrow, owner);
+    SetKeyOwner(ImGuiKey_DownArrow, owner);
+    constexpr ImGuiInputFlags repeat = ImGuiInputFlags_Repeat | ImGuiInputFlags(ImGuiInputFlags_RepeatRateNavMove);
+    const bool up = IsKeyPressed(ImGuiKey_GamepadDpadUp, repeat, owner) || IsKeyPressed(ImGuiKey_UpArrow, ImGuiInputFlags_Repeat, owner) || IsKeyPressed(ImGuiKey_W, true);
+    const bool down = IsKeyPressed(ImGuiKey_GamepadDpadDown, repeat, owner) || IsKeyPressed(ImGuiKey_DownArrow, ImGuiInputFlags_Repeat, owner) || IsKeyPressed(ImGuiKey_S, true);
+    if (up || down || IsKeyDown(ImGuiKey_UpArrow) || IsKeyDown(ImGuiKey_DownArrow)) NavMoveRequestCancel();
+    return int(down) - int(up);
+}
+
 inline void SetItemCurrentNavFocus(const ImGuiID id = -1) {
     const auto ctx = GetCurrentContext();
     SetFocusID(id == static_cast<ImGuiID>(-1) ? ctx->LastItemData.ID : id, ctx->CurrentWindow);

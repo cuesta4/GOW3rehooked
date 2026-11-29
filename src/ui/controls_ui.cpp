@@ -323,7 +323,7 @@ private:
     struct Hint { UI::PS4Symbol symbol; const char* label; Act act; bool dpad_horiz = false; };
 
     void Start();
-    void MoveKeyboardFocus();
+    void MoveListFocus();
     void DrawHeader(const Layout& L, ImDrawList* list, ImFont* font);
     Act DrawTools(const Layout& L, ImDrawList* list, ImFont* font);
     void DrawControls(const Layout& L, ImDrawList* list, ImFont* font);
@@ -445,17 +445,13 @@ void Screen::SetDodgeMode(bool enabled) {
     single_dodge = enabled;
 }
 
-void Screen::MoveKeyboardFocus() {
+void Screen::MoveListFocus() {
     if (!armed || capturing >= 0 || swallow || dragging_slider) return;
     const ImGuiIO& io = GetIO();
     if (io.KeyCtrl || io.KeyAlt || io.KeySuper || !IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return;
-    const bool up = IsKeyPressed(ImGuiKey_UpArrow, true) || IsKeyPressed(ImGuiKey_W, true);
-    const bool down = IsKeyPressed(ImGuiKey_DownArrow, true) || IsKeyPressed(ImGuiKey_S, true);
-    // Consume ImGui's move while the list handles the same arrow, including between repeats.
-    if (up || down || IsKeyDown(ImGuiKey_UpArrow) || IsKeyDown(ImGuiKey_DownArrow)) NavMoveRequestCancel();
-    if (up == down) return;
+    const int step = ListNavigationStep();
+    if (!step) return;
     constexpr int row_counts[]{int(std::size(tools)), action_count, extra_count, help_count};
-    const int step = up ? -1 : 1;
     int next = focus[tab];
     do { next = std::clamp(next + step, 0, row_counts[tab] - 1); }
     while (tab == ControlsTab && !ControlVisible(next));
@@ -1021,7 +1017,7 @@ void Screen::Draw() {
         auto* list = GetWindowDrawList();
         auto* font = UI::g_font_cinzel ? UI::g_font_cinzel : GetFont();
         UI::DrawBasaltBackground(list, {0, 0}, io.DisplaySize);
-        MoveKeyboardFocus();
+        MoveListFocus();
         DrawHeader(L, list, font);
         if (tab == ToolsTab) act = DrawTools(L, list, font);
         else if (tab == ControlsTab) DrawControls(L, list, font);
