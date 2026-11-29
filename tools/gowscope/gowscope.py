@@ -359,6 +359,41 @@ log(JSON.stringify(plain(info)));
     io.err(json.dumps({'pid': live.pid, 'hits': hits}))
 
 
+PAD_SITE = 0x120c3bc  # PadRead, right after scePadReadState filled the ScePadData at [rbp-0x98] (buttons u32, sticks u8 x4)
+PAD_BITS = {'l3': 0x2, 'r3': 0x4, 'options': 0x8, 'start': 0x8, 'up': 0x10, 'right': 0x20, 'down': 0x40, 'left': 0x80,
+            'l2': 0x100, 'r2': 0x200, 'l1': 0x400, 'r1': 0x800, 'triangle': 0x1000, 'circle': 0x2000, 'cross': 0x4000,
+            'x': 0x4000, 'square': 0x8000, 'touchpad': 0x100000}
+PAD_STICKS = {'lx': 0, 'ly': 1, 'rx': 2, 'ry': 3}
+
+
+def cmd_pad(a, io, live):
+    """Each step is held for --hold frames, then released for --gap frames (so the game sees a new press)."""
+    steps = []
+    for step in a.steps:
+        mask, sticks = 0, [-1] * 4
+        for part in step.lower().split('+'):
+            name, _, value = part.partition('=')
+            if name in PAD_STICKS and value: sticks[PAD_STICKS[name]] = max(0, min(255, int(value, 0)))
+            elif name in PAD_BITS and not value: mask |= PAD_BITS[name]
+            elif name == 'none' and not value: pass
+            else: raise Fail(f'pad step {step!r}: buttons {"/".join(PAD_BITS)} or none, sticks lx/ly/rx/ry=0..255 (128 = centre), joined by +')
+        steps.append([mask, sticks, step])
+    per_step = a.hold + a.gap
+    code = f"""
+const steps = {json.dumps(steps)}, hold = {a.hold}, per = {per_step};
+let hit = 0;
+probe({PAD_SITE}, r => {{
+    const i = Math.floor(hit / per), k = hit % per; if (i >= steps.length) return; hit++;
+    const [mask, sticks, name] = steps[i], p = r.rbp.sub(0x98);
+    if (k < hold) {{ p.writeU32(p.readU32() | mask); sticks.forEach((v, j) => {{ if (v >= 0) p.add(4 + j).writeU8(v); }}); }}
+    if (k === per - 1) emit('pad', {{pid: Process.id, frame: G.frame(), step: name}});
+}});
+"""
+    a.max, a.seconds = len(steps), a.timeout
+    done = stream_rows(live, code, io, a, 'pad')
+    if done < len(steps): raise Fail(f'{done}/{len(steps)} steps ran before --timeout (PadRead not called: game paused, unfocused or no pad?)')
+
+
 def cmd_trace(a, io, live):
     decomp = live.get_decomp()
     target = js_addr(a.va, decomp)
@@ -680,7 +715,12 @@ def parser():
         (['--do'], {'action': 'append', 'default': [], 'metavar': 'JS'}), (['--hw'], {'action': 'store_true'}),
         (['--dry'], {'action': 'store_true', 'help': 'show the stub and the bytes it would write, change nothing'}),
         (['--seconds'], {'type': float, 'default': 10}), (['--max'], {'type': int, 'default': 200}))
-    cmd('patch', cmd_patch, "the port's applied patches: list, or switch one off/on live", (['action'], {'choices': ['list', 'on', 'off']}),
+    cmd('pad', cmd_pad, 'press buttons / tilt sticks as player 1 (in-game and engine menus; port overlays read the host pad)',
+        (['steps'], {'nargs': '+', 'metavar': 'STEP', 'help': 'e.g. down down cross, r1+square, lx=0 (stick held left), none (a pause)'}),
+        (['--hold'], {'type': int, 'default': 2, 'help': 'frames each step is held'}),
+        (['--gap'], {'type': int, 'default': 6, 'help': 'frames released after each step'}),
+        (['--timeout'], {'type': float, 'default': 30.0}))
+    cmd('patch', cmd_patch,"the port's applied patches: list, or switch one off/on live", (['action'], {'choices': ['list', 'on', 'off']}),
         (['key'], {'nargs': '?', 'help': '#INDEX or VA'}), (['--source'], {'choices': ['hooks', 'game', 'extras']}),
         (['--kind'], {'choices': ['detour', 'bytes']}))
     fp = sub.add_parser('frame', help='freeze frames, capture swapchain/RT/texture PNGs, and cross-reference a screen rect', parents=[pid_parent])

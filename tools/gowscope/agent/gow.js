@@ -982,7 +982,9 @@ function watch(addr, size, cond, seconds, max) {
                 if (rec.add(8).readU32() !== 0) continue;
                 const s = snapshot(rec), h = writerOf(hits, rec, s.rip);
                 h.count++; total++;
-                if (h.values.length < 8) h.values.push({ frame: s.frame, thread: s.thread, u32: p.readU32(), f32: +p.readFloat().toPrecision(7) });
+                // A read trap fires on the agent's own reads too, so --rw leaves the value out.
+                if (h.values.length < 8) h.values.push(cond === 'rw' ? { frame: s.frame, thread: s.thread }
+                    : { frame: s.frame, thread: s.thread, u32: p.readU32(), f32: +p.readFloat().toPrecision(7) });
             }
         }
     } finally {

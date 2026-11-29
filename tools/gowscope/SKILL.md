@@ -49,6 +49,7 @@ gowscope probe 0x0117b71b --field 'x0=r.f(0)' --field 'rax=r.rax.toInt32()' --fi
 gowscope probe 0x0117b71b --do 'r.setF(0, 2.0)' --max 50   # ...and change them (inline probe only)
 gowscope probe 0x0117b71b --hw --field 'x0=r.f(0)'        # same reading without touching code (debug-register trap)
 gowscope probe 0x0117b71b --dry                  # what the inline probe would move and write, changing nothing
+gowscope pad down down cross                    # press as player 1 (held --hold 2 frames, released --gap 6); r1+square, lx=0 (stick), none
 gowscope watch 0x02a780a4 4 --seconds 2          # hardware watchpoint: instructions that write it (--rw: also read)
 gowscope patch list --kind detour                # the port's applied patches, with their live state
 gowscope patch off '#13'; gowscope patch on '#13'   # A/B a port fix live (writes the game's / the port's bytes)
