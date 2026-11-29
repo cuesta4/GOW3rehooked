@@ -694,16 +694,16 @@ void Renderer::Impl::TrimFrameBuffers() {
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <immintrin.h>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <sched.h>
 #include <sys/mman.h>
-#include <time.h>
 #include "orbis/core/signals.h"
 #endif
 #include "orbis/core/memory.h"
@@ -712,11 +712,14 @@ void Renderer::Impl::TrimFrameBuffers() {
 #include "gpu/shaders/shader_cache.h"
 
 namespace Gow3::GuestMemory {
+std::atomic<u64> temp_queries{0};  // debug: VirtualQuery calls of Readable, Track and Store (host memory only)
+
 namespace {
 constexpr u64 kPage = 0x1000, kPages = 1ull << 23;  // guest addresses below 32 GB, as the renderer's mirror
-// Page state: low 3 bits the kind, bit 3 set when the page was PAGE_EXECUTE_READWRITE.
+// Page state: low 3 bits the kind, bit 3 set when the page was PAGE_EXECUTE_READWRITE, bit 4 while the thread that made it
+// Dirty still changes its protection.
 enum Kind : u8 { Unknown, Clean, Dirty, Dynamic, Fixed, Region };
-constexpr u8 kExec = 8;
+constexpr u8 kExec = 8, kOpening = 16;
 const std::unique_ptr<std::atomic<u8>[]> state(new std::atomic<u8>[kPages]{});
 // Host readability per page (one bit each) as VirtualQuery reported it, dropped on every guest mapping change:
 // VirtualQuery walks the page tables to the end of the region, tens of microseconds to milliseconds on the large views.
@@ -736,11 +739,18 @@ std::atomic<u32> generation{1};               // bumped on every mapping change
 std::shared_mutex map_lock;                   // Forget (exclusive) vs Readable slow path (shared)
 
 Kind KindOf(u64 page) { return Kind(state[page].load(std::memory_order_acquire) & 7); }
+// The state once a concurrent opening has landed: it lasts one protection call, so spin in user space, then yield the core.
+u8 Settled(u64 page) {
+    u8 v = state[page].load(std::memory_order_acquire);
+    for (u32 spin = 0; v & kOpening; v = state[page].load(std::memory_order_acquire))
+        ++spin < 64 ? _mm_pause() : std::this_thread::yield();
+    return v;
+}
 #ifdef _WIN32
 using PageProtection = DWORD;
 constexpr PageProtection ReadOnly = PAGE_READONLY, ExecuteRead = PAGE_EXECUTE_READ;
 constexpr PageProtection ReadWrite = PAGE_READWRITE, ExecuteReadWrite = PAGE_EXECUTE_READWRITE;
-bool Writable(DWORD p) { return p & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY); }
+using Core::PROT_READ, Core::PROT_WRITE, Core::PROT_EXEC;
 bool ProtectPages(u64 address, u64 size, PageProtection prot) {
     DWORD old;
     return VirtualProtect(reinterpret_cast<void*>(address), size, prot, &old) != 0;
@@ -749,20 +759,35 @@ bool ProtectPages(u64 address, u64 size, PageProtection prot) {
 using PageProtection = int;
 constexpr PageProtection ReadOnly = PROT_READ, ExecuteRead = PROT_READ | PROT_EXEC;
 constexpr PageProtection ReadWrite = PROT_READ | PROT_WRITE, ExecuteReadWrite = PROT_READ | PROT_WRITE | PROT_EXEC;
-struct PageRange { u64 begin, end; bool read, write, exec; };
-
-bool QueryPage(u64 address, PageRange& r) {
-    VAddr begin, end;
-    int prot;
-    if (!Core::Memory::Instance()->QueryHostRegion(address, begin, end, prot)) return false;
-    r = {begin, end, bool(prot & (PROT_READ | PROT_WRITE)), bool(prot & PROT_WRITE), bool(prot & PROT_EXEC)};
-    return true;
-}
-
 bool ProtectPages(u64 address, u64 size, PageProtection prot) {
     return mprotect(reinterpret_cast<void*>(address), size, prot) == 0;
 }
 #endif
+struct PageRange { u64 begin, end; bool read, write, exec; };
+
+// The guest's protection of the mapping holding `address`, from the memory manager's map: VirtualQuery walks the page tables
+// to the end of the region, tens of microseconds to milliseconds on the large views. Host memory outside it, from the kernel.
+bool QueryPage(u64 address, PageRange& r) {
+    VAddr begin, end;
+    int prot;
+    if (Core::Memory::Instance()->QueryHostRegion(address, begin, end, prot)) {
+        r = {begin, end, bool(prot & (PROT_READ | PROT_WRITE)), bool(prot & PROT_WRITE), bool(prot & PROT_EXEC)};
+        return true;
+    }
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION m;
+    GOW3_DIAG temp_queries.fetch_add(1, std::memory_order_relaxed);
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &m, sizeof(m))) return false;
+    const DWORD p = m.Protect & 0xFF;
+    const bool read = m.State == MEM_COMMIT && p && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    r = {u64(m.BaseAddress), u64(m.BaseAddress) + m.RegionSize, read,
+         read && (p & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)),
+         p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY};
+    return true;
+#else
+    return false;
+#endif
+}
 
 // f(word, mask) over the bitmap words of pages [p0, p1), while it returns true.
 bool Words(u64 p0, u64 p1, auto&& f) {
@@ -816,17 +841,18 @@ void QueueDirty(u64 page, u64 end) {
 // Reopens a protected page and queues it: the number of pages reopened, 0 when another thread already did. The protected pages
 // right after it, up to the end of its `span`-page group (a power of two), go with it: guest writes run forward (memcpy, streams),
 // and one VirtualProtect for the run replaces a fault and a call per page. The extra ones are copied at the next frame like the
-// written one and protected again after it.
+// written one and protected again after it. They stay kOpening until the protection call returns.
 u64 Reopen(u64 page, u64 span = 16) {
     u8 v = state[page].load(std::memory_order_acquire);
     while ((v & 7) == Clean)
-        if (state[page].compare_exchange_weak(v, u8((v & ~7) | Dirty))) {
+        if (const u8 opening = (v & kExec) | Dirty | kOpening; state[page].compare_exchange_weak(v, opening)) {
             u64 end = page + 1;
             for (const u64 group_end = std::min((page | (span - 1)) + 1, kPages); end < group_end; ++end) {
                 u8 n = state[end].load(std::memory_order_relaxed);
-                if ((n & (7 | kExec)) != ((v & kExec) | Clean) || !state[end].compare_exchange_strong(n, u8((n & ~7) | Dirty))) break;
+                if (n != ((v & kExec) | Clean) || !state[end].compare_exchange_strong(n, opening)) break;
             }
             ProtectRange(page, end, v & kExec ? ExecuteReadWrite : ReadWrite);
+            for (u64 p = page; p < end; ++p) state[p].fetch_and(u8(~kOpening), std::memory_order_release);
             QueueDirty(page, end);
             return end - page;
         }
@@ -835,21 +861,18 @@ u64 Reopen(u64 page, u64 span = 16) {
 
 // Aliasless readbacks share the mapping with guest writers. Keep it dirty until BeginFrame samples it.
 bool OpenForReadback(u64 page, bool writable) {
-    u8 v = state[page].load(std::memory_order_acquire);
-    if ((v & 7) == Clean) {
-        u8 dirty_state = (v & kExec) | Dirty;
-        if (state[page].compare_exchange_strong(v, dirty_state)) {
-            if (!ProtectPages(page * kPage, kPage, v & kExec ? ExecuteReadWrite : ReadWrite)) {
-                state[page].compare_exchange_strong(dirty_state, v);
-                return false;
-            }
-            QueueDirty(page, page + 1);
-            return true;
-        }
-        // A concurrent reopen publishes Dirty before changing the host protection.
-        writable = false;
+    for (;;) {
+        u8 v = Settled(page);
+        if ((v & 7) == Dirty) return true;
+        if ((v & 7) != Clean) return writable;
+        const u8 opening = (v & kExec) | Dirty | kOpening;
+        if (!state[page].compare_exchange_strong(v, opening)) continue;
+        const bool ok = ProtectPages(page * kPage, kPage, v & kExec ? ExecuteReadWrite : ReadWrite);
+        u8 expected = opening;
+        state[page].compare_exchange_strong(expected, ok ? u8(opening & ~kOpening) : v, std::memory_order_release);
+        if (ok) QueueDirty(page, page + 1);
+        return ok;
     }
-    return writable || ((v & 7) == Dirty && ProtectPages(page * kPage, kPage, v & kExec ? ExecuteReadWrite : ReadWrite));
 }
 
 #ifdef _WIN32
@@ -866,38 +889,26 @@ bool OnFault(void* context, void* address) {
 #endif
     if (page >= kPages) return next_handler;
     const Gow3::FaultTimer timer;
-    static thread_local u64 lost_page = ~0ull;  // the page this thread last lost the reopen of, and how many times in a row
-    static thread_local u32 lost = 0;
+#ifdef _WIN32
+    const void* rip = r->ExceptionAddress;
+#else
+    const void* rip = Common::GetRip(context);
+#endif
+    static thread_local const void* retried = nullptr;  // the access this thread last ran again on an open page
+    static thread_local u64 retried_page = ~0ull;
     // A fault where the last reopened run ended is a copy going forward (memcpy of megabytes): the runs double, up to 1 MB.
     static thread_local u64 next_page = ~0ull, span = 16;
     span = page == next_page ? std::min<u64>(span * 2, 256) : 16;
-    if (const u64 n = Reopen(page, span)) return lost = 0, next_page = page + n, resume;
-    // Another thread won the reopen and may not have changed the protection yet: run the access again, which faults again only
-    // while it is still protected. VirtualQuery here walks the page tables of a view of gigabytes: milliseconds per fault.
-    const Kind k = KindOf(page);
-    if ((k == Dirty || k == Dynamic || k == Clean) && (lost = page == lost_page ? lost + 1 : 1, lost_page = page, lost <= 16)) {
-        if (lost > 2) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif
-        }
-        return resume;
-    }
-#ifdef _WIN32
-    MEMORY_BASIC_INFORMATION m;
-    if ((k == Dirty || k == Dynamic || k == Clean) && VirtualQuery(reinterpret_cast<void*>(page * kPage), &m, sizeof(m)) &&
-        (Writable(m.Protect) || m.Protect == PAGE_READONLY || m.Protect == PAGE_EXECUTE_READ))
-        return resume;
-#else
-    if ((k == Dirty || k == Dynamic || k == Clean) && lost <= 1024) {
-        const timespec ts{0, 10'000};
-        nanosleep(&ts, nullptr);
-        return resume;
-    }
-#endif
-    return next_handler;
+    if (const u64 n = Reopen(page, span)) return retried = nullptr, next_page = page + n, resume;
+    // Another thread won the reopen: wait in user space for its protection call, then run the access again.
+    const u8 v = Settled(page);
+    const Kind k = Kind(v & 7);
+    if (k == Clean) return resume;  // protected again meanwhile: the next fault reopens it
+    if (k != Dirty && k != Dynamic) return next_handler;
+    if (retried != rip || retried_page != page) return retried = rip, retried_page = page, resume;
+    // The same access faulted again on an open page: its protection call failed or raced CloseCleanPages. Redo it.
+    retried = nullptr;
+    return ProtectPages(page * kPage, kPage, v & kExec ? ExecuteReadWrite : ReadWrite) ? resume : next_handler;
 }
 
 // Reopen may have made a page writable just before our protection change landed.
@@ -938,8 +949,6 @@ struct Observer final : MemoryObserver {
     }
 } observer;
 } // namespace
-
-std::atomic<u64> temp_queries{0};  // debug: VirtualQuery calls of Readable and Track
 
 // ---- Public tracking API ----
 
@@ -992,7 +1001,7 @@ u32 BeginFrame(Gpu::Renderer& renderer, const std::vector<Range>& offer) {
     auto write = [&](u64 a, const void* p, u64 n) { writes.push_back({a, p, n}); };
     for (u64 page : pages) {
         u8 v = state[page].load();
-        if ((v & 7) != Dirty) continue;
+        if ((v & (7 | kOpening)) != Dirty) continue;  // an opening still in flight queues the page again
         if (std::binary_search(closed.begin(), closed.end(), page)) {  // written in two consecutive frames: offered every frame from now on
             state[page].store(u8((v & ~7) | Dynamic));
             dynamic.push_back({page, 0});
@@ -1042,32 +1051,16 @@ bool Track(Gpu::Renderer& renderer, u64 lo, u64 hi) {
             a += kPage;
             continue;
         }
-#ifdef _WIN32
-        MEMORY_BASIC_INFORMATION m;
-#else
         PageRange range;
-#endif
-        GOW3_DIAG temp_queries.fetch_add(1, std::memory_order_relaxed);
-#ifdef _WIN32
-        if (!VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m))) break;
-        const u64 region_end = std::min(hi, u64(m.BaseAddress) + m.RegionSize);
-        if (m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !m.Protect) {
-#else
         if (!QueryPage(a, range)) break;
         const u64 region_end = std::min(hi, range.end);
         if (!range.read) {
-#endif
             a = region_end;
             continue;
         }
         u64 end = a;
         while (end < region_end && KindOf(end / kPage) == Unknown) end += kPage;
-#ifdef _WIN32
-        const DWORD prot = m.Protect & 0xFF;
-        const bool writable = Writable(prot), exec = prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
-#else
         const bool writable = range.write, exec = range.exec;
-#endif
         for (u64 p = a / kPage; p < end / kPage; ++p) state[p].store(u8((writable ? Clean : Fixed) | (exec ? kExec : 0)));
         if (writable) CloseCleanPages(a / kPage, end / kPage, exec);
         renderer.Write(a, reinterpret_cast<const void*>(a), end - a);
@@ -1091,19 +1084,10 @@ u64 Store(u64 addr, const void* data, u64 size) {
             if (single) hash = Gpu::PieceHash::Copy(dst, src + o, n);
             else std::memcpy(dst, src + o, n);
         };
-#ifdef _WIN32
-        MEMORY_BASIC_INFORMATION m;
-#else
         PageRange range;
-#endif
         if (const auto* e = a >> 40 ? nullptr : backing.find(a / kBacking); e && *e) {
             write_piece(*e + (a & (kBacking - 1)));
-#ifdef _WIN32
-        } else if (page < kPages && VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) && m.State == MEM_COMMIT &&
-                   OpenForReadback(page, Writable(m.Protect))) {
-#else
-        } else if (page < kPages && QueryPage(a, range) && range.write && OpenForReadback(page, true)) {
-#endif
+        } else if (page < kPages && QueryPage(a, range) && range.read && OpenForReadback(page, range.write)) {
             write_piece(reinterpret_cast<void*>(a));
         }
         o += n;
@@ -1157,31 +1141,19 @@ bool Readable(u64 addr, u64 size) {
     if (!size) return true;
     const u64 p0 = addr / kPage, p1 = (addr + size + kPage - 1) / kPage;
     if (p1 <= kPages && All(known.get(), p0, p1)) return All(readable.get(), p0, p1);
-    // Synchronize against concurrent Forget() before caching host readability bits.
-    std::shared_lock l(map_lock);
-    if (p1 <= kPages && All(known.get(), p0, p1)) return All(readable.get(), p0, p1);
-    u64 a = addr;
-    bool ok = true;
-    while (ok && a < addr + size) {
-#ifdef _WIN32
-        MEMORY_BASIC_INFORMATION m;
-#else
+    for (u64 a = addr; a < addr + size;) {
+        // The memory manager calls Forget holding its lock, which QueryPage takes: query first, then cache the bits
+        // under map_lock only if no Forget ran meanwhile.
+        const u32 g = generation.load(std::memory_order_acquire);
         PageRange range;
-#endif
-        GOW3_DIAG temp_queries.fetch_add(1, std::memory_order_relaxed);
-#ifdef _WIN32
-        if (!VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m))) return false;
-        const u64 base = u64(m.BaseAddress), end = base + m.RegionSize;
-        ok = m.State == MEM_COMMIT && m.Protect && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD));
-#else
         if (!QueryPage(a, range)) return false;
-        const u64 base = range.begin, end = range.end;
-        ok = range.read;
-#endif
-        Mark(readable.get(), base / kPage, end / kPage, ok), Mark(known.get(), base / kPage, end / kPage, true);
-        a = end;
+        if (std::shared_lock l(map_lock); generation.load(std::memory_order_relaxed) == g)
+            Mark(readable.get(), range.begin / kPage, range.end / kPage, range.read),
+                Mark(known.get(), range.begin / kPage, range.end / kPage, true);
+        if (!range.read) return false;
+        a = range.end;
     }
-    return ok;
+    return true;
 }
 } // namespace Gow3::GuestMemory
 #endif

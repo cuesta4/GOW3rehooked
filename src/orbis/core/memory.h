@@ -18,6 +18,13 @@ namespace Gow3 {
 class MemoryObserver;
 }
 
+#ifdef _WIN32
+namespace Core {
+// The POSIX bits of VirtualMemoryArea::host_protection.
+inline constexpr int PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4;
+}
+#endif
+
 namespace Libraries::Kernel {
 struct OrbisQueryInfo;
 }
@@ -113,9 +120,7 @@ struct VirtualMemoryArea {
     std::string name = "";
     s32 fd = 0;
     bool disallow_merge = false;
-#ifndef _WIN32
-    int host_protection = 0;
-#endif
+    int host_protection = 0;  // PROT_* bits, as the address space applies them
 
     bool Contains(VAddr addr, u64 size) const {
         return addr >= base && (addr + size) <= (base + this->size);
@@ -148,9 +153,7 @@ struct VirtualMemoryArea {
                 return false;
             }
         }
-#ifndef _WIN32
         if (host_protection != next.host_protection && IsMapped()) return false;
-#endif
         if (prot != next.prot || type != next.type) {
             return false;
         }
@@ -284,9 +287,7 @@ public:
     s32 UnmapMemory(VAddr virtual_addr, u64 size);
 
     s32 QueryProtection(VAddr addr, void** start, void** end, u32* prot);
-#ifndef _WIN32
     bool QueryHostRegion(VAddr addr, VAddr& start, VAddr& end, int& protection);
-#endif
 
     s32 Protect(VAddr addr, u64 size, MemoryProt prot);
 
