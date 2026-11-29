@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import {
-    AmbientLight, Box3, CanvasTexture, DirectionalLight, Group, OrthographicCamera,
-    Scene, SRGBColorSpace, Vector3, WebGLRenderer,
+    AmbientLight, Box3, CanvasTexture, Color, DirectionalLight, Group, Mesh, MeshBasicMaterial,
+    OrthographicCamera, PlaneGeometry, PMREMGenerator, Scene, SRGBColorSpace, Vector3, WebGLRenderer,
 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -12,6 +12,7 @@ const message = root.querySelector('[data-message]');
 const keys = root.querySelector('[data-key-controls]');
 const input = root.querySelector('[data-key]');
 const entries = [
+    ['ABXY', 'Botões frontais do Xbox', ['Y', 'X', 'B', 'A']],
     ['A', 'X do PlayStation', ['A']],
     ['B', 'Círculo', ['B']],
     ['X', 'Quadrado', ['X']],
@@ -21,22 +22,42 @@ const entries = [
     ['LB / RB', 'QTE de L1 e R1', ['LB', 'RB']],
     ['LT / RT', 'QTE de L2 e R2', ['LT', 'RT']],
     ['LS / RS', 'Clique de L3 e R3', ['LS', 'RS']],
-    ['Analógico', 'Analógico esquerdo', ['Left-Stick']],
     ['Tecla', 'Malha quadrada com legenda editável', ['Keycap']],
 ];
 
 async function run() {
-    const assets = JSON.parse(document.getElementById('prompt-models-data').textContent);
+    const packed = Uint8Array.from(atob(document.getElementById('prompt-models-data').textContent), c => c.charCodeAt(0));
+    const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const assets = await new Response(stream).json();
     const renderer = new WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     renderer.domElement.setAttribute('aria-label', 'Prévia do modelo 3D selecionado');
     stage.prepend(renderer.domElement);
     const scene = new Scene();
-    scene.add(new AmbientLight(0xffffff, 1.2));
+    // Broad reflections reveal the actual curvature when the reviewer rotates a button.
+    const studio = new Scene();
+    studio.background = new Color(.045, .045, .045);
+    const panelGeometry = new PlaneGeometry();
+    for (const [x,y,z,width,height,brightness,tilt] of [
+        [1.9,4.9,6.1, 14.0,5.0, 5.1,-.57], [-4,-1.6,2.5, 1.3,5.0, 1.6,.12],
+        [3,-3,-2, 3,1.2, .9,0],
+    ]) {
+        const panel = new Mesh(panelGeometry, new MeshBasicMaterial({color: new Color(brightness,brightness,brightness)}));
+        panel.position.set(x,y,z);
+        panel.lookAt(0,0,0);
+        panel.rotateZ(tilt);
+        panel.scale.set(width,height,1);
+        studio.add(panel);
+    }
+    const pmrem = new PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(studio, .012).texture;
+    pmrem.dispose();
+    panelGeometry.dispose();
+    studio.children.forEach(panel => panel.material.dispose());
+    scene.add(new AmbientLight(0xffffff, .60));
     for (const [color, intensity, position] of [
-        [0xffe9d3, 2.3, [3, 4, 7]],
-        [0xc8d7ec, .9, [-5, -1, 4]],
-        [0xfeb06c, 1.8, [0, 4, -4]],
+        [0xfffaf4, 1.35, [-3, 5, 6]],
+        [0xe3edfa, .45, [3, -2, 4]],
     ]) {
         const light = new DirectionalLight(color, intensity);
         light.position.set(...position);
@@ -53,8 +74,8 @@ async function run() {
     const loader = new GLTFLoader();
     const cache = new Map();
     let selection = 0;
-    let radius = 1;
-    let pose = 'orbit';
+    const size = new Vector3(1,1,1);
+    let pose = 'front';
     let keyMaterial;
 
     function draw() {
@@ -64,7 +85,7 @@ async function run() {
     function fit() {
         const { width, height } = stage.getBoundingClientRect();
         const aspect = width / height;
-        const halfY = Math.max(radius * .83, radius * 1.20 / aspect);
+        const halfY = Math.max(size.y + size.z*.30, (size.x + size.z*.30)/aspect)*.56;
         camera.left = -halfY * aspect;
         camera.right = halfY * aspect;
         camera.top = halfY;
@@ -93,7 +114,7 @@ async function run() {
     }
 
     const label = document.createElement('canvas');
-    label.width = label.height = 256;
+    label.width = label.height = 512;
     const ink = label.getContext('2d');
     const keyTexture = new CanvasTexture(label);
     keyTexture.flipY = false;
@@ -101,15 +122,16 @@ async function run() {
     function rasterize() {
         if (!keyMaterial) return;
         ink.fillStyle = '#070707';
-        ink.fillRect(0, 0, 256, 256);
+        ink.fillRect(0, 0, 512, 512);
         const text = input.value.trim().toUpperCase();
-        ink.font = '700 76px PromptCinzel, Georgia, serif';
-        const size = Math.min(76, 76 * 118 / Math.max(1, ink.measureText(text).width));
+        ink.font = '700 320px PromptCinzel, Georgia, serif';
+        const size = Math.min(320, 320 * 380 / Math.max(1, ink.measureText(text).width));
         ink.font = `700 ${size}px PromptCinzel, Georgia, serif`;
-        ink.fillStyle = '#f9f5ee';
+        ink.fillStyle = '#fff';
         ink.textAlign = 'center';
-        ink.textBaseline = 'middle';
-        ink.fillText(text, 128, 184);
+        ink.textBaseline = 'alphabetic';
+        const bounds = ink.measureText(text);
+        ink.fillText(text, 256, 256 + (bounds.actualBoundingBoxAscent - bounds.actualBoundingBoxDescent) / 2);
         keyTexture.needsUpdate = true;
         draw();
     }
@@ -144,13 +166,18 @@ async function run() {
             object.position.copy(center).negate();
             item.add(object);
             const width = bbox.max.x - bbox.min.x;
-            item.position.x = (i - (objects.length - 1) / 2) * (width + .30);
+            if (name === 'ABXY') {
+                const [x,y] = [[0,1],[-1,0],[1,0],[0,-1]][i];
+                item.position.set(x*width*.80, y*width*.80, 0);
+            } else {
+                item.position.x = (i - (objects.length - 1) / 2) * (width + .30);
+            }
             composite.add(item);
         });
         const bbox = new Box3().setFromObject(composite);
         composite.position.copy(bbox.getCenter(new Vector3())).negate();
         model.add(composite);
-        radius = bbox.getSize(new Vector3()).length() / 2;
+        bbox.getSize(size);
         keyMaterial = undefined;
         if (files[0] === 'Keycap') {
             model.traverse(part => {
@@ -178,7 +205,7 @@ async function run() {
     input.addEventListener('input', rasterize);
     new ResizeObserver(fit).observe(stage);
     document.fonts.load('700 76px PromptCinzel').then(rasterize);
-    await show(entries.length - 1);
+    await show(0);
 }
 
 function failed(error) {

@@ -2,7 +2,9 @@
 
 ## Review the Xbox and keyboard models
 
-The review exports separate GLBs for A, B, X, Y, B repeat, LB, RB, LT, RT, LS, RS, and the left stick. `Keycap.glb` is the single square keyboard model. The HTML viewer loads those same GLBs and rasterizes the editable legend onto the keyboard model. The Xbox face buttons use the colors of the corresponding native HUD prompts.
+The Xbox face buttons have a round polished shell and beveled A (green), B (red), X (blue), or Y (yellow) inserts. Each fits the corresponding native prompt diameter and pivot. The repeated B uses the deeper body from the repeated Circle prompt. LB/RB and LT/RT follow the native bumper and trigger meshes. LS/RS change the legends on the native click prompts. Stick movement uses the game's own model and has no replacement GLB.
+
+`Keycap.glb` is the single square keyboard model, shaped from the R1 shell. The viewer rasterizes the editable white legend onto the key. The standalone HTML embeds the same 12 GLBs as the review directory. Select a single model for close inspection, then drag to rotate or scroll to zoom.
 
 ```powershell
 $wad = Join-Path $env:GOW3_GAME_DIR 'EXEC/WAD/PS4_LE/R_UI.WAD'

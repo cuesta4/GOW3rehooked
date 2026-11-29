@@ -1,4 +1,5 @@
 <style>
+  :root { color-scheme:dark; }
   @font-face { font-family: PromptCinzel; src: url("data:font/ttf;base64,__FONT__") format("truetype"); font-weight: 700; }
   #prompt-review { color: var(--foreground, #e4e1dd); font-family: var(--font-sans, system-ui); }
   #prompt-review [hidden] { display:none !important; }
@@ -31,8 +32,8 @@
     </div>
   </div>
   <div class="identity" aria-live="polite">
-    <strong data-label>Tecla</strong>
-    <span class="description" data-description>Malha quadrada com legenda editável</span>
+    <strong data-label>ABXY</strong>
+    <span class="description" data-description>Botões frontais do Xbox</span>
     <span class="description">Arraste para girar · role para aproximar</span>
   </div>
   <div class="key-controls" data-key-controls hidden>
@@ -41,6 +42,6 @@
     <button data-preset="SHIFT" type="button">Shift</button>
     <button data-preset="ESPAÇO" type="button">Espaço</button>
   </div>
-  <script id="prompt-models-data" type="application/json">__MODELS__</script>
+  <script id="prompt-models-data" type="application/octet-stream">__MODELS__</script>
 </section>
 <script>__BUNDLE__</script>

@@ -8,7 +8,6 @@ import io
 import json
 import math
 from pathlib import Path
-import re
 import struct
 import sys
 
@@ -16,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rb import WAD_SHA256
+from surfaces import xbox_cap, subdivide_shell
 
 
 def wad_records(data):
@@ -43,33 +43,16 @@ def mesh(data, descriptor, orient=lambda x, y, z: (x, y, z), uv_offset=12, norma
                for i in range(count)]
     normals = [tuple(x / length for x in n) if (length := math.hypot(*n)) else (0, 0, 1) for n in normals]
     span, = struct.unpack_from("<I", data, descriptor - 20)
-    strip_start = descriptor + span - 8
-    if struct.unpack_from("<I", data, strip_start - 12)[0] != count:
-        raise ValueError("unexpected native strip header")
-    strip = []
-    for i in range(strip_start, len(data) - 1, 2):
-        index, = struct.unpack_from("<H", data, i)
-        if index >= count:
-            break
-        strip.append(index)
-    triangles = []
-    seen = set()
-    for i, (a, b, c) in enumerate(zip(strip, strip[1:], strip[2:])):
-        if i % 2:
-            a, b = b, a
-        if len({a, b, c}) != 3:
-            continue
-        signature = tuple(sorted((vertices[a], vertices[b], vertices[c])))
-        if signature in seen:
-            continue
-        u, v = ([vertices[j][axis] - vertices[a][axis] for axis in range(3)] for j in (b, c))
-        normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
-        if sum(x * x for x in normal) < 1e-14:
-            continue
-        alignment = sum(normal[axis] * (normals[a][axis] + normals[b][axis] + normals[c][axis])
-                        for axis in range(3))
-        triangles.extend((a, c, b) if alignment < 0 else (a, b, c))
-        seen.add(signature)
+    packet = descriptor + span - 8
+    vertex_count, command = struct.unpack_from("<II", data, packet - 12)
+    if vertex_count != count or struct.unpack_from("<I", data, packet)[0] != 0x10000:
+        raise ValueError("unexpected native triangle list header")
+    index_count = 3 * (command >> 8)
+    triangles = struct.unpack_from(f"<{index_count}H", data, packet + 4)
+    if max(triangles) >= count:
+        raise ValueError("native triangle index out of range")
+    # These MG packets use clockwise front faces; glTF uses counterclockwise.
+    triangles = [i for a,b,c in zip(*[iter(triangles)]*3) for i in (a,c,b)]
     texcoords = None
     if uv_offset is not None:
         uv_descriptor = descriptor + uv_stream
@@ -104,22 +87,28 @@ def glb(parts):
         doc["accessors"].append(record)
         return len(doc["accessors"]) - 1
 
-    for label, (vertices, normals, uvs, indices), atlas, color, emissive in parts:
+    def texture(bitmap):
+        png = io.BytesIO()
+        bitmap.save(png, format="PNG")
+        index = len(doc["textures"])
+        doc["images"].append({"bufferView": view(png.getvalue()), "mimeType": "image/png"})
+        doc["textures"].append({"source": index, "sampler": 0})
+        return {"index": index}
+
+    for label, geometry, atlas, color, emissive, roughness in parts:
+        vertices, normals, uvs, indices = geometry[:4]
         attrs = {"POSITION": vector(vertices, 3, position=True), "NORMAL": vector(normals, 3)}
-        pbr = {"metallicFactor": .08, "roughnessFactor": .61, "baseColorFactor": [*color, 1]}
+        if len(geometry) == 5:
+            attrs["COLOR_0"] = vector(geometry[4], 3)
+        pbr = {"metallicFactor": 0, "roughnessFactor": roughness, "baseColorFactor": [*color, 1]}
         material = {"name": label, "doubleSided": True, "pbrMetallicRoughness": pbr}
         if atlas:
-            png = io.BytesIO()
-            atlas.save(png, format="PNG")
-            tex = len(doc["textures"])
-            doc["images"].append({"bufferView": view(png.getvalue()), "mimeType": "image/png"})
-            doc["textures"].append({"source": tex, "sampler": 0})
             attrs["TEXCOORD_0"] = vector(uvs, 2)
-            pbr["baseColorTexture"] = {"index": tex}
+            pbr["baseColorTexture"] = texture(atlas)
             if atlas.mode == "RGBA":
                 material["alphaMode"] = "BLEND"
             if emissive:
-                material.update(emissiveFactor=[emissive] * 3, emissiveTexture={"index": tex})
+                material.update(emissiveFactor=[emissive] * 3, emissiveTexture=pbr["baseColorTexture"])
         doc["accessors"].append({"bufferView": view(struct.pack(f"<{len(indices)}H", *indices)),
                                  "type": "SCALAR", "count": len(indices), "componentType": 5123})
         doc["meshes"][0]["primitives"].append({"attributes": attrs, "indices": len(doc["accessors"]) - 1,
@@ -127,9 +116,9 @@ def glb(parts):
         doc["materials"].append(material)
 
     doc["buffers"].append({"byteLength": len(binary)})
-    for key in ("images", "textures", "samplers"):
-        if not doc["textures"]:
-            doc.pop(key, None)
+    if not doc["textures"]:
+        for key in ("images", "textures", "samplers"):
+            del doc[key]
     header = json.dumps(doc, separators=(",", ":")).encode()
     header += b" " * (-len(header) % 4)
     return (struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(binary), len(header), b"JSON")
@@ -150,15 +139,11 @@ def main():
     def geo(model, offset, orient=lambda x, y, z: (x, y, z), uv=12, normal_orient=None):
         return mesh(records[0x520001, f"MG_{model}_0"], offset, orient, uv, normal_orient)
 
-    def atlas(name):
-        tag, = (payload for (kind, tag_name), payload in records.items()
-                if kind == 0xD0001 and tag_name.startswith(name + "."))
-        return Image.open(io.BytesIO(tag[tag.index(b"DDS "):])).convert("RGB")
-
-    def label(text, at=(128, 184), ink=(249, 245, 238), rotate=False, background=None, size=76):
-        base = background.copy() if background is not None else Image.new("RGB", (256, 256), (7, 7, 7))
-        layer = Image.new("RGBA", (256, 256))
-        ImageDraw.Draw(layer).text(at, text, fill=ink, font=ImageFont.truetype(font, size), anchor="mm")
+    def label(text, at=(128, 184), rotate=False, transparent=False, size=76):
+        base = Image.new("RGBA" if transparent else "RGB", (512, 512), (0,0,0,0) if transparent else (7,7,7))
+        layer = Image.new("RGBA", base.size)
+        ImageDraw.Draw(layer).text(tuple(v*2 for v in at), text, fill="white",
+                                   font=ImageFont.truetype(font, size*2), anchor="mm")
         if rotate:
             layer = layer.rotate(180)
         if base.mode == "RGBA":
@@ -167,18 +152,8 @@ def main():
             base.paste(layer, mask=layer.getchannel("A"))
         return base
 
-    def face_texture(texture, text):
-        original = atlas(texture).resize((256, 256), Image.Resampling.LANCZOS)
-        rgb = original.tobytes()
-        colors = list(zip(rgb[::3], rgb[1::3], rgb[2::3]))
-        ink = sorted(colors, key=max)[-40]
-        neutral = sorted(max(c) for c in colors if max(c) < 30)
-        background = max(7, neutral[len(neutral) // 2])
-        cleaned = Image.new("RGB", original.size, (background,) * 3)
-        return label(text, (128, 126), ink=ink, background=cleaned, size=154)
-
-    def textured(name, geometry, texture, light=.65):
-        return name, geometry, texture, (1, 1, 1), light
+    def textured(name, geometry, texture, light=.55, roughness=.41):
+        return name, geometry, texture, (1, 1, 1), light, roughness
 
     def bumper(x, y, z):
         return x, -z, y
@@ -197,29 +172,28 @@ def main():
         (args.output / f"{name}.glb").write_bytes(data)
         models[name] = base64.b64encode(data).decode("ascii")
 
-    for name, model, descriptor, texture in (
-        ("A", "884e7963", 0x154, "TX7FF61BF7"), ("B", "1e10737d", 0x1B4, "TX9D590CC8"),
-        ("X", "c0a83b92", 0xAC, "TX1F5FC983"), ("Y", "bee0ba21", 0x1B4, "TXE8889579"),
-        ("B-Repeat", "adcef4bd", 0xD4, "TX9D590CC8"),
-    ):
-        emit(name, textured(name, geo(model, descriptor), face_texture(texture, name[0])))
+    for name, model, descriptor in (("A","884e7963",0x154), ("B","1e10737d",0x1B4),
+                                    ("X","c0a83b92",0xAC), ("Y","bee0ba21",0x1B4),
+                                    ("B-Repeat","adcef4bd",0xD4)):
+        shell, inlay = xbox_cap(geo(model, descriptor), name[0])
+        # glTF baseColorFactor is linear. These pigments are sampled in sRGB from the Xbox reference.
+        inks = {"A": (113,222,61), "B": (240,51,44), "X": (0,160,241), "Y": (247,215,3)}
+        pigment = tuple(((v/255+.055)/1.055)**2.4 if v > 10 else v/(255*12.92) for v in inks[name[0]])
+        emit(name, ("Shell", shell, None, (.008,.008,.009), 0, .15),
+             (name[0], inlay, None, pigment, 0, .25))
 
     for name, model, descriptor in (("RB", "53e0c022", 0xA4), ("LB", "220561e", 0x364)):
-        emit(name, textured(name, geo(model, descriptor, bumper), label(name)))
+        emit(name, textured(name, subdivide_shell(geo(model, descriptor, bumper)), label(name)))
     for name, descriptor in (("RT", 0x12C), ("LT", 0x454)):
-        emit(name, textured(name, geo("8af8a354", descriptor), label(name, rotate=True)))
+        emit(name, textured(name, subdivide_shell(geo("8af8a354", descriptor)), label(name, rotate=True)))
 
     for name, cap, legend in (("LS", 0x2C4, 0x1CC), ("RS", 0x6F4, 0x5FC)):
-        emit(name, ("shell", geo("310e5102", cap, uv=None), None, (.018, .017, .017), 0),
+        emit(name, ("shell", geo("310e5102", cap, uv=None), None, (.018, .017, .017), 0, .5),
              textured(name, geo("310e5102", legend),
-                      label(name, (128, 119), background=Image.new("RGBA", (256, 256)), size=115)))
+                      label(name, (128, 119), transparent=True, size=115)))
 
-    emit("Left-Stick",
-         ("shaft", geo("4bc4adb4", 0x5A4, bumper, uv=None), None, (.06, .05, .04), 0),
-         ("base", geo("4bc4adb4", 0xCFC, bumper, uv=None), None, (.028, .024, .019), 0),
-         textured("grip", geo("4bc4adb4", 0xD4, bumper, uv=0, normal_orient=lambda x, y, z: (x, -y, z)),
-                  atlas("TX439209E0"), .04))
-    emit("Keycap", textured("KeyLegend", geo("53e0c022", 0xA4, square, normal_orient=bumper), label("")))
+    key = subdivide_shell(geo("53e0c022", 0xA4, square, normal_orient=bumper), planar_label=True)
+    emit("Keycap", textured("KeyLegend", key, label("")))
 
     # Embed the same GLBs in the HTML review so the view stays usable offline.
     (args.output / "models.json").write_text(json.dumps(models, separators=(",", ":")), encoding="utf-8")
