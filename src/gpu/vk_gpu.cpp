@@ -219,7 +219,7 @@ bool Renderer::Impl::Setup(std::string& error) {
     for (VkSemaphore* s : {&copied, &flight.copied, &rendered, &flight.rendered, &bound_sem, &flight.bound_sem}) vkCreateSemaphore(dev, &semi, nullptr, s);
     if (copy_family != ~0u) {
         vkGetDeviceQueue(dev, copy_family, 0, &xfer);
-        if (fp[copy_family].queueCount > 1) vkGetDeviceQueue(dev, copy_family, 1, &rbq);
+        if (fp[copy_family].queueCount > 1 && !apu_paths) vkGetDeviceQueue(dev, copy_family, 1, &rbq);
     } else if (fp[family].queueCount > 1) {
         vkGetDeviceQueue(dev, family, 1, &xfer);
     } else {

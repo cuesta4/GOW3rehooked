@@ -24,6 +24,8 @@ u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size) {
     // An eighth of the heap stays free for the driver and the presenter.
     const auto room = [&](u32 h) { return budget.heapUsage[h] + size + mem.memoryHeaps[h].size / 8 <= budget.heapBudget[h]; };
     const u32 heap = mem.memoryTypes[local].heapIndex;
+    if (apu_paths)  // a 1792 MB carve-out, as on issue #104's APU
+        budget.heapBudget[heap] = std::min<VkDeviceSize>(budget.heapBudget[heap], (1792ull << 20) - (1792ull << 17) + mem.memoryHeaps[heap].size / 8);
     if (room(heap)) return local;
     constexpr VkMemoryPropertyFlags kAvoid = VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT |
                                              VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;

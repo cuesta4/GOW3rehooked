@@ -56,6 +56,9 @@ using u64 = std::uint64_t;
 // The mirror holds guest addresses below 32 GB (heap, ring and arenas are below 16 GB). A driver that cannot reserve that
 // much sparse address space at once gets 16 GB instead (SetupMirror; RADV on GFX8 with 16 GB of RAM, issue #35).
 inline constexpr u64 kMirrorMax = 1ull << 35, kMirrorMin = 1ull << 34;
+// Debug (GOW3_APU_PATHS=1): an AMD APU's paths on any GPU, to reproduce its reports (#81, #104): integrated (budget spill,
+// no staging twin), compact, image copies through a temp buffer, readback with the frame, device-local heap capped at 1792 MB.
+inline bool apu_paths = false;
 inline constexpr u64 kChunk = 256ull << 20;            // device memory behind the mirror, allocated in chunks
 inline constexpr u64 kTableBytes = 64ull << 20;        // per-frame draw tables
 inline constexpr u64 kTableRange = 16 << 10;           // a draw table's uniform buffer window (the prelude's Table0/Table1)

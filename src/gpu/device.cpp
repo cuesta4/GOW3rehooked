@@ -614,7 +614,8 @@ void Renderer::Impl::LoadDeviceFunctions() {
     VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
     vkGetPhysicalDeviceProperties2(pd, &props);
-    const bool integrated = props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    apu_paths = Gow3::DebugFlag("GOW3_APU_PATHS");
+    const bool integrated = apu_paths || props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     const bool has_budget = HasExtension(available, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     uma_budget = integrated && has_budget;
     uma_single_heap = integrated && mem.memoryHeapCount == 1 &&
@@ -627,7 +628,7 @@ void Renderer::Impl::LoadDeviceFunctions() {
     const u32 vram_heap = local_type != ~0u ? mem.memoryTypes[local_type].heapIndex : 0;
     if (has_budget) budget_heaps = integrated ? (1u << mem.memoryHeapCount) - 1 : 1u << vram_heap;
     // An 8 GB APU reports ~6.8 GiB of heaps (carve-out + shared); 16 GB ones ~10 GiB.
-    compact_memory = integrated ? total_heap <= (8ull << 30) : mem.memoryHeaps[vram_heap].size <= (4ull << 30);
+    compact_memory = apu_paths || (integrated ? total_heap <= (8ull << 30) : mem.memoryHeaps[vram_heap].size <= (4ull << 30));
     if (compact_memory) {
         chunk_size = chunk_used = 64ull << 20;
         image_block_size = 64ull << 20;
@@ -637,7 +638,7 @@ void Renderer::Impl::LoadDeviceFunctions() {
         stage_chunk_size = 32ull << 20;
         temp_chunk_size = 16ull << 20;
     }
-    image_copy_via_temp = p13.maxBufferSize < kMirrorMax;  // before SetupMirror: against the largest mirror
+    image_copy_via_temp = apu_paths || p13.maxBufferSize < kMirrorMax;  // before SetupMirror: against the largest mirror
 #define LOAD(var, name) var = (PFN_##name)vkGetDeviceProcAddr(dev, #name)
     if (caps.path == ShaderPath::Objects) {
         LOAD(CreateShaders, vkCreateShadersEXT);
