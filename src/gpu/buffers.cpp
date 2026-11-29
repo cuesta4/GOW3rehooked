@@ -64,9 +64,12 @@ u32 Renderer::Impl::PressureAge() {
     return age;
 }
 
-VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address) {
+// Mirror chunks stay device-local on an integrated GPU too: AMD's Vega APUs (issues #81, #104) drew exploded geometry and
+// garbage once its local heap was spent and sparse binds got memory of the host heap; images and buffers still spill.
+VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address, bool sparse) {
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-    const u32 primary = want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? DeviceType(r.memoryTypeBits, r.size) : Type(r.memoryTypeBits, want);
+    const u32 primary = sparse ? Type(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                        : want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? DeviceType(r.memoryTypeBits, r.size) : Type(r.memoryTypeBits, want);
     auto try_alloc = [&](u32 type, VkResult& err) -> VkDeviceMemory {
         if (type == ~0u) return err = VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE;
         const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, address ? &flags : nullptr, r.size, type};
@@ -86,7 +89,7 @@ VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFla
     for (u32 i = 0; i < mem.memoryTypeCount; ++i) {
         if (i == primary || !(r.memoryTypeBits >> i & 1)) continue;
         const auto& t = mem.memoryTypes[i];
-        if (t.propertyFlags & kAvoid) continue;
+        if ((t.propertyFlags & kAvoid) || (sparse && !(t.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) continue;
         if (host) {
             constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             if ((t.propertyFlags & kHost) != kHost) continue;
@@ -272,7 +275,7 @@ void Renderer::Impl::BindPages(u64 lo, u64 hi) {
         word |= bit;
         if (chunk_used + page > chunk_size) {
             const VkMemoryRequirements req{chunk_size, page, mirror_bits};
-            const VkDeviceMemory m = Alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+            const VkDeviceMemory m = Alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, true);
             if (!m) {
                 word &= ~bit;  // the rest stays without memory (reads zero); the next write there tries again
                 break;

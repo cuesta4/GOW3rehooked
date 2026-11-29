@@ -178,7 +178,8 @@ struct Renderer::Impl {
         return ~0u;
     }
     u32 DeviceType(u32 bits, VkDeviceSize size);  // for `size` more bytes of device memory
-    VkDeviceMemory Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address);
+    // `sparse`: memory for the mirror's sparse binds, device-local only (never spilled to another heap).
+    VkDeviceMemory Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address, bool sparse = false);
     // One-off command buffer, waited for.
     template <class F> void Once(F&& f) {
         std::scoped_lock res(res_lock);
