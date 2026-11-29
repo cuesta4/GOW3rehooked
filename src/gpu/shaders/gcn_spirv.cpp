@@ -69,7 +69,7 @@ struct Gen : Ops {
     bool wrote(Id v) const { return std::find(touched.begin(), touched.end(), v) != touched.end(); }
 
     // Globals, created on first use.
-    Id gSubSize, gSubId, gSubLt, gVertex, gInstance, gFragCoord, gFront, gSampleMask, gPush, gT0, gT1;
+    Id gSubSize, gSubId, gSubLt, gVertex, gInstance, gFragCoord, gFront, gSampleMask, gPush, gT0, gT1, gDelta;
     Id gFragDepth, gPosition, gSamplerArr, gWorkgroup, gLocal, gRect;
     Id mem_delta;
     std::vector<Id> table_dwords, table_quads;
@@ -256,23 +256,32 @@ struct Gen : Ops {
         const Id ptr = R(spv::OpConvertUToPtr, Ptr(spv::StorageClassPhysicalStorageBuffer, tU32), addr);
         return R(spv::OpLoad, tU32, ptr, u32(spv::MemoryAccessAlignedMask), 4u);
     }
+    // The mirror's device address: an inline uniform block of the draw tables' set (set 1, binding 2), written once.
     Id MemDelta() {
-        if (!mem_delta)
-            mem_delta = b.EntryRes(spv::OpLoad, tU64, b.EntryRes(spv::OpAccessChain, Ptr(spv::StorageClassPushConstant, tU64), Push(), CI(0)));
+        if (!mem_delta) {
+            if (!gDelta) {
+                const Id st = b.Struct({tU64});
+                b.Decorate(st, spv::DecorationBlock);
+                b.DecorateMember(st, 0, spv::DecorationOffset, {0});
+                gDelta = b.Global(Ptr(spv::StorageClassUniform, st), spv::StorageClassUniform);
+                b.Decorate(gDelta, spv::DecorationDescriptorSet, {1}), b.Decorate(gDelta, spv::DecorationBinding, {2});
+            }
+            mem_delta = b.EntryRes(spv::OpLoad, tU64, b.EntryRes(spv::OpAccessChain, Ptr(spv::StorageClassUniform, tU64), gDelta, CI(0)));
+        }
         return mem_delta;
     }
     Id Push() {
         if (!gPush) {
             const Id arr = Arr(16);
-            const Id st = b.Struct({tU64, arr, arr});
+            const Id st = b.Struct({arr, arr});
             b.Decorate(st, spv::DecorationBlock);
-            b.DecorateMember(st, 0, spv::DecorationOffset, {0}), b.DecorateMember(st, 1, spv::DecorationOffset, {8}), b.DecorateMember(st, 2, spv::DecorationOffset, {72});
+            b.DecorateMember(st, 0, spv::DecorationOffset, {0}), b.DecorateMember(st, 1, spv::DecorationOffset, {64});
             gPush = b.Global(Ptr(spv::StorageClassPushConstant, st), spv::StorageClassPushConstant);
         }
         return gPush;
     }
     Id PushU(u32 stage_ps, u32 k) {
-        return R(spv::OpLoad, tU32, R(spv::OpAccessChain, Ptr(spv::StorageClassPushConstant, tU32), Push(), CI(1 + stage_ps), CU(k)));
+        return R(spv::OpLoad, tU32, R(spv::OpAccessChain, Ptr(spv::StorageClassPushConstant, tU32), Push(), CI(stage_ps), CU(k)));
     }
     Id LD(Id addr) {
         const Id v = Ld32(R(spv::OpIAdd, tU64, addr, MemDelta()));

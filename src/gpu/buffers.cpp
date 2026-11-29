@@ -229,23 +229,29 @@ bool Renderer::Impl::SetupTables() {
         return false;
     if (boom_on) std::memset(boom_buf.ptr, 0, boom_buf.size);
     // Draw tables (set 1): the VS's or CS's and the PS's, dynamic uniform buffers over the frame slot's `tables`, so the
-    // programs read them from the constant bank; each draw binds its offsets.
+    // programs read them from the constant bank; each draw binds its offsets. Binding 2: the mirror's device address, an
+    // inline uniform block (in the set's own memory, like push constants that do not fit the user registers).
+    constexpr u32 kDeltaBytes = sizeof(mirror_addr);
     const VkDescriptorSetLayoutBinding tbl[]{{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL},
-                                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL}};
-    const VkDescriptorSetLayoutCreateInfo tlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, tbl};
-    vkCreateDescriptorSetLayout(dev, &tlci, nullptr, &table_layout);
-    const VkDescriptorPoolSize tps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4};
-    const VkDescriptorPoolCreateInfo tpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 1, &tps};
-    vkCreateDescriptorPool(dev, &tpci, nullptr, &table_pool);
+                                             {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL},
+                                             {2, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, kDeltaBytes, VK_SHADER_STAGE_ALL}};
+    const VkDescriptorSetLayoutCreateInfo tlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, tbl};
+    if (vkCreateDescriptorSetLayout(dev, &tlci, nullptr, &table_layout) != VK_SUCCESS) return false;
+    const VkDescriptorPoolSize tps[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4}, {VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 2 * kDeltaBytes}};
+    const VkDescriptorPoolInlineUniformBlockCreateInfo tpii{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO, nullptr, 2};
+    const VkDescriptorPoolCreateInfo tpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, &tpii, 0, 2, 2, tps};
+    if (vkCreateDescriptorPool(dev, &tpci, nullptr, &table_pool) != VK_SUCCESS) return false;
     const VkDescriptorSetLayout two[2]{table_layout, table_layout};
     const VkDescriptorSetAllocateInfo tsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, table_pool, 2, two};
-    vkAllocateDescriptorSets(dev, &tsai, table_sets);
+    if (vkAllocateDescriptorSets(dev, &tsai, table_sets) != VK_SUCCESS) return false;
+    const VkWriteDescriptorSetInlineUniformBlock delta{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK, nullptr, kDeltaBytes, &mirror_addr};
     for (u32 k = 0; k < 2; ++k) {  // slot 0 starts with `tables`, slot 1 with the flight's (they swap together)
         const VkDescriptorBufferInfo bi{(k ? flight.tables : tables).buf, 0, kTableRange};
-        VkWriteDescriptorSet w[2]{};
+        VkWriteDescriptorSet w[3]{};
         for (u32 b = 0; b < 2; ++b)
             w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, table_sets[k], b, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi};
-        vkUpdateDescriptorSets(dev, 2, w, 0, nullptr);
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &delta, table_sets[k], 2, 0, kDeltaBytes, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK};
+        vkUpdateDescriptorSets(dev, 3, w, 0, nullptr);
     }
     VkPhysicalDeviceProperties pp;
     vkGetPhysicalDeviceProperties(pd, &pp);

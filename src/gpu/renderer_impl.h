@@ -59,12 +59,13 @@ inline constexpr u64 kMirrorMax = 1ull << 35, kMirrorMin = 1ull << 34;
 inline constexpr u64 kChunk = 256ull << 20;            // device memory behind the mirror, allocated in chunks
 inline constexpr u64 kTableBytes = 64ull << 20;        // per-frame draw tables
 inline constexpr u64 kTableRange = 16 << 10;           // a draw table's uniform buffer window (the prelude's Table0/Table1)
-// Push constants of every translated program (the prelude's Push): the mirror delta and both stages' user data, which
-// the program reads first (no memory load before it can start). The draw tables are dynamic uniform buffers (set 1).
+// Push constants of every translated program (the prelude's Push): both stages' user data, which the program reads first
+// (no memory load before it can start). 128 bytes, the limit of AMD's drivers: the mirror's device address is an inline
+// uniform block of set 1 instead, next to the draw tables (dynamic uniform buffers).
 struct Push {
-    u64 mem_delta;
     u32 user[2][16];
 };
+static_assert(sizeof(Push) == 128);
 // The set layout the cached driver binaries are made against (binary_seed holds the counts). kStorage: a view per T#, and
 // Rage of Sparta's grab passes write one surface through ~6 new T# heights a frame (256 overflowed every ~50 frames).
 inline constexpr u32 kTextures = 1024, kSamplers = 256, kStorage = 2048;

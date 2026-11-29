@@ -851,9 +851,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     RenderProbe::Scope state_time(RenderProbe::State);
     RenderProbe::Cmd(RenderProbe::Tables, 2);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &table_sets[slot], 2, offsets);
-    Push push{mirror_addr};
+    Push push;
     std::copy_n(&sh[0x4C], 16, push.user[0]), std::copy_n(&sh[0x0C], 16, push.user[1]);
-    // Push constants last through the command buffer: only the dword span that differs from its last push (~4 of 34).
+    // Push constants last through the command buffer: only the dword span that differs from its last push (~4 of 32).
     constexpr u32 kPushWords = sizeof(Push) / 4;
     u64 diff = (1ull << kPushWords) - 1;
     if (dyn.pushed) {
@@ -1198,7 +1198,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     };
     if (!twins.empty()) twin_copies(false);
     for (auto [img, store] : draw_rts) Add(store ? hz.w : hz.r, img);
-    Push push{mirror_addr};
+    Push push{};
     std::copy_n(&sh[0x240], 16, push.user[0]);
     const VkDescriptorSet sets[2]{set, table_sets[slot]};
     const u32 offsets[2]{(u32)at, 0};
@@ -1977,7 +1977,7 @@ void Renderer::Impl::BeginTraceProbes() {
         vkCreateQueryPool(dev, &qi, nullptr, &q_occ);
         probe_buf = MakeBuffer(kProbes * kProbeBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         vertex_probe = MakeBuffer(kProbes * kVertexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-        // TEMP index probe: the record's address comes in the first push constant (the mirror's, in a guest program).
+        // TEMP index probe: the record's address comes in the first two push constant dwords (VS user data in a guest program).
         index_probe = MakeBuffer(kProbes * kIndexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         std::string err;
         const auto spirv = compiler.Spirv(R"(#version 460

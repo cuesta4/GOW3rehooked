@@ -451,7 +451,7 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     const auto& sup = sup2.features;
 
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    f13.dynamicRendering = f13.synchronization2 = VK_TRUE;
+    f13.dynamicRendering = f13.synchronization2 = f13.inlineUniformBlock = VK_TRUE;  // inlineUniformBlock: the mirror's address (set 1)
     f13.maintenance4 = sup13.maintenance4;
     f13.shaderDemoteToHelperInvocation = sup13.shaderDemoteToHelperInvocation;
     // A slot that falls back to the 1x1 dummy: its out-of-bounds writes are dropped, not stray.

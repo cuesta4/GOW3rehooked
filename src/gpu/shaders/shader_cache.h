@@ -30,10 +30,11 @@ enum class CacheKind { Jit, Aot };
 // Content version of each cache file: bump it when a change makes the SPIR-V (or driver binary) stored for a key stale -
 // the translator's output, the shader layouts, the key (the AOT's also for its order). A file of another version is discarded
 // (and rewritten) when the game starts; the recipes are kept apart. 1: the first public release. 2: the pipeline paths' release
-// with SGPR spills kept per invocation and pruned shader contract (exact sample_log2).
+// with SGPR spills kept per invocation and pruned shader contract (exact sample_log2). 3: 128-byte push constants, the
+// mirror's address in set 1 (AMD's limit).
 // kAotPipelineVersion: the pipelines the AOT derives from the game's files (shader_contract.cpp's pipeline rules). Bumping it
 // derives them again and keeps every cache: the driver judges its own pipeline cache. 2: pruned shader contract (exact sample_log2).
-inline constexpr std::uint32_t kJitCacheVersion = 2, kAotCacheVersion = 2, kAotPipelineVersion = 2;
+inline constexpr std::uint32_t kJitCacheVersion = 3, kAotCacheVersion = 3, kAotPipelineVersion = 2;
 
 struct CachedShader {
     std::uint32_t stage = 0;
