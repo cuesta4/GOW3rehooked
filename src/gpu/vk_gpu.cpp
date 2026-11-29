@@ -1375,8 +1375,8 @@ bool Renderer::Retired() {
 void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<u64, u64>> deferred,
                       const std::function<void()>& staged) {
     Impl& r = *d;
-    r.skip_motion_blur = Gow3::Extras::Enabled(Gow3::Extras::Toggle::RemoveMotionBlur);
-    r.skip_dof_spartan = Gow3::Extras::Enabled(Gow3::Extras::Toggle::RemoveDofSpartan);
+    r.skip_motion_blur = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::MotionBlur);
+    r.skip_dof_spartan = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::DepthOfField);
     r.mb_seen_blur = false;
     r.skipped_draws.clear();
     r.orb_hash_cache.clear();

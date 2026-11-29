@@ -338,8 +338,8 @@ constexpr ToggleBinding kBindings[]{
     {Toggle::InfiniteDoubleJumps, &Config::cheat_infinite_double_jumps},
     {Toggle::UnlockChaos, &Config::cheat_unlock_chaos},
     {Toggle::AutoQte, &Config::cheat_auto_qte},
-    {Toggle::RemoveMotionBlur, &Config::remove_motion_blur},
-    {Toggle::RemoveDofSpartan, &Config::remove_dof_spartan},
+    {Toggle::MotionBlur, &Config::motion_blur},
+    {Toggle::DepthOfField, &Config::depth_of_field},
 };
 
 } // namespace
@@ -385,10 +385,7 @@ bool Available(Toggle toggle) {
 }
 
 void ResetAll() {
-    SetVibration(100);
-    for (size_t i = 0; i < kToggleCount; ++i) {
-        g_flags[i].store(0, std::memory_order_relaxed);
-    }
+    LoadFromConfig(Config{});
 }
 
 void Save() {
@@ -403,8 +400,8 @@ void Save() {
 
 void InstallHooks(Core::Module& eboot) {
     // Renderer-backed toggles are always available.
-    g_available[size_t(Toggle::RemoveMotionBlur)].store(true, std::memory_order_relaxed);
-    g_available[size_t(Toggle::RemoveDofSpartan)].store(true, std::memory_order_relaxed);
+    g_available[size_t(Toggle::MotionBlur)].store(true, std::memory_order_relaxed);
+    g_available[size_t(Toggle::DepthOfField)].store(true, std::memory_order_relaxed);
 
     if (!eboot.memory) return;
     void* stub_mem = nullptr;

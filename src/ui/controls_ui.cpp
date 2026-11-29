@@ -176,6 +176,18 @@ constexpr ExtraItem extras[]{
         nullptr,
     },
     {
+        "Visual", "Motion Blur", false, Extras::Toggle::MotionBlur, "Research", "SpartanPort",
+        "Blurs the image when the camera or an object moves quickly.",
+        "Turning it off slightly reduces GPU load.",
+        nullptr,
+    },
+    {
+        "Visual", "Depth of Field", false, Extras::Toggle::DepthOfField, "Research", "SpartanPort",
+        "Blurs the background in cutscenes and close-ups.",
+        nullptr,
+        nullptr,
+    },
+    {
         "Cheats", "Infinite Health", false, Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
         "Kratos's health stays full, whatever hits him. Enemies are not affected.",
         nullptr,
@@ -220,18 +232,6 @@ constexpr ExtraItem extras[]{
     {
         "Cheats", "Automatic QTE", false, Extras::Toggle::AutoQte, "Author", "SpartanPort",
         "Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations.",
-        nullptr,
-        nullptr,
-    },
-    {
-        "Visual", "Remove Motion Blur", false, Extras::Toggle::RemoveMotionBlur, "Research", "SpartanPort",
-        "Removes the blur the game adds to the camera and to fast-moving objects, so the image stays sharp in motion.",
-        "Slightly lighter on the GPU.",
-        nullptr,
-    },
-    {
-        "Visual", "Remove Depth of Field", false, Extras::Toggle::RemoveDofSpartan, "Research", "SpartanPort",
-        "Removes the background blur of cutscenes and close camera shots at the renderer level, keeping the whole picture sharp.",
         nullptr,
         nullptr,
     },

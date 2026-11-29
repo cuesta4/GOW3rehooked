@@ -17,9 +17,9 @@ std::string Trim(std::string_view text) {
     return std::string(text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1));
 }
 
-bool Boolean(std::string_view value, bool& out) {
+bool Boolean(std::string_view value, bool& out, bool invert = false) {
     if (value != "true" && value != "false") return false;
-    out = value == "true";
+    out = (value == "true") != invert;
     return true;
 }
 
@@ -153,10 +153,12 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Boolean(value, config.cheat_unlock_chaos);
         } else if (key == "cheat_auto_qte") {
             valid = Boolean(value, config.cheat_auto_qte);
-        } else if (key == "remove_motion_blur") {
-            valid = Boolean(value, config.remove_motion_blur);
-        } else if (key == "remove_dof_spartan") {
-            valid = Boolean(value, config.remove_dof_spartan);
+        } else if (key == "motion_blur" || key == "remove_motion_blur") {
+            const bool legacy = key == "remove_motion_blur";
+            valid = (legacy && seen.contains("motion_blur")) || Boolean(value, config.motion_blur, legacy);
+        } else if (key == "depth_of_field" || key == "remove_dof_spartan") {
+            const bool legacy = key == "remove_dof_spartan";
+            valid = (legacy && seen.contains("depth_of_field")) || Boolean(value, config.depth_of_field, legacy);
         }
         if (!valid) Log(std::format("Invalid or unsupported config option: {}={}; using default", key, value));
     }
@@ -183,13 +185,13 @@ void WriteConfigValues(const std::filesystem::path& path,
         const auto equals = line.find('=', prefix), comment = line.find_first_of("#;", prefix);
         const auto key = equals != line.npos && (comment == line.npos || equals < comment) ? Trim(line.substr(prefix, equals - prefix)) : "";
         const auto it = std::ranges::find(values, key, &std::pair<std::string_view, std::string>::first);
+        if (prefix) output.append(line, 0, prefix);
         if (it != values.end()) {
-            if (prefix) output.append(line, 0, prefix);
             output += std::string(it->first) + "=" + it->second;
             if (line.ends_with("\r\n")) output += "\r\n";
             else if (line.ends_with('\n')) output += '\n';
             found[size_t(it - values.begin())] = true;
-        } else output += line;
+        } else if (key != "remove_motion_blur" && key != "remove_dof_spartan") output.append(line, prefix);
         start = next;
     }
     for (size_t i = 0; i < values.size(); ++i) if (!found[i]) {
@@ -217,6 +219,8 @@ std::array<std::pair<std::string_view, std::string>, 11> ExtrasValues(const Conf
     const auto flag = [](bool value) { return value ? "true" : "false"; };
     return {{
         {"vibration", std::to_string(config.vibration)},
+        {"motion_blur", flag(config.motion_blur)},
+        {"depth_of_field", flag(config.depth_of_field)},
         {"cheat_infinite_health", flag(config.cheat_infinite_health)},
         {"cheat_infinite_magic", flag(config.cheat_infinite_magic)},
         {"cheat_infinite_item", flag(config.cheat_infinite_item)},
@@ -225,8 +229,6 @@ std::array<std::pair<std::string_view, std::string>, 11> ExtrasValues(const Conf
         {"cheat_infinite_double_jumps", flag(config.cheat_infinite_double_jumps)},
         {"cheat_unlock_chaos", flag(config.cheat_unlock_chaos)},
         {"cheat_auto_qte", flag(config.cheat_auto_qte)},
-        {"remove_motion_blur", flag(config.remove_motion_blur)},
-        {"remove_dof_spartan", flag(config.remove_dof_spartan)},
     }};
 }
 } // namespace

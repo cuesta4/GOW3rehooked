@@ -20,8 +20,8 @@ enum class Toggle : size_t {
     InfiniteDoubleJumps,
     UnlockChaos,
     AutoQte,
-    RemoveMotionBlur,
-    RemoveDofSpartan,
+    MotionBlur,
+    DepthOfField,
     Count
 };
 

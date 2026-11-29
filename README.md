@@ -158,6 +158,8 @@ The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or Dua
 | Option | What it does |
 | --- | --- |
 | Vibration | Strength of the controller's vibration, from 0% (off) to **100%** (the game's own). |
+| Motion Blur | Blurs the image when the camera or an object moves quickly. On by default. |
+| Depth of Field | Blurs the background in cutscenes and close-ups. On by default. |
 | Infinite Health | Kratos's health stays full. |
 | Infinite Magic | The magic meter stays full. |
 | Infinite Item Meter | The item meter stays full: the Bow of Apollo, the Head of Helios and the Boots of Hermes never run dry. |
@@ -166,10 +168,8 @@ The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or Dua
 | Infinite Double Jumps | Kratos can jump again in the air as many times as you like. |
 | Unlock Chaos Difficulty | Chaos can be chosen in New Game without finishing the game first. |
 | Automatic QTE | Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations. |
-| Remove Motion Blur | Removes the blur on the camera and on fast-moving objects. |
-| Remove Depth of Field | Removes the background blur of cutscenes and close camera shots. |
 
-Every cheat and patch is off by default.
+Every cheat is off by default.
 
 Thanks to the people involved in developing, researching and porting these cheats and patches: **SpartanPort** and **Celogamez**.
 
