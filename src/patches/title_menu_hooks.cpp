@@ -66,7 +66,7 @@ struct Setting {
 constexpr auto resolution_names = [] {
     std::array<std::string_view, Resolutions.size()> names{};
     for (size_t i = 0; i < names.size(); ++i)
-        names[i] = Resolutions[i].name == "2160p" ? "4K" : Resolutions[i].name;
+        names[i] = Resolutions[i].name;
     return names;
 }();
 constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
@@ -116,7 +116,6 @@ bool Selectable(u32 row) {
 }
 float ValueWidth(std::string_view value) {
     constexpr std::pair<std::string_view, float> widths[]{
-        {"480p", 84}, {"720p", 81}, {"900p", 83}, {"1080p", 99}, {"1440p", 98}, {"1800p", 99}, {"4K", 48},
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},

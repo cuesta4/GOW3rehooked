@@ -71,6 +71,13 @@ Config LoadConfig(const std::filesystem::path& path) {
             std::string_view preset = value;
             if (preset == "1904x816") preset = "2560x1080";
             if (preset == "1728x1080") preset = "1920x1200";
+            // The 16:9 presets were named by their height.
+            constexpr std::pair<std::string_view, std::string_view> renamed[]{
+                {"480p", "854x480"}, {"720p", "1280x720"}, {"900p", "1600x900"}, {"1080p", "1920x1080"},
+                {"1440p", "2560x1440"}, {"1800p", "3200x1800"}, {"2160p", "3840x2160"}};
+            if (const auto old = std::ranges::find(renamed, preset, &std::pair<std::string_view, std::string_view>::first);
+                old != std::end(renamed))
+                preset = old->second;
             const auto it = std::ranges::find(Resolutions, preset, &Resolution::name);
             if ((valid = it != Resolutions.end())) config.resolution = unsigned(it - Resolutions.begin());
         } else if (key == "fps") {

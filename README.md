@@ -225,7 +225,7 @@ Defaults are in bold.
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| Resolution | 480p, 720p, **1080p**, 1440p, 1800p, 4K | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. |
+| Resolution | 854x480, 1280x720, 1366x768, 1600x900, **1920x1080**, 2560x1440, 3200x1800, 3840x2160 (per aspect ratio) | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. |
 | Frame Rate | 30, 40, **60**, 120, 240, 480 FPS | The game keeps its normal speed at every rate. Higher rates need more CPU and GPU power. 40 FPS suits a 120 Hz or 240 Hz display, or VRR. |
 | Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window. Borderless: full screen at the desktop's resolution and refresh rate. Exclusive: full screen, switching the display to the game's resolution and frame rate, or the closest it supports. |
 | VRR | **Off**, On | For G-SYNC and FreeSync displays. The display runs at its highest refresh rate and follows the game, so drops below the selected FPS stay smooth. Full screen only. |

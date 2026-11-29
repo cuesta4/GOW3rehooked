@@ -33,31 +33,39 @@ struct Resolution {
     constexpr int AspectDifference() const { return width * 9 - height * 16; }
 };
 inline constexpr auto Resolutions = std::to_array<Resolution>({
-    {"480p", 854, 480},
-    {"720p", 1280, 720},
+    {"854x480", 854, 480},
+    {"1280x720", 1280, 720},
     {"1366x768", 1366, 768},
-    {"900p", 1600, 900},
-    {"1080p", 1920, 1080},
-    {"1440p", 2560, 1440},
-    {"1800p", 3200, 1800},
-    {"2160p", 3840, 2160},
+    {"1600x900", 1600, 900},
+    {"1920x1080", 1920, 1080},
+    {"2560x1440", 2560, 1440},
+    {"3200x1800", 3200, 1800},
+    {"3840x2160", 3840, 2160},
+    {"5120x2880", 5120, 2880},
     {"1280x800", 1280, 800, AspectRatio::Tall},
     {"1440x900", 1440, 900, AspectRatio::Tall},
     {"1680x1050", 1680, 1050, AspectRatio::Tall},
     {"1920x1200", 1920, 1200, AspectRatio::Tall},
     {"2560x1600", 2560, 1600, AspectRatio::Tall},
+    {"3840x2400", 3840, 2400, AspectRatio::Tall},
+    {"5120x3200", 5120, 3200, AspectRatio::Tall},
     {"2560x1080", 2560, 1080, AspectRatio::Ultrawide},
     {"3440x1440", 3440, 1440, AspectRatio::Ultrawide},
     {"3840x1600", 3840, 1600, AspectRatio::Ultrawide},
     {"5120x2160", 5120, 2160, AspectRatio::Ultrawide},
     {"3840x1080", 3840, 1080, AspectRatio::SuperUltrawide},
     {"5120x1440", 5120, 1440, AspectRatio::SuperUltrawide},
+    {"7680x2160", 7680, 2160, AspectRatio::SuperUltrawide},
     {"1280x960", 1280, 960, AspectRatio::Standard},
     {"1440x1080", 1440, 1080, AspectRatio::Standard},
     {"1920x1440", 1920, 1440, AspectRatio::Standard},
     {"2048x1536", 2048, 1536, AspectRatio::Standard},
     {"2560x1920", 2560, 1920, AspectRatio::Standard},
+    {"3200x2400", 3200, 2400, AspectRatio::Standard},
+    {"4096x3072", 4096, 3072, AspectRatio::Standard},
     {"1280x1024", 1280, 1024, AspectRatio::Classic},
+    {"1600x1280", 1600, 1280, AspectRatio::Classic},
+    {"2560x2048", 2560, 2048, AspectRatio::Classic},
 });
 inline constexpr unsigned NativeResolution = 4;
 inline constexpr std::array<unsigned, 3> MsaaLevels{1, 2, 4};
@@ -125,6 +133,12 @@ inline constexpr unsigned VideoArenaHighByte(const Config& c) {
     const auto headroom = (128ull << 20) + (256ull << 20) * pixels / pixels_4k;
     return unsigned(arena + ((msaa + headroom + (16ull << 20) - 1) >> 24));
 }
+// The arena size is patched in as one byte (16 MiB units): every preset must fit at the highest MSAA (about 17 MP).
+static_assert([] {
+    for (unsigned i = 0; i < Resolutions.size(); ++i)
+        if (Config c{.resolution = i, .msaa = MsaaLevels.back()}; VideoArenaHighByte(c) > 0xff) return false;
+    return true;
+}(), "a resolution preset overflows the Video Arena");
 Config LoadConfig(const std::filesystem::path& path);
 void SaveMenuConfig(const std::filesystem::path& path, const Config& config);
 void SaveExtrasConfig(const std::filesystem::path& path, const Config& config);
