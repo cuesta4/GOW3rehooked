@@ -56,6 +56,7 @@ constexpr Action actions[]{
     {"R3", "r3", "r3", Glyph::R3},
     {"Pause", "touchpad_right", "back", Glyph::Touchpad, "Menus"},
     {"Power Up Menu", "options", "options", Glyph::Options},
+    {"Photo Mode", "touchpad_left", "", {}},
     {"Left Analog Up", "axis_left_y_minus", "", Glyph::StickUp, "Movement"},
     {"Left Analog Down", "axis_left_y_plus", "", Glyph::StickDown},
     {"Left Analog Left", "axis_left_x_minus", "", Glyph::StickLeft},
@@ -74,6 +75,12 @@ constexpr int action_count = int(std::size(actions));
 constexpr int dodge_action = int(std::ranges::find_if(actions, [](const Action& a) {
     return std::string_view(a.output) == "dodge";
 }) - actions);
+
+constexpr int photo_action = int(std::ranges::find_if(actions, [](const Action& a) {
+    return std::string_view(a.output) == "touchpad_left";
+}) - actions);
+// Dodge and the photo mode take an input without taking it from the action that has it (most gamepads lack spare buttons).
+bool SharesInput(int index) { return index == dodge_action || index == photo_action; }
 
 bool IsRightStickAction(int index) {
     return std::string_view(actions[index].output).starts_with("axis_right_");
@@ -391,11 +398,11 @@ void Screen::Bind(int index, std::string_view token) {
 }
 
 // A key another action has goes to it from this one's first key (or it is left without), so the two never fire together.
-// Dodge shares its keys with the other actions.
+// Dodge and the photo mode share their keys with the other actions.
 void Screen::BindKey(int index, const std::string& token) {
     const std::string previous = keys[index].empty() ? std::string{} : keys[index].front();
-    for (int k = 1; k < action_count && index != dodge_action; ++k) {
-        if (k == dodge_action || (single_dodge && !ControlVisible(k))) continue; // keep the directional binds for when the mode is off
+    for (int k = 1; k < action_count && !SharesInput(index); ++k) {
+        if (SharesInput(k) || (single_dodge && !ControlVisible(k))) continue; // keep the directional binds for when the mode is off
         const auto at = std::ranges::find(keys[k], token);
         if (k == index || at == keys[k].end()) continue;
         if (previous.empty() || std::ranges::find(keys[k], previous) != keys[k].end()) keys[k].erase(at);
@@ -601,7 +608,7 @@ void Screen::ControlRow(int index, ImFont* font) {
         const std::string_view token = bound[index].empty() ? std::string_view(actions[index].fallback) : std::string_view(bound[index]);
         if (const auto input = std::ranges::find(pad_inputs, token, &PadInput::token); input != std::end(pad_inputs)) {
             UI::DrawPadGlyph(draw, center, c.glyph_h, input->glyph);
-        } else if (token.empty() && index != dodge_action) { // the analog directions the stick drives
+        } else if (token.empty() && !SharesInput(index)) { // the analog directions the stick drives
             UI::DrawPadGlyph(draw, center, c.glyph_h, actions[index].glyph);
         } else { // an input that has no picture
             const std::string name = token.empty() || token == "unmapped" ? "—" : Upper(token);
@@ -1048,11 +1055,11 @@ void Screen::Draw() {
         for (const PadInput& input : pad_inputs) {
             if (!IsKeyPressed(input.key, false)) continue;
             // An input another action has takes the one this action leaves, so the two swap instead of both firing.
-            // Dodge shares its input with the other actions.
+            // Dodge and the photo mode share their input with the other actions.
             const auto effective = [&](int k) { return bound[k].empty() ? std::string(actions[k].fallback) : bound[k]; };
             const std::string previous = effective(capturing);
-            for (int k = 1; k < action_count && capturing != dodge_action; ++k) {
-                if (k == capturing || k == dodge_action || (single_dodge && !ControlVisible(k)) || effective(k) != input.token) continue;
+            for (int k = 1; k < action_count && !SharesInput(capturing); ++k) {
+                if (k == capturing || SharesInput(k) || (single_dodge && !ControlVisible(k)) || effective(k) != input.token) continue;
                 if (!previous.empty()) Bind(k, previous);
             }
             Bind(capturing, input.token);

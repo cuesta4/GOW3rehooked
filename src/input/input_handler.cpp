@@ -877,15 +877,15 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             controller->SetDodgePressed(new_button_state);
             break;
         case SDL_GAMEPAD_BUTTON_TOUCHPAD_LEFT:
-            controller->SetTouchpadState(0, new_button_state, 0.25f, 0.5f);
+            controller->SetTouchpadState(0, new_button_state, 0.25f, 0.5f, true);
             controller->Button(SDLGamepadToOrbisButton(button), new_button_state);
             break;
         case SDL_GAMEPAD_BUTTON_TOUCHPAD_CENTER:
-            controller->SetTouchpadState(0, new_button_state, 0.50f, 0.5f);
+            controller->SetTouchpadState(0, new_button_state, 0.50f, 0.5f, true);
             controller->Button(SDLGamepadToOrbisButton(button), new_button_state);
             break;
         case SDL_GAMEPAD_BUTTON_TOUCHPAD_RIGHT:
-            controller->SetTouchpadState(0, new_button_state, 0.75f, 0.5f);
+            controller->SetTouchpadState(0, new_button_state, 0.75f, 0.5f, true);
             controller->Button(SDLGamepadToOrbisButton(button), new_button_state);
             break;
         case LEFTJOYSTICK_HALFMODE:
@@ -1090,9 +1090,9 @@ InputEvent BindingConnection::ProcessBinding() {
 
     // Store pointers to flags in pressed_keys that need to be set if all keys are active
     std::list<bool*> flags_to_set;
-    // Dodge shares its input with whatever else the input drives (R3 is both R3 and Dodge): it neither takes nor waits
-    // for the key.
-    const bool shared = output->button == DODGE_BUTTON;
+    // Dodge and the photo mode (the touchpad's left half) share their input with whatever else the input drives (R3 is
+    // both R3 and Dodge): they neither take nor wait for the key.
+    const bool shared = output->button == DODGE_BUTTON || output->button == SDL_GAMEPAD_BUTTON_TOUCHPAD_LEFT;
 
     // Check if all keys in input_keys are active
     for (InputID key : input_keys) {

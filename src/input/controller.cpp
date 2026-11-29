@@ -127,6 +127,8 @@ void GameController::SetDodgePressed(bool pressed) {
 
 State GameController::ReportLocked() const {
     State report = m_state;
+    if (m_touch_linger.until && !report.touchpad[0].state && Libraries::Kernel::sceKernelGetProcessTime() < m_touch_linger.until)
+        report.touchpad[0] = m_touch_linger.touch;
     if (m_dodge.enabled) {
         const bool dodging = m_dodge.held || report.time < m_dodge.until;
         report.axes[std::to_underlying(Axis::RightX)] = dodging ? m_dodge.x : 128;
@@ -168,7 +170,7 @@ void GameController::ResetOrientation() {
     PushStateLocked();
 }
 
-void GameController::SetTouchpadState(int touch_index, bool touch_down, float x, float y) {
+void GameController::SetTouchpadState(int touch_index, bool touch_down, float x, float y, bool linger) {
     if (touch_index < 0 || touch_index >= 2) {
         return;
     }
@@ -177,6 +179,7 @@ void GameController::SetTouchpadState(int touch_index, bool touch_down, float x,
     const u64 timestamp = Libraries::Kernel::sceKernelGetProcessTime();
     const bool was_pressed = m_state.touchpad[0].state || m_state.touchpad[1].state;
     auto& touch = m_state.touchpad[touch_index];
+    if (touch_index == 0) m_touch_linger = {linger && !touch_down && touch.state ? timestamp + 50'000 : 0, touch};
     if (touch_down && !touch.state) {
         touch.ID = m_next_touch_id;
         m_next_touch_id = m_next_touch_id == 127 ? 1 : m_next_touch_id + 1;

@@ -108,7 +108,8 @@ public:
     Colour GetLightBarRGB();
     void PollLightColour();
     bool SetVibration(u8 smallMotor, u8 largeMotor);
-    void SetTouchpadState(int touchIndex, bool touchDown, float x, float y);
+    // `linger`: a touch made by a button stays down 50 ms after it (see m_touch_linger).
+    void SetTouchpadState(int touchIndex, bool touchDown, float x, float y, bool linger = false);
 
     float gyro_buf[3] = {0.0f, 0.0f, 0.0f}, accel_buf[3] = {0.0f, 9.81f, 0.0f};
     s32 user_id = Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID;
@@ -132,6 +133,12 @@ private:
         u64 until{};
         int x{128}, y{255};
     } m_dodge;
+    // The game acts on the touchpad's release with the finger still on it (the photo mode on its left half): a touch a
+    // button made lifts 50 ms after the button, as a finger does.
+    struct {
+        u64 until{};
+        TouchpadEntry touch;
+    } m_touch_linger;
 
     std::mutex m_state_mutex;
     RingBufferQueue<State> m_states_queue;
