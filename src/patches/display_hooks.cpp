@@ -105,7 +105,8 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
         if (current == original) std::memcpy(record + field_offset, &value, sizeof(value));
     };
     // Match the fullscreen quads to the orthographic bounds of their camera.
-    const auto fit_backdrop = [&](u64 vertex_offset, float center_x, float half_width, float half_height, float depth) {
+    const auto fit_backdrop = [&](u64 vertex_offset, float center_x, float half_width, float half_height, float depth,
+                                  float shift = 0.f) {
         constexpr size_t stride = 20;
         const size_t axis_offset = wider ? 0 : sizeof(float);
         if (vertex_offset < offset || vertex_offset - offset + 4 * stride > bytes.size()) return;
@@ -115,38 +116,121 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
             std::array<float, 3> xyz{};
             std::memcpy(xyz.data(), quad + i * stride, sizeof(xyz));
             if (std::abs(xyz[0] - center_x) != half_width || std::abs(xyz[1]) != half_height || xyz[2] != depth) return;
-            coordinates[i] = wider ? center_x + (xyz[0] - center_x) * aspect_scale : xyz[1] / aspect_scale;
+            coordinates[i] = wider ? center_x + shift + (xyz[0] - center_x) * aspect_scale : xyz[1] / aspect_scale;
         }
         for (size_t i = 0; i < coordinates.size(); ++i)
             std::memcpy(quad + i * stride + axis_offset, &coordinates[i], sizeof(float));
     };
+    // Widen a quad to the frame; a tiled one repeats its pattern further (its UVs follow the 4 positions).
+    const auto fit_quad = [&](u64 vertex_offset, float center_x, float half_width, bool tiled) {
+        constexpr size_t stride = 20, uvs = 4 * stride, uv_stride = 8;
+        if (!wider || vertex_offset < offset || vertex_offset - offset + uvs + 4 * uv_stride > bytes.size()) return;
+        auto* quad = bytes.data() + (vertex_offset - offset);
+        std::array<float, 4> x{}, u{};
+        for (size_t i = 0; i < 4; ++i) {
+            std::memcpy(&x[i], quad + i * stride, sizeof(float));
+            std::memcpy(&u[i], quad + uvs + i * uv_stride, sizeof(float));
+            if (std::abs(x[i] - center_x) != half_width) return;
+        }
+        const float u_center = (std::ranges::min(u) + std::ranges::max(u)) / 2;
+        for (size_t i = 0; i < 4; ++i) {
+            x[i] = center_x + (x[i] - center_x) * aspect_scale, u[i] = u_center + (u[i] - u_center) * aspect_scale;
+            std::memcpy(quad + i * stride, &x[i], sizeof(float));
+            if (tiled) std::memcpy(quad + uvs + i * uv_stride, &u[i], sizeof(float));
+        }
+    };
+    // Grow a quad that fills a perspective camera's 16:9 view (bounds as float bits) about its centre: the view keeps
+    // its height when wider and its width when narrower.
+    const auto fit_view = [&](u64 vertex_offset, u32 x0, u32 x1, u32 y0, u32 y1) {
+        constexpr size_t stride = 20;
+        if (vertex_offset < offset || vertex_offset - offset + 4 * stride > bytes.size()) return;
+        auto* quad = bytes.data() + (vertex_offset - offset);
+        std::array<std::array<u32, 2>, 4> xy{};
+        for (size_t i = 0; i < 4; ++i) {
+            std::memcpy(xy[i].data(), quad + i * stride, sizeof(xy[i]));
+            if ((xy[i][0] != x0 && xy[i][0] != x1) || (xy[i][1] != y0 && xy[i][1] != y1)) return;
+        }
+        const auto f = [](u32 bits) { return std::bit_cast<float>(bits); };
+        const float cx = (f(x0) + f(x1)) / 2, cy = (f(y0) + f(y1)) / 2;
+        for (size_t i = 0; i < 4; ++i) {
+            const std::array v{wider ? cx + (f(xy[i][0]) - cx) * aspect_scale : f(xy[i][0]),
+                               wider ? f(xy[i][1]) : cy + (f(xy[i][1]) - cy) / aspect_scale};
+            std::memcpy(quad + i * stride, v.data(), sizeof(v));
+        }
+    };
     if (shell) {
         // Fit the authored layout to the frame, including the text clipping region.
-        if (wider)
+        if (wider) {
             patch(0x2db35d8, "CAM_uiCam", 0x1b0, 0x42000000, hud_width);
-        else
+            // Keep the 16:9 main menu's distance from the left edge. The blood frame, the (R) and the button help move
+            // by their positions (read once, at load); the logo and the menu rows by the inverse bind of their joints
+            // (4x4 after the name), which the engine uses as is. The text mask, a 16:9 quad, widens to the frame.
+            for (const auto& [at, name] : {std::pair<u64, std::string_view>{0x2d4e0d8, "gouiframeag"},
+                                           {0x2cf2ac8, "gouilogorag"}, {0x2d4d328, "gouibuttonhelpag"}})
+                patch(at, name, 0x9c, 0x43c80000, 400.f - hud_edge_offset);
+            patch(0x2d45d98, "gouilogoag", 0x238, 0xc3c80000, -400.f - hud_edge_offset);
+            patch(0x2d6febc, "menuItem9", 0x84, 0xc3c38c6a, -391.097f - hud_edge_offset); // the rows' root
+            patch(0x2db3168, "gofxalphaag", 0x208, 0x3f800000, aspect_scale);
+            patch(0x2db3168, "gofxalphaag", 0x238, 0xc3c80000, -400.f * aspect_scale);
+            // The logo's lights (positions, read once): left behind, they leave it dull.
+            for (const auto [at, x] : {std::pair<u64, u32>{0x2cee288, 0x43c6befa}, {0x2cee3f8, 0x43c69831},
+                                       {0x2cee568, 0x43c58db2}, {0x2cee6d8, 0x43c59d71}})
+                patch(at, "GroupStart", 0x9c, x, std::bit_cast<float>(x) - hud_edge_offset);
+        } else
             patch(0x2d4d328, "gouibuttonhelpag", 0xa0, 0, 9.f - 9.f / aspect_scale);
         fit_backdrop(0x2d4e5c0, 400.f, 16.041595f, 9.023397f, -89.5f); // title darkening
         fit_backdrop(0x2d532a0, 400.f, 16.041595f, 9.023397f, -88.f);   // title fade
         fit_backdrop(0x2db1bd8, 400.f, 16.f, 9.f, -89.f);              // title settings backdrop
+        const auto f = [](u32 bits) { return std::bit_cast<float>(bits); };
+        fit_backdrop(0x2d54f30, 0.f, -f(0xc109fe02), -f(0xc09b3dc2), 0.f); // lightning flash (additive and subtractive)
+        fit_backdrop(0x2d54f80, 0.f, -f(0xc109fe02), -f(0xc09b3dc2), 0.f);
+        fit_backdrop(0x2d53d70, 600.f, 600.f - f(0x44116b54), -f(0xc124e82b), f(0xc288658a)); // loading screen frame
         return;
     }
     if (wider) {
         // Options from the title and the in-game pause share this camera.
         patch(0x17f6098, "CAM_HUDPauseCam", 0x1b0, 0x42000000, hud_width);
+        // Their header, rows and the pause's blood frame keep the 16:9 distance from the left edge, like the title menu.
+        for (const auto& [at, name] : {std::pair<u64, std::string_view>{0x1982bc8, "gopauseheader"}, {0x198a7e8, "gopausetext"}})
+            patch(at, name, 0x9c, 0x43c80000, 400.f - hud_edge_offset);
+        patch(0x19846e8, "gopausebg", 0x1f8, 0xc3c80000, -400.f - hud_edge_offset); // inverse bind
+        // The loading icon keeps its 16:9 distance from the right edge (inverse bind of its joint).
+        patch(0x17f6c38, "CAM_HUDLoading", 0x1b0, 0x42000000, hud_width);
+        patch(0x1a37288, "goloadingicon", 0x278, 0xc418df0a, -611.485f + hud_edge_offset);
+        for (const auto [at, x] : {std::pair<u64, u32>{0x1a36df8, 0x44182e35}, {0x1a36f68, 0x44185fcf}, {0x1a370d8, 0x4418df0a}})
+            patch(at, "GroupStart", 0x9c, x, std::bit_cast<float>(x) + hud_edge_offset); // and its lights
         // The video quad is 32 by 18. Its subtitle mesh uses the same camera.
         patch(0x17f6668, "CAM_HUDMpegCam", 0x1b0, 0x42000000, hud_width);
     }
-    fit_backdrop(0x19842c0, 0.f, 16.f, 9.f, 0.8f);   // pause darkening and vignette
-    fit_backdrop(0x1984330, 0.f, 16.f, 9.f, -0.5f);
+    // Pause darkening and vignette: skinned to the blood frame's joint, so they undo its shift.
+    fit_backdrop(0x19842c0, 0.f, 16.f, 9.f, 0.8f, hud_edge_offset);
+    fit_backdrop(0x1984330, 0.f, 16.f, 9.f, -0.5f, hud_edge_offset);
     fit_backdrop(0x198e7e8, 400.f, 16.f, 9.f, -82.f); // display settings backdrop
     fit_backdrop(0x1993680, 0.f, 16.f, 9.f, 0.f);      // brightness backdrop
+    // The other screen-sized quads of the combat HUD: its fade-out, the zone report's and the pickup shards' (one of
+    // the last two is the fade to black into the Power Up menu; their data is identical).
+    for (const u64 quad : {0x1a39a00, 0x1977c90, 0x1a40370}) fit_backdrop(quad, 0.f, 16.f, 9.f, 0.f);
+    fit_view(0x1922920, 0xc3e12a0f, 0xc3e00b57, 0x3f1e9a04, 0x3ff094b0); // Power Up popup darkening (3D scene)
+    fit_backdrop(0x1994dd0, 400.f, 400.f - 380.8f, 10.8f, 0.f); // quit confirmation backdrop (38.4 by 21.6)
+    fit_quad(0x1994cf0, 400.f, 16.f, true);                      // and its red key-pattern strip
+    fit_quad(0x19820b0, 0.f, std::bit_cast<float>(0x41819e22u), false); // options text mask (16:9, about the joint)
 
     // The orthographic projection derives height from this width and the render aspect.
     patch(0x17f54f8, "CAM_HUDCombatCam", 0x1b0, 0x42000000, hud_width);
     // R_UI stores the meter parts in world space. The engine derives their local
     // transforms at attachment, so the frame and every part need the same offset.
+    // The lights (GroupStart) that shade them go along: left behind, they leave them dull or dark.
     constexpr struct Anchor { u64 offset; std::string_view name; u32 original; } anchors[]{
+        {0x1930b38, "GroupStart", 0xc1398b44}, // the meters' lights
+        {0x1930ca8, "GroupStart", 0xc11e7122},
+        {0x1930e18, "GroupStart", 0xc1af27f0},
+        {0x1940298, "GroupStart", 0xc14657a8}, // the weapon icons' lights
+        {0x19419b8, "GroupStart", 0xc14663f1},
+        {0x1943438, "GroupStart", 0xc1471412},
+        {0x1944af8, "GroupStart", 0xc1479653},
+        {0x1968e68, "GroupStart", 0x41489b3d}, // the god meter's
+        {0x1a37838, "GroupStart", 0x4141999a}, // the right-side button prompts'
+        {0x1a379a8, "GroupStart", 0xc144e9e2}, // the left stick's
         {0x1930fc8, "goblmainmeter", 0xc143a090},
         {0x19316b8, "goblhealthmeter", 0xc132a29c},
         {0x1932558, "goblhealthmeterfill", 0xc132a29c},
@@ -171,6 +255,26 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
         {0x1969018, "gogodmeter", 0x41489b3d},
         {0x19738a8, "gohitcounter", 0x41480000},
         {0x1976398, "gohitcounterfx", 0x41480000},
+        // Button prompts near the sides (the centred ones stay) and the tutorial box.
+        {0x19ab3f8, "gopb_squarebg", 0xc15a0000},
+        {0x19ad218, "gopb_squarebtn", 0xc15a0000},
+        {0x19b73c8, "gopb_squarebtnfail", 0xc15a0000},
+        {0x19bc4b8, "gopb_squarebtnwin", 0xc15a0000},
+        {0x19cee58, "gopb_circlebg", 0x415a0000},
+        {0x19d0c78, "gopb_circlebtn", 0x415a0000},
+        {0x19d5728, "gopb_circlebtnwin", 0x415a0000},
+        {0x19dfd18, "gopb_circlebtnfail", 0x415a0000},
+        {0x19e0808, "gopb_circlesmashbg", 0x41300000},
+        {0x19e5b38, "gopb_circlesmash", 0x41300000},
+        {0x19e6458, "gopb_circleholdtext", 0x4119560f},
+        {0x19e6898, "gopb_leftstickbg", 0xc1300000},
+        {0x19ed2b8, "gopb_leftstick", 0xc1300000},
+        {0x19f14c8, "gopb_firesbgr1", 0x412fc91d},
+        {0x19f1628, "gopb_firesbgl1", 0xc12fbc02},
+        {0x19f28a8, "gopb_r1btnstatic", 0x41300000},
+        {0x19f37a8, "gopb_r1holdtext", 0x41300000},
+        {0x19f3da8, "gopb_firesbgr1b", 0x41300000},
+        {0x196ff88, "gomsgdstutorial", 0xc1340000},
     };
     for (const auto& anchor : anchors) {
         const float x = std::bit_cast<float>(anchor.original);
