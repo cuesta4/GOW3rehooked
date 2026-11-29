@@ -1680,6 +1680,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         for (auto& b : r.blocks)
             for (const auto& w : b.writes) r.PushGpuWrite(w);
     }
+    const u32 mesh_used = Impl::query_seq;  // the slot's next reset covers them: a replay's registers bring back the old count
     if (saved_regs) Impl::LoadRegs(*saved_regs);
     r.FlushLinearSyncs();
     for (auto& [op, u] : unhandled)  // once per opcode (first frame that has it)
@@ -1865,7 +1866,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         r.stats.compiled.clear(), r.stats.compiled.swap(r.compiled);
     }
     r.NoteFrameBuffers();
-    r.slot_rays[r.slot] = (u32)r.query_blocks.size(), r.slot_mesh[r.slot] = Impl::query_seq;
+    r.slot_rays[r.slot] = (u32)r.query_blocks.size(), r.slot_mesh[r.slot] = mesh_used;
     r.SwapFrame();
     r.flight.busy = true, r.flight.queries = (u32)r.query_blocks.size(), r.flight.frame = r.frame;
     r.stage_at = 0, r.stage_used = 0;  // the retired frame's staging chunks
