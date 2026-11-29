@@ -391,10 +391,11 @@ void Screen::Bind(int index, std::string_view token) {
 }
 
 // A key another action has goes to it from this one's first key (or it is left without), so the two never fire together.
+// Dodge shares its keys with the other actions.
 void Screen::BindKey(int index, const std::string& token) {
     const std::string previous = keys[index].empty() ? std::string{} : keys[index].front();
-    for (int k = 1; k < action_count; ++k) {
-        if (single_dodge && !ControlVisible(k)) continue; // keep the directional binds for when the mode is off
+    for (int k = 1; k < action_count && index != dodge_action; ++k) {
+        if (k == dodge_action || (single_dodge && !ControlVisible(k))) continue; // keep the directional binds for when the mode is off
         const auto at = std::ranges::find(keys[k], token);
         if (k == index || at == keys[k].end()) continue;
         if (previous.empty() || std::ranges::find(keys[k], previous) != keys[k].end()) keys[k].erase(at);
@@ -408,15 +409,9 @@ void Screen::BindKey(int index, const std::string& token) {
 // Both columns of the action go back to what a fresh config has.
 void Screen::Reset(int index) {
     if (index == dodge_toggle) return SetDodgeMode(false);
-    if (index != dodge_action && *actions[index].fallback && bound[dodge_action] == actions[index].fallback)
-        Bind(dodge_action, "");
     Bind(index, actions[index].fallback);
     auto defaults = Input::DefaultKeyboardBindings(actions[index].output);
     if (index == dodge_action && !defaults.empty()) return BindKey(index, defaults.front());
-    if (index != dodge_action && !IsRightStickAction(index) && std::erase_if(keys[dodge_action], [&](const std::string& key) {
-            return std::ranges::find(defaults, key) != defaults.end();
-        }))
-        Input::SetKeyboardBindings(actions[dodge_action].output, keys[dodge_action]);
     keys[index] = std::move(defaults);
     Input::SetKeyboardBindings(actions[index].output, keys[index]);
 }
@@ -1053,12 +1048,12 @@ void Screen::Draw() {
         for (const PadInput& input : pad_inputs) {
             if (!IsKeyPressed(input.key, false)) continue;
             // An input another action has takes the one this action leaves, so the two swap instead of both firing.
+            // Dodge shares its input with the other actions.
             const auto effective = [&](int k) { return bound[k].empty() ? std::string(actions[k].fallback) : bound[k]; };
             const std::string previous = effective(capturing);
-            for (int k = 1; k < action_count; ++k) {
-                if (k == capturing || (single_dodge && !ControlVisible(k)) || effective(k) != input.token) continue;
+            for (int k = 1; k < action_count && capturing != dodge_action; ++k) {
+                if (k == capturing || k == dodge_action || (single_dodge && !ControlVisible(k)) || effective(k) != input.token) continue;
                 if (!previous.empty()) Bind(k, previous);
-                else if (capturing == dodge_action) Bind(k, "unmapped");
             }
             Bind(capturing, input.token);
             finish();

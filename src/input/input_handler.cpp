@@ -1090,15 +1090,18 @@ InputEvent BindingConnection::ProcessBinding() {
 
     // Store pointers to flags in pressed_keys that need to be set if all keys are active
     std::list<bool*> flags_to_set;
+    // Dodge shares its input with whatever else the input drives (R3 is both R3 and Dodge): it neither takes nor waits
+    // for the key.
+    const bool shared = output->button == DODGE_BUTTON;
 
     // Check if all keys in input_keys are active
     for (InputID key : input_keys) {
         bool key_found = false;
 
         while (pressed_it != pressed_keys.end()) {
-            if (pressed_it->first.input == key && (pressed_it->second == false)) {
+            if (pressed_it->first.input == key && (shared || !pressed_it->second)) {
                 key_found = true;
-                if (output->positive_axis) {
+                if (output->positive_axis && !shared) {
                     flags_to_set.push_back(&pressed_it->second);
                 }
                 if (pressed_it->first.input.type == InputType::Axis) {
