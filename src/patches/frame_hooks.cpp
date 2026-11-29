@@ -160,6 +160,7 @@ void PS4_SYSV_ABI SetFrameRate(float) {
 // 011EF9E0: the frame's step, the TSC since its last call (02A77F40) in nominal frames, at least one and four above four.
 // Short frames (catch-ups after a stall, FIFO jitter) counted whole ran the game ahead of the clock: ~2% on average and
 // ~20% over the half second after a stall at 59.94 Hz FIFO. Their excess is now debt the next longer frames pay.
+// The cap is the game's four 59.94 Hz frames (66.7 ms) at any rate: four frames of 479.52 Hz slowed the game below 120 FPS.
 using FrameStepFn = void(PS4_SYSV_ABI*)();
 FrameStepFn original_frame_step;
 void PS4_SYSV_ABI StepFrame() {
@@ -171,9 +172,9 @@ void PS4_SYSV_ABI StepFrame() {
         debt = 0;
         return UpdateMotionSound();
     }
-    const float rate = *Guest<const float*>(0x3cdc80);
-    const float want = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, 4.f) + debt, step = std::max(want, 1.f);
-    debt = std::max(want - step, -4.f);
+    const float rate = *Guest<const float*>(0x3cdc80), cap = 4.f * rate / GameFrameRate(60);
+    const float want = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, cap) + debt, step = std::max(want, 1.f);
+    debt = std::max(want - step, -cap);
     float& dt = *Guest<float*>(0x3cdca0);
     const float k = step / (dt * rate);  // the channels (013CDCB0) scale with the step
     dt *= k;
