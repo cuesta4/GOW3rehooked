@@ -433,7 +433,7 @@ void PutDiff(Incident& inc, u64 lo, const u8* pre, const u8* now, u64 size, cons
         inc.stack_va[2 * r] = u32(d.runs[r].first), inc.stack_va[2 * r + 1] = u32(d.runs[r].second - d.runs[r].first);
     inc.stack_count = nr * 2;
     if (pre && d.first != ~0ull) {
-        const u64 o = std::min(d.first & ~3ull, size >= 32 ? size - 32 : 0), n = std::min<u64>(32, size - o);
+        const u64 o = std::min<u64>(d.first & ~3ull, size >= 32 ? size - 32 : 0), n = std::min<u64>(32, size - o);
         std::memcpy(inc.dwords, pre + o, n);
         std::memcpy(inc.dwords + 8, now + o, n);
     }
