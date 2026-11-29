@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <span>
 struct SDL_Window;
 union SDL_Event;
 struct VkCommandBuffer_T;
@@ -23,6 +24,7 @@ bool IsGamepadInputCaptured();
 // rest of the run once the two alternate quickly (a pad mapped to the mouse).
 bool GamepadPrompts();
 bool PlayStationPrompts();  // the last gamepad is a DualShock 3, DualShock 4 or DualSense (else Xbox-style prompts)
+std::span<const unsigned char> CinzelBoldFont();  // the TTF bytes of the UI's Cinzel Bold
 void DrawLayers();
 bool MustKeepDrawing();
 }

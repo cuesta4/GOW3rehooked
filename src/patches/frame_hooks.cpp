@@ -5,6 +5,7 @@
 #include "main/host.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/kernel/time.h"
+#include "patches/prompt_models.h"
 #include "present/presenter.h"
 #include <algorithm>
 #include <atomic>
@@ -48,6 +49,7 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
 #endif
     GpuThread::AwaitCopies();
     HoldSlowMotionOnset();
+    PromptModels::Update();
     original_frame_loop(mode);
 }
 

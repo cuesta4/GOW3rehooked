@@ -1,4 +1,4 @@
-# RB interaction prompt
+# Interaction prompts
 
 ## Review the Xbox and keyboard models
 
@@ -16,21 +16,22 @@ py tools/prompt-models/art/prepare.py $wad $review
 node tools/prompt-models/art/build.mjs $review
 ```
 
-Open `prompts.html` from the review directory. The viewer uses its own lighting. The game uses its native effects and shaders. The review GLBs are separate from the topology-constrained RB test converter below.
+Open `prompts.html` from the review directory. The viewer uses its own lighting. The game uses its native effects and shaders. The review GLBs are not used in game; `build.py` below makes the in-game meshes.
 
-## Native RB test
+## In-game prompts
 
 Run from the repository root with Python and Pillow. Set `GOW3_GAME_DIR` to the folder that contains the CUSA01715 game.
 
 ```powershell
 $wad = Join-Path $env:GOW3_GAME_DIR 'EXEC/WAD/PS4_LE/R_UI.WAD'
-$override = Join-Path $env:GOW3_GAME_DIR '_rehooked_/textures/R_UI.RB.WAD'
-py tools/prompt-models/rb.py $wad prototype tools/local/prompt-models/RB.glb
-py tools/prompt-models/rb.py $wad convert tools/local/prompt-models/RB.glb $override
+py tools/prompt-models/build.py $wad (Join-Path $env:GOW3_GAME_DIR '_rehooked_/textures/R_UI.PROMPTS.WAD')
 ```
 
-Start a build of the port with the override in place. Its presence selects the RB prompt for this test on every input device. Remove it from `textures` and restart to restore the original. An existing WAD mod or update takes precedence.
+The port loads `R_UI.PROMPTS.WAD` in place of `R_UI.WAD`. The prompts follow the last device used: PlayStation, Xbox or keyboard. Remove the file and restart to restore the original. An existing WAD mod or update takes precedence.
 
-The prototype scales the native 58-vertex bumper and uses a new RB legend. The converter accepts a single indexed GLB mesh with the prototype's vertex and triangle order, applied transforms, and an embedded 256×256 base-color texture. Small changes to position and UVs keep the native skinning, normals, and tangents compatible.
+The file is the original WAD with records appended after its last group. `G3_PROMPTS` holds the Xbox textures and the keyboard legend regions. The ` MX_` and ` MK_` meshes are Xbox and keyboard copies of the native prompt meshes. A copy keeps the native groups and parts and replaces some parts' geometry. When the device changes, the port points the native parts at the copy's vertex streams and indices and uploads the textures again. The native HUD keeps its shaders, lights, animation and fire.
 
-The generated WAD contains a new BC1 texture for the R1 interaction material. The original R1/R2 atlas remains available to other prompts. The native HUD supplies the shader, lights, animation, fire, and Hold text. Generate the WAD from a local dump for each test.
+- **Xbox:** A/B/X/Y get the round shells with the molded letters. LB/RB and LT/RT get subdivided shells with the `GoWIII_en` legends. LS/RS replace the game's own L3/R3 text.
+- **Keyboard:** every button becomes the square key from the R1 shell. The fire rings take the key's shape. The legend is the current binding in Cinzel Bold, drawn again when a binding changes. L3/R3 show the key name in the game's text, shrunk to fit.
+
+R_UI has a fixed 40 MB budget, so the copies are subdivided less than the review models. Adding about 3 MB overflows it.

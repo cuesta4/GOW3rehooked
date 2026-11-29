@@ -31,4 +31,5 @@ void AddDisplayHooks(Detours& detours, const Config& config);
 void AddDisplayPatches(std::vector<MemoryPatch>& patches);
 void AddDiagnosticHooks(Detours& detours);
 void AddTitleMenuHooks(Detours& detours, const Config& config);
+void AddPromptHooks(Detours& detours);
 } // namespace Gow3::Hooks

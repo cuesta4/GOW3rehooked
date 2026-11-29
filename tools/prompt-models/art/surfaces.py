@@ -4,7 +4,7 @@
 from collections import defaultdict
 import math
 
-def xbox_cap(native, letter, segments=96):
+def xbox_cap(native, letter, segments=96, rows=(12, 10, 6), curve=16):
     # Keep the native footprint, pivot, skirt depth and bevel height for each animation.
     vertices = native[0]
     (left, right), (bottom, top), (back, front) = [(min(axis), max(axis)) for axis in zip(*vertices)]
@@ -16,15 +16,15 @@ def xbox_cap(native, letter, segments=96):
     sphere = shoulder / math.sin(angle)
     rim_z = front - fillet * math.cos(angle)
     profile = []
-    for step in range(1, 13):
-        t = angle * step / 12
+    for step in range(1, rows[0] + 1):
+        t = angle * step / rows[0]
         profile.append((sphere * math.sin(t), front + sphere * (math.cos(t) - math.cos(angle)), t))
-    for step in range(1, 11):
-        t = angle + (math.pi / 2 - angle) * step / 10
+    for step in range(1, rows[1] + 1):
+        t = angle + (math.pi / 2 - angle) * step / rows[1]
         profile.append((shoulder + fillet * (math.sin(t) - math.sin(angle)), rim_z + fillet * math.cos(t), t))
     heel = .018 * radius
-    for step in range(7):
-        t = math.pi / 2 + math.pi / 2 * step / 6
+    for step in range(rows[2] + 1):
+        t = math.pi / 2 + math.pi / 2 * step / rows[2]
         profile.append((radius - heel + heel * math.sin(t), back + heel * (1 + math.cos(t)), t))
 
     positions = [(cx, cy, front + sphere * (1 - math.cos(angle)))]
@@ -47,10 +47,10 @@ def xbox_cap(native, letter, segments=96):
         indices.extend((first + segments, first + (i+1) % segments, first+i))
     body = positions, normals, None, indices
     center_z = front - sphere*math.cos(angle)
-    return body, xbox_inlay(letter, cx, cy, radius, center_z, sphere)
+    return body, xbox_inlay(letter, cx, cy, radius, center_z, sphere, curve)
 
 
-def glyph_paths(letter):
+def glyph_paths(letter, curve=16):
     # Face-on contours in a 200-unit button diameter, traced from the controller reference.
     outlines = {
         "A": [[(47,165),(88,36),(112,36),(155,165),(132,165),(122,135),(79,135),(70,165)],
@@ -69,8 +69,8 @@ def glyph_paths(letter):
                     continue
                 x, y = points[-1]
                 a, b, c, d, e, f = end
-                for k in range(1, 17):
-                    t, u = k/16, 1-k/16
+                for k in range(1, curve + 1):
+                    t, u = k/curve, 1-k/curve
                     points.append((u**3*x + 3*u*u*t*a + 3*u*t*t*c + t**3*e,
                                    u**3*y + 3*u*u*t*b + 3*u*t*t*d + t**3*f))
             return points
@@ -82,10 +82,10 @@ def glyph_paths(letter):
     return outlines[letter]
 
 
-def xbox_inlay(letter, cx, cy, radius, center_z, sphere):
+def xbox_inlay(letter, cx, cy, radius, center_z, sphere, curve=16):
     # A molded insert follows the dome, including the walls around both counters of B.
     paths = [[(round((x-100)*.01, 7), round((100-y)*.01, 7)) for x,y in path]
-             for path in glyph_paths(letter)]
+             for path in glyph_paths(letter, curve)]
     edges = [(a,b) for pts in paths for a,b in zip(pts,pts[1:]+pts[:1]) if a[1] != b[1]]
     levels = sorted({y for pts in paths for _,y in pts} | {k/20 for k in range(-12,13)})
 
@@ -172,7 +172,7 @@ def xbox_inlay(letter, cx, cy, radius, center_z, sphere):
     return positions,normals,None,indices,shades
 
 
-def subdivide_shell(native, levels=3, planar_label=False):
+def subdivide_shell(native, levels=3, planar_label=False, close=True):
     # Subdivide the welded control mesh; keep independent UVs on either side of every native seam.
     pos, _, uv, indices = native
     bounds = [(min(axis), max(axis)) for axis in zip(*pos)]
@@ -238,7 +238,8 @@ def subdivide_shell(native, levels=3, planar_label=False):
         (left,right),(bottom,top),_ = bounds
         uv = [((x-left)/(right-left),(top-y)/(top-bottom)) for x,y,_ in pos]
     # The HUD omits the hidden back. Close the mounting opening for inspection from any angle.
-    center = tuple(sum(a[k] for a,_ in boundary)/len(boundary) for k in range(3))
+    boundary = boundary if close else ()
+    center = tuple(sum(a[k] for a,_ in boundary)/max(1, len(boundary)) for k in range(3))
     for a,b in sorted(boundary):
         u,v = (tuple(x-y for x,y in zip(p,center)) for p in (b,a))
         cross = (u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0])

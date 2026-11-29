@@ -9,6 +9,7 @@
 #include "orbis/core/file_sys/backends/host_fs.h"
 #include "orbis/core/file_sys/devices/logger.h"
 #include "orbis/core/file_sys/fs.h"
+#include "patches/prompt_models.h"
 
 namespace Core::FileSys {
 
@@ -203,6 +204,10 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         path_type != HostPathType::Base && !ignore_game_patches &&
         std::filesystem::exists(patch_path)) {
         return patch_path;
+    }
+
+    if (path_type == HostPathType::Default && (mount->mount == "/app0" || mount->mount == "/hostapp")) {
+        if (auto wad = Gow3::PromptModels::FindWad(mount->host_path, rel_path); !wad.empty()) return wad;
     }
 
     if (!NeedsCaseInsensitiveSearch || !host_backed) {
@@ -457,6 +462,13 @@ std::unique_ptr<IFile> MntPoints::Open(std::string_view guest_path,
 
     for (const auto& backend : mount->backends) {
         if (backend->Exists(rel) && !backend->IsDirectory(rel)) {
+            if (!writable && backend == mount->backends.back() &&
+                (mount->mount == "/app0" || mount->mount == "/hostapp")) {
+                if (auto wad = Gow3::PromptModels::FindWad(mount->host_path, rel); !wad.empty()) {
+                    auto file = std::make_unique<HostFile>(std::move(wad), mode, true);
+                    if (file->IsOpen()) return file;
+                }
+            }
             return backend->Open(rel_copy, mode);
         }
     }

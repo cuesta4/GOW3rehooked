@@ -470,7 +470,11 @@ std::optional<int> parseInt(const std::string& s) {
     }
 };
 
+static std::atomic<u32> config_generation;
+u32 ConfigGeneration() { return config_generation.load(std::memory_order_acquire); }
+
 void ParseInputConfig(const std::string& game_id) {
+    config_generation.fetch_add(1, std::memory_order_release);
     std::string game_id_or_default =
         EmulatorSettings.IsUseUnifiedInputConfig() ? "default" : game_id;
     const auto config_file = GetInputConfigFile(game_id_or_default);

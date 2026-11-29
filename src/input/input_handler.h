@@ -353,6 +353,7 @@ const std::map<std::string, u32> string_to_keyboard_key_map = {
 };
 
 void ParseInputConfig(const std::string& game_id = "");
+u32 ConfigGeneration();  // advances each time the input config is read again (bindings may have changed)
 bool SingleButtonDodge();
 bool SetSingleButtonDodge(bool enabled, std::string_view default_key);
 

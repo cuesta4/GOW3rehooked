@@ -14,7 +14,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from rb import WAD_SHA256
+from native import WAD_SHA256
 from native_glyphs import prompt_alphabet, wad_records, xbox_legend
 from surfaces import xbox_cap, subdivide_shell
 

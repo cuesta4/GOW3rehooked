@@ -267,6 +267,7 @@ static void TrackPromptDevice(const SDL_Event& e) {
     if (gamepad && oldest && now - oldest <= 3000) pinned = true, gamepad_prompts.store(true, std::memory_order_relaxed);
 }
 bool GamepadPrompts() { return gamepad_prompts.load(std::memory_order_relaxed); }
+std::span<const unsigned char> CinzelBoldFont() { return {Cinzel_Bold_data, Cinzel_Bold_size}; }
 bool PlayStationPrompts() { return playstation_prompts.load(std::memory_order_relaxed); }
 bool ProcessEvent(const SDL_Event& event) {
     TrackPromptDevice(event);

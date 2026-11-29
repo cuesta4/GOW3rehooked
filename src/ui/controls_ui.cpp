@@ -1183,4 +1183,10 @@ void Screen::Draw() {
 } // namespace
 
 void Open(bool from_title) { screen.Open(from_title); }
+
+std::string KeyLabel(std::string_view token) {
+    const auto& keys = KeyInputs();
+    const auto key = std::ranges::find(keys, token, &KeyInput::token);
+    return key == keys.end() ? std::string{} : key->label;
+}
 } // namespace Gow3::ControlsUi
