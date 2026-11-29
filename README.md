@@ -116,7 +116,9 @@ Performance is the main goal of the project. Both screenshots show the same scen
 
 ### Resolution and frame rate
 
-The game can render at 480p, 720p, 1080p (the PS4 original), 1440p, 1800p or 4K. The higher, the heavier. The frame rate can be 30, 40, 60, 120, 240 or 480 FPS, with deltatime.
+The game can render at resolutions from 480p up to 5120x2880, with 1080p as the PS4 original. The higher, the heavier. The frame rate can be 30, 40, 60, 120, 240 or 480 FPS, with deltatime.
+
+Besides the original 16:9, the game can fill 16:10, 21:9 and 32:9 ultrawide, 4:3 and 5:4 displays. The camera shows more of the scene to the sides, and the HUD, menus and loading screens keep their place near the edges of the screen.
 
 ### Image quality
 
@@ -145,7 +147,7 @@ Both modes are described under [Settings](#settings).
 You can play with a gamepad or with keyboard and mouse. Open **Controls and Extras** from the title menu or from the game's Options menu during play.
 
 - [**Tools**](#tools) schedules shader compilation, imports saves and restores the default Rehooked settings.
-- **Controls** remaps the gamepad and the keyboard and mouse.
+- **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3.
 - **Cheats & Patches** holds the controller's vibration strength, cheats and visual patches. They apply as soon as you change them and stay as you left them for the next launch.
 - **Help** explains each Rehooked setting.
 
@@ -225,13 +227,14 @@ Defaults are in bold.
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| Resolution | 854x480, 1280x720, 1366x768, 1600x900, **1920x1080**, 2560x1440, 3200x1800, 3840x2160 (per aspect ratio) | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. |
+| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | The shape of the picture. Pick your display's: wider ratios show more of the scene to the sides. |
+| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. Above your display's resolution, the picture is scaled down (supersampling). |
+| Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's resolution and refresh rate. Exclusive: full screen, switching the display to the game's resolution and frame rate, or the closest it supports. |
+| HDR10 | **Off**, On | Expands the game's SDR picture to HDR10 on restart. Falls back to SDR if the display or Vulkan surface loses HDR10 support. Restart to enable HDR10 again. |
 | Frame Rate | 30, 40, **60**, 120, 240, 480 FPS | The game keeps its normal speed at every rate. Higher rates need more CPU and GPU power. 40 FPS suits a 120 Hz or 240 Hz display, or VRR. |
-| Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window. Borderless: full screen at the desktop's resolution and refresh rate. Exclusive: full screen, switching the display to the game's resolution and frame rate, or the closest it supports. |
 | VRR | **Off**, On | For G-SYNC and FreeSync displays. The display runs at its highest refresh rate and follows the game, so drops below the selected FPS stay smooth. Full screen only. |
 | VSync | **FIFO**, Mailbox, Off | FIFO: no tearing, more input lag. Mailbox: no tearing, less lag, more GPU work. Off: least lag, may tear. |
 | NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in FPS and frame pacing. Requires a compatible NVIDIA GPU and driver. |
-| HDR10 | **Off**, On | Expands the game's SDR picture to HDR10 on restart. Falls back to SDR if the display or Vulkan surface loses HDR10 support. Restart to enable HDR10 again. |
 
 On Windows, HDR10 uses the display's reported brightness when available. On Linux, or with `hdr_auto=false`
 in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr_peak` (400–10,000 nits, default 1000).
@@ -305,7 +308,6 @@ If you are asked for a more detailed capture, add `--debug=2` to the debug launc
 
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4) team, for the PS4 kernel, system library and loader work the system layer is built on.
 - kvicken, for the original resolution patches, extended here.
-- [SpartanPort](https://github.com/FelipePrado0/SpartanPort), for additional resolution presets, ultrawide camera research and the cinematic bars.
 - Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
 
 ## License
