@@ -63,7 +63,7 @@ GameController::GameController() : m_states_queue(64) {}
 
 State GameController::ReadState() {
     std::lock_guard lock{m_state_mutex};
-    return m_state;
+    return ReportLocked();
 }
 
 int GameController::ReadStates(State* states, int states_num) {
@@ -73,14 +73,14 @@ int GameController::ReadStates(State* states, int states_num) {
     }
 
     if (!m_state.connected) {
-        states[0] = m_state;
+        states[0] = ReportLocked();
         return 1;
     }
 
     if (states_num == 1) {
         // Retained history can make a later multi-sample read return up to 64 stale reports, so
         // mixed single- and multi-sample reads require dedicated tests.
-        states[0] = m_state;
+        states[0] = ReportLocked();
         return 1;
     }
 
@@ -106,6 +106,33 @@ void GameController::Axis(Input::Axis axis, int value, bool smooth) {
     const u64 timestamp = Libraries::Kernel::sceKernelGetProcessTime();
     m_state.OnAxis(axis, value, timestamp, smooth);
     PushStateLocked(timestamp);
+}
+
+void GameController::SetSingleButtonDodge(bool enabled) {
+    std::lock_guard lock{m_state_mutex};
+    if (m_dodge.enabled == enabled) return;
+    m_dodge = {.enabled = enabled};
+    m_states_queue.Clear();
+    PushStateLocked();
+}
+
+void GameController::SetDodgePressed(bool pressed) {
+    std::lock_guard lock{m_state_mutex};
+    if (!m_dodge.enabled || m_dodge.held == pressed) return;
+    const u64 now = Libraries::Kernel::sceKernelGetProcessTime();
+    m_dodge.held = pressed;
+    if (pressed) m_dodge.until = now + 80'000; // Keep a tap visible across game input reads.
+    PushStateLocked(now);
+}
+
+State GameController::ReportLocked() const {
+    State report = m_state;
+    if (m_dodge.enabled) {
+        const bool dodging = m_dodge.held || report.time < m_dodge.until;
+        report.axes[std::to_underlying(Axis::RightX)] = dodging ? m_dodge.x : 128;
+        report.axes[std::to_underlying(Axis::RightY)] = dodging ? m_dodge.y : 128;
+    }
+    return report;
 }
 
 void GameController::UpdateGyro(const float gyro[3]) {
@@ -189,6 +216,7 @@ void GameController::DisconnectController() {
 
     const u8 connected_count = m_state.connected_count;
     m_state = {};
+    m_dodge = {.enabled = m_dodge.enabled};
     m_state.connected_count = connected_count;
     std::fill(gyro_buf, gyro_buf + 3, 0.0f);
     std::fill(accel_buf, accel_buf + 3, 0.0f);
@@ -224,7 +252,17 @@ void GameController::PushStateLocked(u64 timestamp) {
     m_state.time = timestamp;
     m_state.touch_time_since_held_down =
         m_touch_down_timestamp == 0 ? 0 : timestamp - m_touch_down_timestamp;
-    m_states_queue.Push(m_state);
+    // SpartanPort's dodge uses full right-stick deflection in the movement direction, or back at rest.
+    if (m_dodge.held) {
+        int x = m_state.AxisTarget(Axis::LeftX) - 128;
+        int y = m_state.AxisTarget(Axis::LeftY) - 128;
+        int reach = std::max(std::abs(x), std::abs(y));
+        if (reach < 40) x = 0, y = 127, reach = 127;
+        m_dodge.x = std::clamp(128 + x * 128 / reach, 0, 255);
+        m_dodge.y = std::clamp(128 + y * 128 / reach, 0, 255);
+    }
+    if (m_dodge.enabled) m_states_queue.Push(ReportLocked());
+    else m_states_queue.Push(m_state);
 }
 
 void GameController::SetLightBarRGB(u8 const r, u8 const g, u8 const b) {

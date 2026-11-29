@@ -40,9 +40,11 @@ constexpr ImU32 RestText = IM_COL32(190, 181, 163, 255);
 // What the game reads: each action is a PlayStation output of the input config. `fallback` is the controller input bound to
 // it by default (empty for the analog directions, which the stick itself drives). The keyboard keys of an output are its
 // lines of the config.
-struct Action { const char* name; const char* output; const char* fallback; Glyph glyph; };
+struct Action { const char* name; const char* output; const char* fallback; Glyph glyph; const char* section = nullptr; };
+constexpr int dodge_toggle = 0;
 constexpr Action actions[]{
-    {"Light Attack", "square", "square", Glyph::Square},
+    {"SINGLE BUTTON DODGE", "", "", {}, "Controls"},
+    {"Light Attack", "square", "square", Glyph::Square, "Combat"},
     {"Heavy Attack", "triangle", "triangle", Glyph::Triangle},
     {"Jump", "cross", "cross", Glyph::Cross},
     {"Grab", "circle", "circle", Glyph::Circle},
@@ -50,24 +52,32 @@ constexpr Action actions[]{
     {"Interact", "r1", "r1", Glyph::R1},
     {"Prepare Item", "l2", "l2", Glyph::L2},
     {"Magic", "r2", "r2", Glyph::R2},
-    {"Pause", "touchpad_right", "back", Glyph::Touchpad},
-    {"Power Up Menu", "options", "options", Glyph::Options},
     {"L3", "l3", "l3", Glyph::L3},
     {"R3", "r3", "r3", Glyph::R3},
-    {"Left Analog Up", "axis_left_y_minus", "", Glyph::StickUp},
+    {"Pause", "touchpad_right", "back", Glyph::Touchpad, "Menus"},
+    {"Power Up Menu", "options", "options", Glyph::Options},
+    {"Left Analog Up", "axis_left_y_minus", "", Glyph::StickUp, "Movement"},
     {"Left Analog Down", "axis_left_y_plus", "", Glyph::StickDown},
     {"Left Analog Left", "axis_left_x_minus", "", Glyph::StickLeft},
     {"Left Analog Right", "axis_left_x_plus", "", Glyph::StickRight},
+    {"Dodge", "dodge", "", {}, "Dodge"},
     {"Right Analog Up", "axis_right_y_minus", "", Glyph::StickUp},
     {"Right Analog Down", "axis_right_y_plus", "", Glyph::StickDown},
     {"Right Analog Left", "axis_right_x_minus", "", Glyph::StickLeft},
     {"Right Analog Right", "axis_right_x_plus", "", Glyph::StickRight},
-    {"D-Pad Up", "pad_up", "pad_up", Glyph::DpadUp},
+    {"D-Pad Up", "pad_up", "pad_up", Glyph::DpadUp, "D-Pad"},
     {"D-Pad Down", "pad_down", "pad_down", Glyph::DpadDown},
     {"D-Pad Left", "pad_left", "pad_left", Glyph::DpadLeft},
     {"D-Pad Right", "pad_right", "pad_right", Glyph::DpadRight},
 };
 constexpr int action_count = int(std::size(actions));
+constexpr int dodge_action = int(std::ranges::find_if(actions, [](const Action& a) {
+    return std::string_view(a.output) == "dodge";
+}) - actions);
+
+bool IsRightStickAction(int index) {
+    return std::string_view(actions[index].output).starts_with("axis_right_");
+}
 
 // The controller inputs a binding can take, by their name in the input config, and the key ImGui reports them as. Xbox and
 // PlayStation controllers both arrive as these PlayStation buttons.
@@ -294,7 +304,7 @@ public:
 
 private:
     enum Tab { ToolsTab, ControlsTab, CheatsTab, HelpTab, TabCount };
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, ToggleExtra, AdjustExtra, ResetExtras, Compile, Import, ResetSettings };
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, ToggleDodge, ToggleExtra, AdjustExtra, ResetExtras, Compile, Import, ResetSettings };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
@@ -313,17 +323,21 @@ private:
     void DrawHelp(const Layout& L, ImDrawList* list, ImFont* font);
     void BeginList(const char* id, const Layout& L);
     void EndList();
-    float BeginRow(int id, float height, ImRect& bb);
+    float BeginRow(int id, float height, ImRect& bb, bool activate_on_first_click = false);
     void Heading(const char* text, ImFont* font, bool spaced, const char* badge = nullptr);
     void ControlRow(int index, ImFont* font);
+    void DodgeToggleRow(ImFont* font);
     void CheatsRow(int index, ImFont* font);
     void HelpRow(int index, ImFont* font);
     void DrawCard(ImFont* font, const ImRect& bb, float right, float t, const std::string& name, bool disabled = false);
+    ImRect DrawSelectorBox(ImFont* font, const ImRect& bb, float t, const std::string& label, bool available);
     float DrawPaneTitle(const Layout& L, ImDrawList* list, ImFont* font, const char* title);
     Act DrawFooter(const Layout& L, ImDrawList* list, ImFont* font);
     void Bind(int index, std::string_view token);
     void BindKey(int index, const std::string& token);
     void Reset(int index);
+    void SetDodgeMode(bool enabled);
+    bool ControlVisible(int index) const;
     bool ToolAvailable(Act action) const;
 
     // Where a row puts its card, arrow and the two input boxes (gamepad, then keyboard), from the row's right edge.
@@ -342,6 +356,7 @@ private:
     // Only the drawing thread from here on.
     bool closing{}, armed{}, first{}, pin{}, swallow{}, extras_dirty{}, dragging_slider{}; // swallow: the input that ended a capture is still held
     bool compile_scheduled{};
+    bool single_dodge{};
     Act tool_error{Act::None};
     int tab{ToolsTab}, focus[TabCount]{}, scroll_to{-1}, activated{-1}, capturing{-1};
     float S{1.0f};
@@ -356,7 +371,8 @@ void Screen::Start() {
     tab = ToolsTab, scroll_to = -1, activated = -1, capturing = -1;
     std::ranges::fill(focus, 0);
     tool_error = Act::None;
-    for (int i = 0; i < action_count; ++i) {
+    single_dodge = Input::SingleButtonDodge();
+    for (int i = 1; i < action_count; ++i) {
         bound[i] = Input::ControllerBinding(actions[i].output);
         keys[i] = Input::KeyboardBindings(actions[i].output);
     }
@@ -377,7 +393,8 @@ void Screen::Bind(int index, std::string_view token) {
 // A key another action has goes to it from this one's first key (or it is left without), so the two never fire together.
 void Screen::BindKey(int index, const std::string& token) {
     const std::string previous = keys[index].empty() ? std::string{} : keys[index].front();
-    for (int k = 0; k < action_count; ++k) {
+    for (int k = 1; k < action_count; ++k) {
+        if (single_dodge && !ControlVisible(k)) continue; // keep the directional binds for when the mode is off
         const auto at = std::ranges::find(keys[k], token);
         if (k == index || at == keys[k].end()) continue;
         if (previous.empty() || std::ranges::find(keys[k], previous) != keys[k].end()) keys[k].erase(at);
@@ -390,9 +407,39 @@ void Screen::BindKey(int index, const std::string& token) {
 
 // Both columns of the action go back to what a fresh config has.
 void Screen::Reset(int index) {
+    if (index == dodge_toggle) return SetDodgeMode(false);
+    if (index != dodge_action && *actions[index].fallback && bound[dodge_action] == actions[index].fallback)
+        Bind(dodge_action, "");
     Bind(index, actions[index].fallback);
-    keys[index] = Input::DefaultKeyboardBindings(actions[index].output);
+    auto defaults = Input::DefaultKeyboardBindings(actions[index].output);
+    if (index == dodge_action && !defaults.empty()) return BindKey(index, defaults.front());
+    if (index != dodge_action && !IsRightStickAction(index) && std::erase_if(keys[dodge_action], [&](const std::string& key) {
+            return std::ranges::find(defaults, key) != defaults.end();
+        }))
+        Input::SetKeyboardBindings(actions[dodge_action].output, keys[dodge_action]);
+    keys[index] = std::move(defaults);
     Input::SetKeyboardBindings(actions[index].output, keys[index]);
+}
+
+bool Screen::ControlVisible(int index) const {
+    if (index == dodge_action) return single_dodge;
+    return !single_dodge || !IsRightStickAction(index);
+}
+
+void Screen::SetDodgeMode(bool enabled) {
+    if (enabled == single_dodge) return;
+    std::string default_key;
+    if (enabled && keys[dodge_action].empty() && (bound[dodge_action].empty() || bound[dodge_action] == "unmapped")) {
+        const auto defaults = Input::DefaultKeyboardBindings(actions[dodge_action].output);
+        // Older configs have no dodge line. Use the default when it is free.
+        if (!defaults.empty() && std::ranges::none_of(keys, [&](const auto& row) {
+                return std::ranges::find(row, defaults.front()) != row.end();
+            }))
+            default_key = defaults.front();
+    }
+    if (!Input::SetSingleButtonDodge(enabled, default_key)) return;
+    if (!default_key.empty()) keys[dodge_action] = {std::move(default_key)};
+    single_dodge = enabled;
 }
 
 void Screen::MoveKeyboardFocus() {
@@ -405,7 +452,10 @@ void Screen::MoveKeyboardFocus() {
     if (up || down || IsKeyDown(ImGuiKey_UpArrow) || IsKeyDown(ImGuiKey_DownArrow)) NavMoveRequestCancel();
     if (up == down) return;
     constexpr int row_counts[]{int(std::size(tools)), action_count, extra_count, help_count};
-    const int next = std::clamp(focus[tab] + (up ? -1 : 1), 0, row_counts[tab] - 1);
+    const int step = up ? -1 : 1;
+    int next = focus[tab];
+    do { next = std::clamp(next + step, 0, row_counts[tab] - 1); }
+    while (tab == ControlsTab && !ControlVisible(next));
     if (next != focus[tab]) focus[tab] = next, pin = true;
 }
 
@@ -425,8 +475,9 @@ void Screen::BeginList(const char* id, const Layout& L) {
         SetItemCurrentNavFocus(GetID(focus[tab]));
         if (pin) scroll_to = focus[tab];
         pin = false;
-    } else if (tab == CheatsTab && (IsKeyDown(ImGuiKey_LeftArrow) || IsKeyDown(ImGuiKey_RightArrow) ||
-                                     IsKeyDown(ImGuiKey_GamepadDpadLeft) || IsKeyDown(ImGuiKey_GamepadDpadRight))) {
+    } else if ((tab == CheatsTab || (tab == ControlsTab && focus[tab] == dodge_toggle)) &&
+               (IsKeyDown(ImGuiKey_LeftArrow) || IsKeyDown(ImGuiKey_RightArrow) ||
+                IsKeyDown(ImGuiKey_GamepadDpadLeft) || IsKeyDown(ImGuiKey_GamepadDpadRight))) {
         NavMoveRequestCancel();
     }
 }
@@ -438,7 +489,7 @@ void Screen::EndList() {
 }
 
 // Takes the room of a row; returns how much the focus has grown it (0 to 1), or -1 when it is out of sight.
-float Screen::BeginRow(int id, float height, ImRect& bb) {
+float Screen::BeginRow(int id, float height, ImRect& bb, bool activate_on_first_click) {
     auto& ctx = *GetCurrentContext();
     auto& window = *ctx.CurrentWindow;
     const ImGuiID item = GetID(id);
@@ -459,8 +510,8 @@ float Screen::BeginRow(int id, float height, ImRect& bb) {
     } else if (free && nav_here) {
         focus[tab] = id;
     }
-    if (pressed && free) { // a click or Cross on the row in focus; a click on another only moves the focus to it
-        if (nav_here || focus[tab] == id) activated = id;
+    if (pressed && free) {
+        if (activate_on_first_click || nav_here || focus[tab] == id) activated = id;
         focus[tab] = id;
     }
     const float target = focus[tab] == id ? 1.0f : 0.0f;
@@ -555,37 +606,44 @@ void Screen::ControlRow(int index, ImFont* font) {
         const std::string_view token = bound[index].empty() ? std::string_view(actions[index].fallback) : std::string_view(bound[index]);
         if (const auto input = std::ranges::find(pad_inputs, token, &PadInput::token); input != std::end(pad_inputs)) {
             UI::DrawPadGlyph(draw, center, c.glyph_h, input->glyph);
-        } else if (token.empty()) { // the analog directions the stick drives
+        } else if (token.empty() && index != dodge_action) { // the analog directions the stick drives
             UI::DrawPadGlyph(draw, center, c.glyph_h, actions[index].glyph);
         } else { // an input that has no picture
-            const std::string name = Upper(token);
+            const std::string name = token.empty() || token == "unmapped" ? "—" : Upper(token);
             const ImVec2 extent = font->CalcTextSizeA(15.0f * S, FLT_MAX, 0.0f, name.c_str());
             draw->AddText(font, 15.0f * S, center - extent * 0.5f, Theme::GoldLight, name.c_str());
         }
     }
 }
 
-void Screen::CheatsRow(int index, ImFont* font) {
-    const float base = kCard * S;
+ImRect Screen::DrawSelectorBox(ImFont* font, const ImRect& bb, float t, const std::string& label, bool available) {
+    const ImVec2 min{bb.Max.x - 214.0f * S, bb.Min.y + 6.0f * S}, max{bb.Max.x, min.y + kCard * S};
+    auto* draw = GetWindowDrawList();
+    DrawCard(font, bb, min.x - 22.0f * S, t, label, !available);
+    draw->AddRectFilled(min, max, IM_COL32(18, 5, 5, 255), 3.0f * S);
+    draw->AddRect(min, max, Fade(Theme::GoldBronze, available ? 0.35f + 0.40f * t : 0.18f), 3.0f * S, 0, 1.2f);
+    return {min, max};
+}
+
+void Screen::DodgeToggleRow(ImFont* font) {
     ImRect bb;
-    const float t = BeginRow(index, base + 12.0f * S, bb);
+    const float t = BeginRow(dodge_toggle, (kCard + 12.0f) * S, bb, true);
+    if (t < 0.0f) return;
+    const ImRect box = DrawSelectorBox(font, bb, t, Tr(actions[dodge_toggle].name), true);
+    UI::DrawToggleSelector(GetWindowDrawList(), box.Min, box.Max, S, t, single_dodge, true, font);
+}
+
+void Screen::CheatsRow(int index, ImFont* font) {
+    ImRect bb;
+    const float t = BeginRow(index, (kCard + 12.0f) * S, bb);
     if (t < 0.0f) return;
     auto* draw = GetWindowDrawList();
     const ExtraItem& item = extras[index];
     const bool avail = item.slider || Extras::Available(item.toggle);
 
-    const float box_w = 214.0f * S;
-    const float top = bb.Min.y + 6.0f * S;
-    const ImVec2 box_min{bb.Max.x - box_w, top};
-    const ImVec2 box_max{bb.Max.x, top + base};
-    const float card_right = box_min.x - 22.0f * S;
-
     std::string label = Tr(item.name);
     if (!avail) label += fmt::format(" ({})", Tr("Unavailable"));
-    DrawCard(font, bb, card_right, t, label, !avail);
-
-    draw->AddRectFilled(box_min, box_max, IM_COL32(18, 5, 5, 255), 3.0f * S);
-    draw->AddRect(box_min, box_max, Fade(Theme::GoldBronze, avail ? (0.35f + 0.40f * t) : 0.18f), 3.0f * S, 0, 1.2f);
+    const auto [box_min, box_max] = DrawSelectorBox(font, bb, t, label, avail);
 
     const ImVec2 mouse = GetIO().MousePos;
     const bool clicked = armed && IsMouseClicked(ImGuiMouseButton_Left);
@@ -770,14 +828,20 @@ void Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font) {
                           Theme::GoldBronze, column.name);
         }
     }
-    for (int i = 0; i < action_count; ++i) ControlRow(i, font);
+    for (int i = 0; i < action_count; ++i) {
+        if (actions[i].section) Heading(Tr(actions[i].section), font, i != dodge_toggle);
+        if (i == dodge_toggle) DodgeToggleRow(font);
+        else if (ControlVisible(i)) ControlRow(i, font);
+    }
     EndList();
 
     const float body = std::max(17.0f, 1.24f * L.cqw);
     auto* text_font = UI::g_font_body ? UI::g_font_body : font;
-    const float y = DrawPaneTitle(L, list, font, Tr("Reassign controls"));
+    const bool toggle = focus[ControlsTab] == dodge_toggle;
+    const float y = DrawPaneTitle(L, list, font, Tr(toggle ? actions[dodge_toggle].name : "Reassign controls"));
     WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted,
-             Tr("Select an action, then press the controller/keyboard/mouse key you want to map."));
+             Tr(toggle ? "Press Dodge while moving to evade in that direction. At rest, Dodge evades backward."
+                       : "Select an action, then press the controller/keyboard/mouse key you want to map."));
 }
 
 void Screen::DrawHelp(const Layout& L, ImDrawList* list, ImFont* font) {
@@ -864,7 +928,8 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
     Hint hints[3];
     int count = 0;
     if (tab == ControlsTab) {
-        hints[count++] = {UI::PS4Symbol::Cross, Tr("Reassign"), Act::Reassign};
+        if (focus[ControlsTab] == dodge_toggle) hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleDodge};
+        else hints[count++] = {UI::PS4Symbol::Cross, Tr("Reassign"), Act::Reassign};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset to defaults"), Act::Reset};
     } else if (tab == CheatsTab) {
         const bool slider = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)].slider;
@@ -990,8 +1055,11 @@ void Screen::Draw() {
             // An input another action has takes the one this action leaves, so the two swap instead of both firing.
             const auto effective = [&](int k) { return bound[k].empty() ? std::string(actions[k].fallback) : bound[k]; };
             const std::string previous = effective(capturing);
-            for (int k = 0; k < action_count; ++k)
-                if (k != capturing && !previous.empty() && effective(k) == input.token) Bind(k, previous);
+            for (int k = 1; k < action_count; ++k) {
+                if (k == capturing || (single_dodge && !ControlVisible(k)) || effective(k) != input.token) continue;
+                if (!previous.empty()) Bind(k, previous);
+                else if (capturing == dodge_action) Bind(k, "unmapped");
+            }
             Bind(capturing, input.token);
             finish();
             return;
@@ -1019,7 +1087,18 @@ void Screen::Draw() {
         if (ToolAvailable(action)) act = action;
     }
     else if (tab == ControlsTab && (IsKeyPressed(ImGuiKey_GamepadFaceUp, false) || IsKeyPressed(ImGuiKey_Insert, false))) act = Act::Reset;
-    else if (tab == ControlsTab && act == Act::None && (activated >= 0 || confirm)) act = Act::Reassign;
+    else if (tab == ControlsTab && act == Act::None) {
+        if (focus[ControlsTab] == dodge_toggle) {
+            const bool left = IsKeyPressed(ImGuiKey_LeftArrow, false) || IsKeyPressed(ImGuiKey_A, false) ||
+                              IsKeyPressed(ImGuiKey_GamepadDpadLeft, false);
+            const bool right = IsKeyPressed(ImGuiKey_RightArrow, false) || IsKeyPressed(ImGuiKey_D, false) ||
+                               IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
+            if (left != right) {
+                NavMoveRequestCancel();
+                SetDodgeMode(right);
+            } else if (activated >= 0 || confirm) act = Act::ToggleDodge;
+        } else if (activated >= 0 || confirm) act = Act::Reassign;
+    }
     else if (tab == CheatsTab && (IsKeyPressed(ImGuiKey_GamepadFaceUp, false) || IsKeyPressed(ImGuiKey_Insert, false))) act = Act::ResetExtras;
     else if (tab == CheatsTab && act == Act::None) {
         const int idx = std::clamp(focus[CheatsTab], 0, extra_count - 1);
@@ -1064,6 +1143,7 @@ void Screen::Draw() {
     }
     case Act::Reassign: capturing = focus[ControlsTab]; break;
     case Act::Reset: Reset(focus[ControlsTab]); break;
+    case Act::ToggleDodge: SetDodgeMode(!single_dodge); break;
     case Act::ToggleExtra: {
         const ExtraItem& item = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
         if (!item.slider && Extras::Available(item.toggle)) {

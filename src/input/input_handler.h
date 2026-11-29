@@ -50,6 +50,7 @@
 
 #define KEY_TOGGLE 0x00200000
 #define MOUSE_GYRO_ROLL_MODE 0x00400000
+#define DODGE_BUTTON 0x00800000
 
 #define HOTKEY_FULLSCREEN 0xf0000001
 #define HOTKEY_PAUSE 0xf0000002
@@ -158,6 +159,7 @@ const std::map<std::string, u32> string_to_cbutton_map = {
     {"l5", SDL_GAMEPAD_BUTTON_LEFT_PADDLE2},
 };
 const std::map<std::string, u32> string_to_hotkey_map = {
+    {"dodge", DODGE_BUTTON},
     {"hotkey_pause", HOTKEY_PAUSE},
     {"hotkey_fullscreen", HOTKEY_FULLSCREEN},
     {"hotkey_show_fps", HOTKEY_SIMPLE_FPS},
@@ -350,6 +352,8 @@ const std::map<std::string, u32> string_to_keyboard_key_map = {
 };
 
 void ParseInputConfig(const std::string& game_id = "");
+bool SingleButtonDodge();
+bool SetSingleButtonDodge(bool enabled, std::string_view default_key);
 
 // The controller input bound to an output of the active input config (e.g. "square" -> "r2"); empty when it has none.
 std::string ControllerBinding(std::string_view output);
@@ -541,7 +545,7 @@ public:
 
 class ControllerAllOutputs {
 public:
-    static constexpr u64 output_count = 43;
+    static constexpr u64 output_count = 44;
     std::array<ControllerOutput, output_count> data = {
         // Important: these have to be the first, or else they will update in the wrong order
         ControllerOutput(LEFTJOYSTICK_HALFMODE),
@@ -596,6 +600,7 @@ public:
         ControllerOutput(HOTKEY_VOLUME_DOWN),
         ControllerOutput(HOTKEY_OPEN_EMULATOR_SETTINGS),
         ControllerOutput(HOTKEY_TOGGLE_FRIENDS),
+        ControllerOutput(DODGE_BUTTON), // samples the movement axes after they are finalized
 
         ControllerOutput(SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_AXIS_INVALID),
     };

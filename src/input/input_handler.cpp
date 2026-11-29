@@ -3,6 +3,7 @@
 
 #include "input_handler.h"
 
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -18,6 +19,7 @@
 #include "SDL3/SDL_events.h"
 #include "SDL3/SDL_timer.h"
 
+#include "main/host.h"
 #include "orbis/common/elf_info.h"
 #include "orbis/common/io_file.h"
 #include "orbis/common/path_util.h"
@@ -88,6 +90,8 @@ axis_right_x_minus = j
 axis_right_x_plus = l
 axis_right_y_minus = i
 axis_right_y_plus = k
+
+dodge = sidebuttonback
 
 # Controller bindings
 
@@ -221,6 +225,8 @@ std::filesystem::path GetInputConfigFile(const std::string& game_id) {
 }
 
 namespace {
+std::atomic<bool> single_button_dodge{};
+
 std::filesystem::path ActiveInputConfig() {
     return GetInputConfigFile(EmulatorSettings.IsUseUnifiedInputConfig() ? "default" : std::string(Common::ElfInfo::Instance().GameSerial()));
 }
@@ -239,7 +245,8 @@ bool SplitBinding(std::string line, std::string& output, std::string& input) {
 }
 
 bool IsControllerInput(const std::string& token) {
-    return !string_to_keyboard_key_map.contains(token) && (string_to_cbutton_map.contains(token) || string_to_axis_map.contains(token));
+    return token == "unmapped" || (!string_to_keyboard_key_map.contains(token) &&
+           (string_to_cbutton_map.contains(token) || string_to_axis_map.contains(token)));
 }
 
 // A key of the keyboard or one of the mouse's four first buttons; the wheel, the fifth button and "unmapped" are not touched here.
@@ -258,12 +265,14 @@ std::vector<std::string> InputsOf(std::istream& in, std::string_view output, boo
 }
 
 // Replaces the output's lines of one kind by `inputs` (placed where the first one was); the lines of the other kind stay.
-bool Rewrite(std::string_view output, bool (*kind)(const std::string&), const std::vector<std::string>& inputs) {
+bool Rewrite(std::string_view output, bool (*kind)(const std::string&), const std::vector<std::string>& inputs,
+             std::string_view extra_line = {}) {
     const auto path = ActiveInputConfig();
     std::vector<std::string> lines;
     {
         std::ifstream in(path);
         for (std::string line; std::getline(in, line);) lines.push_back(std::move(line));
+        if (!in.eof() || in.bad()) return false;
     }
     size_t at = lines.size();
     std::string name, token;
@@ -276,15 +285,33 @@ bool Rewrite(std::string_view output, bool (*kind)(const std::string&), const st
         }
     }
     for (const auto& input : inputs) lines.insert(lines.begin() + at++, fmt::format("{} = {}", output, input));
-    std::ofstream out(path, std::ios::trunc);
+    auto temporary = path;
+#ifdef _WIN32
+    temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+#else
+    temporary += "." + std::to_string(getpid()) + ".tmp";
+#endif
+    std::ofstream out(temporary, std::ios::trunc);
     for (const auto& line : lines) out << line << '\n';
-    if (!out) return false;
+    if (!extra_line.empty()) out << extra_line << '\n';
     out.close();
+    if (!out || !Gow3::ReplaceFile(temporary, path)) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
     SDL_Event reload{};
     reload.type = SDL_EVENT_RELOAD_INPUTS; // the event loop reads the file again
     return SDL_PushEvent(&reload);
 }
 } // namespace
+
+bool SingleButtonDodge() { return single_button_dodge.load(std::memory_order_relaxed); }
+
+bool SetSingleButtonDodge(bool enabled, std::string_view default_key) {
+    const auto binding = default_key.empty() ? std::string{} : fmt::format("dodge = {}", default_key);
+    return Rewrite("single_button_dodge", [](const std::string&) { return true; }, {enabled ? "true" : "false"}, binding);
+}
 
 std::string ControllerBinding(std::string_view output) {
     std::ifstream in(ActiveInputConfig());
@@ -452,6 +479,7 @@ void ParseInputConfig(const std::string& game_id) {
     // we reset these here so in case the user fucks up or doesn't include some of these,
     // we can fall back to default
     connections.clear();
+    bool dodge_enabled = false;
     float mouse_deadzone_offset = 0.5;
     float mouse_speed = 1;
     float mouse_speed_offset = 0.125;
@@ -531,7 +559,11 @@ void ParseInputConfig(const std::string& game_id) {
 
         // todo make override_controller_color and analog_deadzone be controller specific
         // instead of global
-        if (output_string == "mouse_to_joystick") {
+        if (output_string == "single_button_dodge") {
+            if (input_string == "true" || input_string == "false") dodge_enabled = input_string == "true";
+            else LOG_WARNING(Input, "Invalid single_button_dodge value: {}", input_string);
+            return;
+        } else if (output_string == "mouse_to_joystick") {
             if (input_string == "left") {
                 SetMouseToJoystick(1);
             } else if (input_string == "right") {
@@ -641,6 +673,7 @@ void ParseInputConfig(const std::string& game_id) {
         }
 
         // normal cases
+        if (input_string == "unmapped") return;
         InputBinding binding = GetBindingFromString(input_string);
         if (binding.IsEmpty()) {
             LOG_WARNING(Input, "Invalid format at line: {}, data: \"{}\", skipping line.",
@@ -697,6 +730,15 @@ void ParseInputConfig(const std::string& game_id) {
         ProcessLine();
     }
     config_stream.close();
+    std::erase_if(connections, [dodge_enabled](const BindingConnection& binding) {
+        const auto& out = *binding.output;
+        return dodge_enabled ? (out.axis == SDL_GAMEPAD_AXIS_RIGHTX || out.axis == SDL_GAMEPAD_AXIS_RIGHTY)
+                             : out.button == DODGE_BUTTON;
+    });
+    if (dodge_enabled != SingleButtonDodge()) {
+        for (int i = 0; i < 4; ++i) ControllerOutput::controllers[i]->SetSingleButtonDodge(dodge_enabled);
+        single_button_dodge.store(dodge_enabled, std::memory_order_relaxed);
+    }
     std::sort(connections.begin(), connections.end());
     for (auto& c : connections) {
         LOG_DEBUG(Input, "Binding: {} : {}", c.output->ToString(), c.binding.ToString());
@@ -831,6 +873,9 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
         UNREACHABLE();
     if (button != static_cast<u32>(SDL_GAMEPAD_BUTTON_INVALID)) {
         switch (button) {
+        case DODGE_BUTTON:
+            controller->SetDodgePressed(new_button_state);
+            break;
         case SDL_GAMEPAD_BUTTON_TOUCHPAD_LEFT:
             controller->SetTouchpadState(0, new_button_state, 0.25f, 0.5f);
             controller->Button(SDLGamepadToOrbisButton(button), new_button_state);

@@ -64,6 +64,7 @@ public:
     void OnGyro(const float[3]);
     void OnAccel(const float[3]);
     void UpdateAxisSmoothing(u64 timestamp);
+    int AxisTarget(Axis axis) const { return axis_smoothing_end_values[std::to_underlying(axis)]; }
 
     Libraries::Pad::OrbisPadButtonDataOffset buttonsState{};
     u64 time = 0;
@@ -96,6 +97,8 @@ public:
 
     void Button(Libraries::Pad::OrbisPadButtonDataOffset button, bool isPressed);
     void Axis(Input::Axis axis, int value, bool smooth = true);
+    void SetSingleButtonDodge(bool enabled);
+    void SetDodgePressed(bool pressed);
     void UpdateGyro(const float gyro[3]);
     void UpdateAcceleration(const float acceleration[3]);
     void PollState();
@@ -115,6 +118,7 @@ private:
     // m_state_mutex must be held by the caller.
     void PushStateLocked(u64 timestamp = 0);
     void UpdateOrientationLocked(u64 timestamp);
+    State ReportLocked() const;
 
     u8 m_next_touch_id{1};
     u64 m_touch_down_timestamp{};
@@ -123,6 +127,11 @@ private:
     std::optional<Colour> override_colour{};
 
     State m_state;
+    struct {
+        bool enabled{}, held{};
+        u64 until{};
+        int x{128}, y{255};
+    } m_dodge;
 
     std::mutex m_state_mutex;
     RingBufferQueue<State> m_states_queue;
