@@ -15,19 +15,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rb import WAD_SHA256
+from native_glyphs import prompt_alphabet, wad_records, xbox_legend
 from surfaces import xbox_cap, subdivide_shell
-
-
-def wad_records(data):
-    records = {}
-    offset = 0
-    while offset < len(data):
-        kind, size = struct.unpack_from("<II", data, offset)
-        if size:
-            name = data[offset + 8:offset + 40].split(b"\0")[0].decode("ascii", errors="replace")
-            records.setdefault((kind, name), data[offset + 64:offset + 64 + size])
-        offset += 64 + ((size + 15) & ~15)
-    return records
 
 
 def mesh(data, descriptor, orient=lambda x, y, z: (x, y, z), uv_offset=12, normal_orient=None):
@@ -134,23 +123,10 @@ def main():
     if hashlib.sha256(data).hexdigest() != WAD_SHA256:
         parser.error("unsupported R_UI.WAD revision")
     records = wad_records(data)
-    font = Path(__file__).resolve().parents[3] / "src/ui/fonts/Cinzel-Bold.ttf"
+    glyphs = prompt_alphabet(args.wad)
 
     def geo(model, offset, orient=lambda x, y, z: (x, y, z), uv=12, normal_orient=None):
         return mesh(records[0x520001, f"MG_{model}_0"], offset, orient, uv, normal_orient)
-
-    def label(text, at=(128, 184), rotate=False, transparent=False, size=76):
-        base = Image.new("RGBA" if transparent else "RGB", (512, 512), (0,0,0,0) if transparent else (7,7,7))
-        layer = Image.new("RGBA", base.size)
-        ImageDraw.Draw(layer).text(tuple(v*2 for v in at), text, fill="white",
-                                   font=ImageFont.truetype(font, size*2), anchor="mm")
-        if rotate:
-            layer = layer.rotate(180)
-        if base.mode == "RGBA":
-            base.alpha_composite(layer)
-        else:
-            base.paste(layer, mask=layer.getchannel("A"))
-        return base
 
     def textured(name, geometry, texture, light=.55, roughness=.41):
         return name, geometry, texture, (1, 1, 1), light, roughness
@@ -163,6 +139,18 @@ def main():
         edge, inset = .60, .368
         width = abs(x) - inset if abs(x) >= edge else abs(x) * (edge - inset) / edge
         return math.copysign(width, x), -z, y
+
+    def shoulder(geometry, name):
+        pos, normals, uv, indices = subdivide_shell(geometry)
+        # Project onto the printed face after subdivision. Interpolating the coarse
+        # native UVs across the rounded shell bends straight glyph strokes.
+        if name.endswith("T"):
+            # The original trigger's printed patch faces approximately (0,3,1).
+            uv = [(.5-x/2.15, .295+(y-.28-3*(z-.65))/(math.sqrt(10)*2.15))
+                  if v < .7 and (u,v) != (0,0) else (0,0) for (x,y,z),(u,v) in zip(pos,uv)]
+        else:
+            uv = [(.5+x/2.55, .705-y/2.55) if old != (0,0) else old for (x,y,_),old in zip(pos,uv)]
+        return textured(name, (pos,normals,uv,indices), xbox_legend(glyphs,name))
 
     args.output.mkdir(parents=True, exist_ok=True)
     models = {}
@@ -183,17 +171,21 @@ def main():
              (name[0], inlay, None, pigment, 0, .25))
 
     for name, model, descriptor in (("RB", "53e0c022", 0xA4), ("LB", "220561e", 0x364)):
-        emit(name, textured(name, subdivide_shell(geo(model, descriptor, bumper)), label(name)))
+        emit(name, shoulder(geo(model, descriptor, bumper), name))
     for name, descriptor in (("RT", 0x12C), ("LT", 0x454)):
-        emit(name, textured(name, subdivide_shell(geo("8af8a354", descriptor)), label(name, rotate=True)))
+        emit(name, shoulder(geo("8af8a354", descriptor), name))
 
     for name, cap, legend in (("LS", 0x2C4, 0x1CC), ("RS", 0x6F4, 0x5FC)):
         emit(name, ("shell", geo("310e5102", cap, uv=None), None, (.018, .017, .017), 0, .5),
-             textured(name, geo("310e5102", legend),
-                      label(name, (128, 119), transparent=True, size=115)))
+             textured(name, geo("310e5102", legend), xbox_legend(glyphs, name)))
 
     key = subdivide_shell(geo("53e0c022", 0xA4, square, normal_orient=bumper), planar_label=True)
-    emit("Keycap", textured("KeyLegend", key, label("")))
+    # Default face for standalone GLB viewers; the HTML replaces this image on each binding change.
+    key_texture = Image.new("RGB", (1024,1024), (7,7,7))
+    cinzel = ImageFont.truetype(Path(__file__).resolve().parents[3] / "src/ui/fonts/Cinzel-Bold.ttf", 512)
+    left,top,right,bottom = cinzel.getbbox("E")
+    ImageDraw.Draw(key_texture).text(((1024-left-right)/2,(1024-top-bottom)/2),"E",font=cinzel,fill=(219,217,211))
+    emit("Keycap", textured("KeyLegend", key, key_texture, light=.20))
 
     # Embed the same GLBs in the HTML review so the view stays usable offline.
     (args.output / "models.json").write_text(json.dumps(models, separators=(",", ":")), encoding="utf-8")

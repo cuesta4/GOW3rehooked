@@ -114,7 +114,7 @@ async function run() {
     }
 
     const label = document.createElement('canvas');
-    label.width = label.height = 512;
+    label.width = label.height = 1024;
     const ink = label.getContext('2d');
     const keyTexture = new CanvasTexture(label);
     keyTexture.flipY = false;
@@ -122,16 +122,20 @@ async function run() {
     function rasterize() {
         if (!keyMaterial) return;
         ink.fillStyle = '#070707';
-        ink.fillRect(0, 0, 512, 512);
-        const text = input.value.trim().toUpperCase();
-        ink.font = '700 320px PromptCinzel, Georgia, serif';
-        const size = Math.min(320, 320 * 380 / Math.max(1, ink.measureText(text).width));
-        ink.font = `700 ${size}px PromptCinzel, Georgia, serif`;
-        ink.fillStyle = '#fff';
-        ink.textAlign = 'center';
+        ink.fillRect(0, 0, label.width, label.height);
+        const text = input.value.trim();
+        ink.textAlign = 'left';
         ink.textBaseline = 'alphabetic';
+        ink.font = '700 512px PromptCinzel';
+        const measured = ink.measureText(text);
+        const width = measured.actualBoundingBoxLeft + measured.actualBoundingBoxRight;
+        const height = measured.actualBoundingBoxAscent + measured.actualBoundingBoxDescent;
+        const scale = Math.min(1, label.width*.73/Math.max(1,width), label.height*.46/Math.max(1,height));
+        ink.font = `700 ${512*scale}px PromptCinzel`;
+        ink.fillStyle = '#dbd9d3';
         const bounds = ink.measureText(text);
-        ink.fillText(text, 256, 256 + (bounds.actualBoundingBoxAscent - bounds.actualBoundingBoxDescent) / 2);
+        ink.fillText(text, (label.width + bounds.actualBoundingBoxLeft - bounds.actualBoundingBoxRight)/2,
+                          (label.height + bounds.actualBoundingBoxAscent - bounds.actualBoundingBoxDescent)/2);
         keyTexture.needsUpdate = true;
         draw();
     }
@@ -172,6 +176,7 @@ async function run() {
             } else {
                 item.position.x = (i - (objects.length - 1) / 2) * (width + .30);
             }
+            if (name === 'LT / RT') item.rotation.x = Math.atan(3);
             composite.add(item);
         });
         const bbox = new Box3().setFromObject(composite);
@@ -204,8 +209,8 @@ async function run() {
     });
     input.addEventListener('input', rasterize);
     new ResizeObserver(fit).observe(stage);
-    document.fonts.load('700 76px PromptCinzel').then(rasterize);
-    await show(0);
+    await document.fonts.load('700 512px PromptCinzel');
+    await show(entries.findIndex(([name]) => name === 'LB / RB'));
 }
 
 function failed(error) {

@@ -10,7 +10,9 @@ from pathlib import Path
 import struct
 import tempfile
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
+
+from native_glyphs import prompt_alphabet, xbox_legend
 
 
 WAD_SHA256 = "3e8bb3d49dcd97a3fced9b0edb3386286915d8dd706579d68f93db4c8d95ac71"
@@ -34,14 +36,11 @@ def native_mesh(wad):
     return positions, uvs, indices
 
 
-def prototype(wad):
+def prototype(wad, glyphs):
     positions, uvs, indices = native_mesh(wad)
     # Fit a slightly smaller bumper to the original joint and retain the vertex order.
     positions = [tuple(0.95 * axis for axis in vertex) for vertex in positions]
-    font_path = Path(__file__).resolve().parents[2] / "src/ui/fonts/Cinzel-Bold.ttf"
-    font = ImageFont.truetype(font_path, 76)
-    atlas = Image.new("RGB", (256, 256))
-    ImageDraw.Draw(atlas).text((128, 184), "RB", fill="white", font=font, anchor="mm")
+    atlas = xbox_legend(glyphs, "RB", size=256)
     png = io.BytesIO()
     atlas.save(png, format="PNG")
 
@@ -170,7 +169,7 @@ def main():
         if hashlib.sha256(wad).hexdigest() != WAD_SHA256:
             raise ValueError("unsupported R_UI.WAD revision")
         if args.command == "prototype":
-            output, data = args.model, prototype(wad)
+            output, data = args.model, prototype(wad, prompt_alphabet(args.wad))
         else:
             output, data = args.output, convert(wad, args.model.read_bytes())
         if output.resolve() == args.wad.resolve():

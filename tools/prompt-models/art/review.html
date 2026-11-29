@@ -18,6 +18,7 @@
   #prompt-review input { width:9rem; max-width:100%; box-sizing:border-box; font:inherit; padding:.42rem .55rem;
     color:inherit; background:var(--card, #252323); border:1px solid var(--border, #4a443a); border-radius:.42rem; }
   #prompt-review .key-controls { margin-top:.55rem; display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
+  #prompt-review .key-controls[hidden] { display:flex !important; visibility:hidden; }
   #prompt-review .key-controls label { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
   #prompt-review .message { position:absolute; inset:45% .75rem auto; text-align:center; color:#e6d9ca; }
   @media (pointer:coarse) { #prompt-review button { min-height:44px; } }
@@ -32,15 +33,15 @@
     </div>
   </div>
   <div class="identity" aria-live="polite">
-    <strong data-label>ABXY</strong>
-    <span class="description" data-description>Botões frontais do Xbox</span>
+    <strong data-label>LB / RB</strong>
+    <span class="description" data-description>QTE de L1 e R1</span>
     <span class="description">Arraste para girar · role para aproximar</span>
   </div>
   <div class="key-controls" data-key-controls hidden>
     <label>Legenda <input data-key value="E" maxlength="14" spellcheck="false"></label>
     <button data-preset="E" type="button">E</button>
-    <button data-preset="SHIFT" type="button">Shift</button>
-    <button data-preset="ESPAÇO" type="button">Espaço</button>
+    <button data-preset="Shift" type="button">Shift</button>
+    <button data-preset="Espaço" type="button">Espaço</button>
   </div>
   <script id="prompt-models-data" type="application/octet-stream">__MODELS__</script>
 </section>
