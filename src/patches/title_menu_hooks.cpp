@@ -33,6 +33,9 @@ constexpr u32 kMainItemSize = 0x34, kRehookedState = kMainShellSize - 4, kHelpSt
               kQuitState = kHelpState + kMainItemSize, kContinueState = kQuitState + kMainItemSize,
               kContinueLoadState = kContinueState + kMainItemSize,
               kSettingsState = kContinueLoadState + 0x40, kFirstRow = kSettingsState + 0x1c;
+// Quit Game asks with the pause's Yes/No dialog (FailSafeDisplay in the resident script) in a mode of its own; the title
+// waits in a child of Quit until the dialog's close broadcast.
+constexpr u32 kQuitConfirmState = kFirstRow + 0x44 * kRows + 8, kQuitConfirmSize = 0x38, kTitleQuitMode = 5;
 enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow, RehookedRow, HelpRow, QuitRow, kMainRows };
 constexpr const char* kMainLabels[kMainRows] = {
     "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "Controls and Extras", "[msg_A[4012]]",
@@ -306,7 +309,7 @@ std::vector<u8> Build(const u8* blob) {
                     std::array<u8, 3>{0x17, 0, kLoadClosedEnd - kLoadClosedJump - 3}.begin()))
         return {};
     // State offsets are relative to blob + 4. The last settings row has an extra handler.
-    constexpr u32 records_end = kFirstRow + 0x44 * kRows + 4 + 8;
+    constexpr u32 records_end = kQuitConfirmState + 4 + kQuitConfirmSize;
     std::vector<u8> out(blob, blob + kMainShellSize);
     out.resize(records_end);
     const auto string = [&](const std::string& s) {
@@ -314,7 +317,7 @@ std::vector<u8> Build(const u8* blob) {
         out.insert(out.end(), s.c_str(), s.c_str() + s.size() + 1);
         return at;
     };
-    const u32 empty = string("");
+    const u32 empty = string(""), pause_cam = string("HUDPauseCam");
     main_labels_at = u32(out.size());
     out.resize(out.size() + kMainRows * kLabelSize);
     main_clips_at = u32(out.size());
@@ -378,6 +381,26 @@ std::vector<u8> Build(const u8* blob) {
         PutBe32(at + 8, 0x28c);
         for (u32 i = 0; i < entries.size(); ++i) PutBe32(at + 0xc + 4 * i, entries[i]);
     };
+    // X on Quit: open the dialog (event 0x4b to every script: open, mode) and wait for its answer. Its items sit in front of the
+    // title camera's near plane: push the pause camera as EnterPause does (native 0x67), popped (0x68) when it closes.
+    // The music volume (ctx0[0xb4], the Audio slider's) waits in the last VM global while the dialog is open.
+    const u32 ask_quit = block(Code().Call(here(), 0x1ab).Str(pause_cam).Native(0x67).Pop()
+                                   .Raw({0x03, 0x00, 0xb4, 0x07, 0xf0, 0xff, 0x43}).Float(0).Raw({0x07, 0x00, 0xb4, 0x43})
+                                   .Str(empty).Int(0x4b).Int(1).Int(kTitleQuitMode).Int(4).Native(0x5e).Pop()
+                                   .Goto(kQuitConfirmState).End());
+    {
+        const u32 swallow = block(Code().End());
+        // 0x4b with 0 first (native 0x47 reads the event's arguments) is the dialog closing.
+        const u32 closed = block(Code().Int(0).Native(0x47).Int(0).Raw({0x3f, 0x17, 0, 24})
+                                     .Str(pause_cam).Int(1).Native(0x68).Pop().Raw({0x03, 0xf0, 0xff, 0x07, 0x00, 0xb4, 0x43})
+                                     .Goto(kQuitState).End());
+        std::vector<u32> entries;
+        handler(entries, swallow, up);
+        handler(entries, swallow, down);
+        handler(entries, swallow, {0xe9, 0xeb});
+        handler(entries, closed, {0x4b});
+        record(kQuitConfirmState, kQuitState, entries);
+    }
     struct Item { u32 row, state, up, down, select; };
     for (const Item& item : {Item{RehookedRow, kRehookedState, kTreasuresState, kHelpState, kSettingsState},
                              Item{HelpRow, kHelpState, kRehookedState, kQuitState, kHelpTarget},
@@ -389,7 +412,9 @@ std::vector<u8> Build(const u8* blob) {
         handler(entries, go(0x1bb, item.up), up);
         handler(entries, go(0x1bb, item.down), down);
         // The native Load handler plays its own confirmation sound.
-        handler(entries, item.select == kContinueTarget ? block(Code().Goto(kContinueTarget).End()) : go(0x1ab, item.select), {0xe9});
+        handler(entries, item.select == kContinueTarget ? block(Code().Goto(kContinueTarget).End())
+                         : item.select == kQuitTarget   ? ask_quit
+                                                        : go(0x1ab, item.select), {0xe9});
         record(item.state, kMainState, entries);
     }
     // Load's end refreshes Continue: the jz now also skips the goto, which the start of the load used to reach and clear Continue's request.
@@ -473,6 +498,11 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     constexpr u32 blank_line = 0xa2ff, controls_up = 0xa428, display_down = 0xa526;
     constexpr u32 pause_text = 0xd52f, select_clip = 0xeeb6, select_sound = 0xd688, nav_sound = 0x2a;
     constexpr u8 blank[]{0x16, 0xc9, 0x59, 0x09, 0xe0, 0x05, 0x43};
+    // FailSafeDisplay (the Yes/No dialog): its enter fills message and action per mode, index 5 unused (0, 0); Yes's X (0x955b)
+    // runs the action of the open mode.
+    constexpr u32 fail_safe_message5 = 0x92a9, fail_safe_action5 = 0x92fd, fail_safe_yes = 0x10f4, yes_code = 0x955b,
+                  quit_sound = 0xd665;
+    constexpr u8 message5[]{0x01, 0, 0, 0, 0, 0x01, 0, 0, 0, 5, 0x0f, 0xe0, 0x0c}, action5[]{0x01, 0, 0, 0, 0, 0x01, 0, 0, 0, 5, 0x0f, 0xe0, 0x02};
     const u8* const code = blob + code_base;
     if (*reinterpret_cast<const u32*>(blob + 0xc) != code_base - 4 ||
         *reinterpret_cast<const u32*>(blob + 0x10) != symbols || blob[symbols] != 0 ||
@@ -483,7 +513,11 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         code[display_down] != 0x47 || Be32(code + display_down + 1) != controls ||
         std::memcmp(code + pause_text, "PauseText", sizeof("PauseText")) != 0 ||
         std::memcmp(code + select_clip, "menuItem4Select", sizeof("menuItem4Select")) != 0 ||
-        std::memcmp(code + select_sound, "SND_MM_SELECT", sizeof("SND_MM_SELECT")) != 0)
+        std::memcmp(code + select_sound, "SND_MM_SELECT", sizeof("SND_MM_SELECT")) != 0 ||
+        std::memcmp(code + fail_safe_message5, message5, sizeof(message5)) != 0 ||
+        std::memcmp(code + fail_safe_action5, action5, sizeof(action5)) != 0 ||
+        std::memcmp(code + quit_sound, "SND_MM_QUIT_YES", sizeof("SND_MM_QUIT_YES")) != 0 ||
+        Be32(blob + 4 + fail_safe_yes) != 0x04000030 || Be32(blob + 4 + fail_safe_yes + 0x28) != (0x03000000 | yes_code))
         return {};
 
     // Literals have 16-bit offsets. Insert before the symbols, keeping the last original literal's NUL.
@@ -519,6 +553,14 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
                        0x03000000 | navigate(controls), 0x800000e4, 0xf0,
                        0x03000000 | block(Code().Str(select_sound).Native(0x5c).Pop().Goto(kHelpTarget).End()), 0xe9};
     for (u32 i = 0; i < std::size(record); ++i) PutBe32(out.data() + row + 4 + i * 4, record[i]);
+    // The title's mode: the pause's quit message; Yes quits the application (the reserved Quit target), other modes as before.
+    PutBe32(out.data() + code_base + fail_safe_message5 + 1, 0x1177);
+    PutBe32(out.data() + code_base + fail_safe_action5 + 1, kTitleQuitMode);
+    Code yes;
+    yes.Raw({0x03, 0xe0, 0x01, 0x0b, 0xe0, 0x02}).Int(kTitleQuitMode).Raw({0x3f, 0x17, 0, 13}) // this[2][this[1]] == mode
+        .Str(quit_sound).Native(0x5c).Pop().Goto(kQuitTarget).End();
+    yes.Call(u32(out.size()) - code_base + u32(yes.bytes.size()), yes_code); // its END ends the run
+    PutBe32(out.data() + 4 + fail_safe_yes + 0x28, 0x03000000 | block(yes));
     out[code_base + blank_line + 1] = u8(label_ref >> 8);
     out[code_base + blank_line + 2] = u8(label_ref);
     PutBe32(out.data() + code_base + controls_up + 1, row);
@@ -598,9 +640,13 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         return;
     }
     if (state == kQuitTarget) {
-        SDL_Event quit{};
-        quit.type = SDL_EVENT_QUIT;
-        SDL_PushEvent(&quit);
+        // After the confirmation sound.
+        SDL_AddTimer(600, [](void*, SDL_TimerID, u32) -> u32 {
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&quit);
+            return 0;
+        }, nullptr);
         return;
     }
     if (state == kFirstItemTarget || state == kBeforeNewGameTarget) {
