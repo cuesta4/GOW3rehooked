@@ -4,10 +4,12 @@
 #include "main/host.h"
 #include "orbis/core/memory.h"
 #include "patches/hooks_internal.h"
+#include "patches/prompt_wad.h"
 #include "ui/controls_ui.h"
 #include "ui/imgui_core.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <format>
 #include <fstream>
 #include <mutex>
@@ -20,7 +22,6 @@
 
 namespace Gow3::PromptModels {
 namespace {
-constexpr u64 kWadSize = 0x1a812d0;  // R_UI.WAD; the added records follow it at the top level (a group's members are instanced)
 enum Mode : int { PlayStation, Xbox, Keyboard };
 
 struct Region { std::string binding; u16 x0, y0, x1, y1; bool flipped; };
@@ -93,53 +94,80 @@ template <class F> bool ForEachPart(u8* mesh, F&& f) {
     return true;
 }
 
-void Load(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
+// The metadata record follows the original WAD, and the mesh records extend to EOF.
+bool Load(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const auto file_size = in.tellg();
     u8 header[64];
-    if (!in.seekg(kWadSize) || !in.read(reinterpret_cast<char*>(header), 64) || Read<u32>(header) != 0x16 ||
-        std::strcmp(reinterpret_cast<const char*>(header + 8), "G3_PROMPTS"))
-        return Log("Prompt models: R_UI.PROMPTS.WAD has no G3_PROMPTS record; the native prompts stay");
-    std::vector<u8> data(Read<u32>(header + 4));
-    if (!in.read(reinterpret_cast<char*>(data.data()), data.size()) || data.size() < 24 || std::memcmp(data.data(), "G3PM", 4) ||
-        Read<u32>(data.data() + 4) != 1)
-        return Log("Prompt models: unsupported G3_PROMPTS record");
+    if (file_size < std::streamoff(kUiWadSize + sizeof(header)) || file_size > 40 * 1024 * 1024 ||
+        !in.seekg(kUiWadSize) || !in.read(reinterpret_cast<char*>(header), sizeof(header)) || Read<u32>(header) != 0x16 ||
+        std::memcmp(header + 8, "G3_PROMPTS", sizeof("G3_PROMPTS")))
+        return false;
+    const u32 size = Read<u32>(header + 4);
+    if (size < 24 || kUiWadSize + sizeof(header) + size > u64(file_size)) return false;
+    std::vector<u8> data(size);
+    if (!in.read(reinterpret_cast<char*>(data.data()), data.size()) || std::memcmp(data.data(), "G3PM", 4) ||
+        Read<u32>(data.data() + 4) != kFormat)
+        return false;
     const u8* p = data.data() + 8;
     const auto end = data.data() + data.size();
-    key_face = Read<u32>(p), key_ink = Read<u32>(p + 4);
     const u32 count = Read<u32>(p + 8), text_count = Read<u32>(p + 12);
+    if (count != 6 || text_count != 2) return false;
     p += 16;
+    decltype(textures) cached_textures;
+    decltype(texts) cached_texts;
+    decltype(sites) cached_sites;
     const auto blob = [&](u32 offset, u32 size) {
         return offset && offset + u64(size) <= data.size() ? std::vector<u8>(data.data() + offset, data.data() + offset + size)
-                                                          : std::vector<u8>{};
+                                                           : std::vector<u8>{};
     };
-    for (u32 i = 0; i < count && p + 60 <= end; ++i) {
+    for (u32 i = 0; i < count; ++i) {
+        if (end - p < 60) return false;
         Texture t{std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), 32))};
         t.width = Read<u32>(p + 32), t.height = Read<u32>(p + 36), t.mips = Read<u32>(p + 40);
         const u32 size = Read<u32>(p + 44);
+        if (!t.width || !t.height || t.width > 256 || t.height > 256 ||
+            !t.mips || t.mips > u32(std::bit_width(std::max(t.width, t.height))))
+            return false;
+        u32 bc1_size = 0;
+        for (u32 level = 0; level < t.mips; ++level)
+            bc1_size += 8 * std::max(1u, ((t.width >> level) + 3) / 4) * std::max(1u, ((t.height >> level) + 3) / 4);
+        if (size != bc1_size) return false;
         t.native = blob(Read<u32>(p + 48), size), t.xbox = blob(Read<u32>(p + 52), size);
         const u32 regions = Read<u32>(p + 56);
         p += 60;
-        for (u32 r = 0; r < regions && p + 28 <= end; ++r, p += 28)
-            t.regions.push_back({std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), 16)),
-                                 Read<u16>(p + 16), Read<u16>(p + 18), Read<u16>(p + 20), Read<u16>(p + 22), (Read<u32>(p + 24) & 1) != 0});
-        if (t.native.empty()) return Log(std::format("Prompt models: {} has no native pixels", t.name));
-        textures.push_back(std::move(t));
+        if (t.native.empty() || t.xbox.empty() || regions > (end - p) / 28) return false;
+        for (u32 r = 0; r < regions; ++r, p += 28) {
+            Region region{std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), 16)),
+                          Read<u16>(p + 16), Read<u16>(p + 18), Read<u16>(p + 20), Read<u16>(p + 22), (Read<u32>(p + 24) & 1) != 0};
+            if (region.x0 >= region.x1 || region.y0 >= region.y1 || region.x1 > t.width || region.y1 > t.height) return false;
+            t.regions.push_back(std::move(region));
+        }
+        cached_textures.push_back(std::move(t));
     }
     const auto field = [](const u8* at, size_t size) { return std::string(reinterpret_cast<const char*>(at), strnlen(reinterpret_cast<const char*>(at), size)); };
-    for (u32 i = 0; i < text_count && p + 64 <= end; ++i, p += 64) texts.push_back({field(p, 32), field(p + 32, 16), field(p + 48, 16)});
-    // The variant meshes follow the record to the end of the file: their native meshes are the sites.
-    for (u64 at = kWadSize + 64 + ((data.size() + 15) & ~15ull); in.seekg(at) && in.read(reinterpret_cast<char*>(header), 64);
-         at += 64 + ((Read<u32>(header + 4) + 15ull) & ~15ull)) {
-        const std::string_view name{reinterpret_cast<const char*>(header + 8)};  // " MX_" or " MK_" and the native name
-        if (Read<u32>(header) != 0x520001 || name.size() < 5) break;
-        sites.try_emplace("MG_" + std::string(name.substr(4)));
+    if (text_count > (end - p) / 64) return false;
+    for (u32 i = 0; i < text_count; ++i, p += 64) cached_texts.push_back({field(p, 32), field(p + 32, 16), field(p + 48, 16)});
+    u64 at = kUiWadSize + sizeof(header) + ((data.size() + 15) & ~15ull);
+    for (u32 i = 0; i < kVariantCount; ++i) {
+        if (at + sizeof(header) > u64(file_size) || !in.seekg(at) || !in.read(reinterpret_cast<char*>(header), sizeof(header))) return false;
+        const auto* name_bytes = reinterpret_cast<const char*>(header + 8);
+        const std::string_view name{name_bytes, strnlen(name_bytes, sizeof(header) - 8)};
+        const u32 bytes = Read<u32>(header + 4);
+        if (Read<u32>(header) != 0x520001 || !bytes || name.size() < 5 || !(name.starts_with(" MX_") || name.starts_with(" MK_")))
+            return false;
+        cached_sites.try_emplace("MG_" + std::string(name.substr(4)));
+        at += sizeof(header) + ((bytes + 15ull) & ~15ull);
     }
+    if (at != u64(file_size)) return false;
+    key_face = Read<u32>(data.data() + 8), key_ink = Read<u32>(data.data() + 12);
+    textures = std::move(cached_textures), texts = std::move(cached_texts), sites = std::move(cached_sites);
     for (auto& t : textures)
         if (const auto e = early.find(t.name); e != early.end()) t.objects.push_back(e->second), t.shown = PlayStation;
-    early = {};
     loaded = true;
     Log(std::format("Prompt models: {} textures, {} meshes with Xbox or keyboard versions, {} texts", textures.size(), sites.size(),
                     texts.size()));
+    return true;
 }
 
 void Write(u8* at, const void* bytes, size_t size) {
@@ -226,36 +254,6 @@ std::vector<u8> Legend(std::string_view label, int w, int h) {
     return coverage;
 }
 
-u16 To565(const u8* c) { return u16((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3); }
-
-// One 4x4 block: the darkest and brightest texels as endpoints (the legends are two colors and their blend).
-void EncodeBlock(const u8 (*texels)[3], u8* out) {
-    int lo = 0, hi = 0;
-    const auto luma = [&](int i) { return texels[i][0] * 299 + texels[i][1] * 587 + texels[i][2] * 114; };
-    for (int i = 1; i < 16; ++i) lo = luma(i) < luma(lo) ? i : lo, hi = luma(i) > luma(hi) ? i : hi;
-    u16 c0 = To565(texels[hi]), c1 = To565(texels[lo]);
-    u32 bits = 0;
-    if (c0 != c1) {
-        if (c0 < c1) std::swap(c0, c1);
-        const auto expand = [](u16 c, int i) { return i == 0 ? (c >> 11) * 255 / 31 : i == 1 ? (c >> 5 & 63) * 255 / 63 : (c & 31) * 255 / 31; };
-        int palette[4][3];
-        for (int k = 0; k < 3; ++k) {
-            palette[0][k] = expand(c0, k), palette[1][k] = expand(c1, k);
-            palette[2][k] = (2 * palette[0][k] + palette[1][k]) / 3, palette[3][k] = (palette[0][k] + 2 * palette[1][k]) / 3;
-        }
-        for (int i = 0; i < 16; ++i) {
-            int best = 0, best_d = 1 << 30;
-            for (int p = 0; p < 4; ++p) {
-                int d = 0;
-                for (int k = 0; k < 3; ++k) d += (texels[i][k] - palette[p][k]) * (texels[i][k] - palette[p][k]);
-                if (d < best_d) best_d = d, best = p;
-            }
-            bits |= u32(best) << (2 * i);
-        }
-    }
-    std::memcpy(out, &c0, 2), std::memcpy(out + 2, &c1, 2), std::memcpy(out + 4, &bits, 4);
-}
-
 std::vector<u8> KeyboardPixels(const Texture& t) {
     const u32 w = t.width, h = t.height;
     std::vector<u8> rgb(size_t(w) * h * 3);
@@ -285,7 +283,7 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
                     std::memcpy(texels[i], &rgb[(size_t(y) * lw + x) * 3], 3);
                 }
                 out.resize(out.size() + 8);
-                EncodeBlock(texels, out.data() + out.size() - 8);
+                EncodeBc1Block(texels, out.data() + out.size() - 8);
             }
         const u32 nw = std::max(1u, lw / 2), nh = std::max(1u, lh / 2);
         std::vector<u8> next(size_t(nw) * nh * 3);
@@ -346,14 +344,19 @@ void Retext(const Text& t, int mode) {
 }
 } // namespace
 
+// The first open of R_UI.WAD makes R_UI.PROMPTS.WAD from it when the file is missing or from an older kFormat.
 std::filesystem::path FindWad(const std::filesystem::path& game, std::string_view relative_path) {
     if (relative_path != WadPath) return {};
-    const auto path = game / PortDir::Root / "textures" / WadName;
-    std::error_code error;
-    if (std::filesystem::file_size(path, error) <= kWadSize) return {};
     std::scoped_lock guard(lock);
-    if (wad_path != path) wad_path = path, Load(path);
-    return loaded ? path : std::filesystem::path{};
+    if (wad_path.empty()) {
+        wad_path = game / PortDir::Root / "textures" / WadName;
+        if (!Load(wad_path)) {
+            const bool built = BuildWad(game / relative_path, wad_path);
+            if (!Load(wad_path) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
+        }
+        early = {};
+    }
+    return loaded ? wad_path : std::filesystem::path{};
 }
 
 // The loader created a resource: keep the prompt meshes and textures.

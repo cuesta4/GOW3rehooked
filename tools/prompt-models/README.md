@@ -16,18 +16,13 @@ py tools/prompt-models/art/prepare.py $wad $review
 node tools/prompt-models/art/build.mjs $review
 ```
 
-Open `prompts.html` from the review directory. The viewer uses its own lighting. The game uses its native effects and shaders. The review GLBs are not used in game; `build.py` below makes the in-game meshes.
+Open `prompts.html` from the review directory. The viewer uses its own lighting. The game generates its meshes separately and uses its native effects and shaders.
 
 ## In-game prompts
 
-Run from the repository root with Python and Pillow. Set `GOW3_GAME_DIR` to the folder that contains the CUSA01715 game.
+On first launch, the port generates `_rehooked_/textures/R_UI.PROMPTS.WAD` from the game's `R_UI.WAD` and `R_LANG_EN.WAD` in `EXEC/WAD/PS4_LE`. It reuses the file on later launches and regenerates it when the format changes. The generator recognizes the original CUSA01715 WAD by hash. If generation fails, the game uses its native prompts. An existing WAD mod or update takes precedence.
 
-```powershell
-$wad = Join-Path $env:GOW3_GAME_DIR 'EXEC/WAD/PS4_LE/R_UI.WAD'
-py tools/prompt-models/build.py $wad (Join-Path $env:GOW3_GAME_DIR '_rehooked_/textures/R_UI.PROMPTS.WAD')
-```
-
-The port loads `R_UI.PROMPTS.WAD` in place of `R_UI.WAD`. The prompts follow the last device used: PlayStation, Xbox or keyboard. Remove the file and restart to restore the original. An existing WAD mod or update takes precedence.
+The prompts follow the last device used (PlayStation, Xbox or keyboard). `build.py` remains a Python reference for comparing generated meshes and textures during development.
 
 The file is the original WAD with records appended after its last group. `G3_PROMPTS` holds the Xbox textures and the keyboard legend regions. The ` MX_` and ` MK_` meshes are Xbox and keyboard copies of the native prompt meshes. A copy keeps the native groups and parts and replaces some parts' geometry. When the device changes, the port points the native parts at the copy's vertex streams and indices and uploads the textures again. The native HUD keeps its shaders, lights, animation and fire.
 
