@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "orbis/common/thread.h"
 #include "ui/imgui_core.h"
@@ -39,6 +40,7 @@ VkDevice device;
 VkQueue queue;
 VkSurfaceFormatKHR format;
 std::optional<Hdr::Output> hdr;
+std::atomic<bool> display_hdr{};
 VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
 VkSwapchainKHR swapchain{};
 VkFence fifo_available{};
@@ -382,20 +384,65 @@ void DestroySwapchainViews() {
     views.clear(); rendered.clear();
 }
 
-// False while the window has no area (minimized).
+std::vector<VkSurfaceFormatKHR> SurfaceFormats() {
+    const auto& vk = Vulkan::Get();
+    std::vector<VkSurfaceFormatKHR> formats;
+    VkResult result;
+    do {
+        u32 count{};
+        Check(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &count, nullptr), "Count surface formats");
+        if (!count) throw std::runtime_error("The window surface has no formats");
+        formats.resize(count);
+        result = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &count, formats.data());
+        Check(result, "Query surface formats");
+        formats.resize(count);
+    } while (result == VK_INCOMPLETE);
+    return formats;
+}
+
+VkSurfaceFormatKHR SdrFormat(std::span<const VkSurfaceFormatKHR> formats) {
+    constexpr auto srgb = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    for (VkFormat packing : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
+        const auto preferred = std::ranges::find_if(formats, [packing](const auto& f) {
+            return f.format == packing && f.colorSpace == srgb;
+        });
+        if (preferred != formats.end()) return *preferred;
+    }
+    const auto sdr = std::ranges::find(formats, srgb, &VkSurfaceFormatKHR::colorSpace);
+    if (sdr == formats.end()) throw std::runtime_error("The window surface has no SDR format");
+    return sdr->format == VK_FORMAT_UNDEFINED ? VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, srgb} : *sdr;
+}
+
+ImGui_ImplVulkan_PipelineInfo DialogPipeline() {
+    ImGui_ImplVulkan_PipelineInfo info{};
+    info.PipelineRenderingCreateInfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1, .pColorAttachmentFormats = &format.format};
+    return info;
+}
+
+void CreateOutputPipelines();
+
+// False while the window has no area or its surface changes during creation.
 bool CreateSwapchain() {
     const auto& vk = Vulkan::Get();
     VkSurfaceCapabilitiesKHR caps{};
     Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.physical, vk.surface, &caps), "Query surface");
     int width{}, height{};
     SDL_GetWindowSizeInPixels(window, &width, &height);
-    extent = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{
+    const VkExtent2D next_extent = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{
         std::clamp(u32(width), caps.minImageExtent.width, caps.maxImageExtent.width),
         std::clamp(u32(height), caps.minImageExtent.height, caps.maxImageExtent.height)};
-    if (!extent.width || !extent.height) return false;
+    if (!next_extent.width || !next_extent.height) return false;
+    auto next_format = format;
+    if (hdr) {
+        const auto formats = SurfaceFormats();
+        if (!display_hdr.load(std::memory_order_relaxed) || std::ranges::none_of(formats, [](const auto& f) {
+                return f.format == format.format && f.colorSpace == format.colorSpace;
+            })) next_format = SdrFormat(formats);
+    }
     {
         std::scoped_lock lock(Vulkan::QueueMutex());
-        vkDeviceWaitIdle(device);
+        Check(vkDeviceWaitIdle(device), "Idle device before recreating the swapchain");
     }
     if (auto* t = timing.load(std::memory_order_acquire)) t->Detach();
     DestroySwapchainViews();
@@ -417,28 +464,56 @@ bool CreateSwapchain() {
     VkSwapchainCreateInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .pNext = chain, .surface = vk.surface,
         .minImageCount = std::min(std::max(caps.minImageCount, 3u), caps.maxImageCount ? caps.maxImageCount : 3u),
-        .imageFormat = format.format, .imageColorSpace = format.colorSpace, .imageExtent = extent, .imageArrayLayers = 1,
+        .imageFormat = next_format.format, .imageColorSpace = next_format.colorSpace, .imageExtent = next_extent, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (swapchain_can_copy ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = present_mode, .clipped = VK_TRUE, .oldSwapchain = swapchain};
     VkSwapchainKHR created{};
-    VkResult result = vkCreateSwapchainKHR(device, &info, nullptr, &created);
+    const auto attempt = [&] {
+        const auto result = vkCreateSwapchainKHR(device, &info, nullptr, &created);
+        // The driver retires oldSwapchain even if creation fails.
+        if (result != VK_SUCCESS && swapchain) {
+            vkDestroySwapchainKHR(device, std::exchange(swapchain, VkSwapchainKHR{}), nullptr);
+            info.oldSwapchain = VK_NULL_HANDLE;
+        }
+        return result;
+    };
+    const auto create = [&] {
+        const auto result = attempt();
 #ifdef _WIN32
-    if (exclusive_mode && result == VK_ERROR_INITIALIZATION_FAILED) {
-        Log("Presentation: exclusive swapchain creation refused (-3), retrying with composed presentation");
-        exclusive_mode = exclusive_lost = false;
-        exclusive.pNext = nullptr;
-        exclusive.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
-        // Vulkan retires oldSwapchain even when creation fails.
-        if (swapchain) vkDestroySwapchainKHR(device, std::exchange(swapchain, VkSwapchainKHR{}), nullptr);
-        info.oldSwapchain = VK_NULL_HANDLE;
-        result = vkCreateSwapchainKHR(device, &info, nullptr, &created);
-    }
+        if (exclusive_mode && result == VK_ERROR_INITIALIZATION_FAILED) {
+            Log("Presentation: exclusive swapchain creation refused (-3), retrying with composed presentation");
+            exclusive_mode = exclusive_lost = false;
+            exclusive.pNext = nullptr;
+            exclusive.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+            return attempt();
+        }
 #endif
+        return result;
+    };
+    VkResult result = create();
+    if (next_format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+        (result == VK_ERROR_INITIALIZATION_FAILED || result == VK_ERROR_FORMAT_NOT_SUPPORTED)) {
+        next_format = SdrFormat(SurfaceFormats());
+        info.imageFormat = next_format.format;
+        info.imageColorSpace = next_format.colorSpace;
+        result = create();
+    }
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
     Check(result, "Create swapchain");
     if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = created;
+    extent = next_extent;
+    format = next_format;
+    if (hdr && format.colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        hdr.reset();
+        vkDestroyPipeline(device, pipeline, nullptr);
+        if (probe_pipeline) vkDestroyPipeline(device, probe_pipeline, nullptr);
+        CreateOutputPipelines();
+        ImGui::Core::UseSdrPipeline(DialogPipeline());
+        Log("Presentation: HDR10 unavailable, switched to SDR");
+    }
     u32 count{};
     vkGetSwapchainImagesKHR(device, swapchain, &count, nullptr);
     images.resize(count);
@@ -536,7 +611,7 @@ VkRect2D CinematicPicture(VkRect2D area, VkExtent2D input) {
 
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
-    bool offscreen = !swapchain && !CreateSwapchain();
+    bool offscreen = (!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain();
 #ifdef _WIN32
     offscreen |= exclusive_lost;
 #endif
@@ -571,7 +646,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     if (offscreen) ResizeScaled(shot_target, extent, format.format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     const VkImage dst_image = offscreen ? shot_target.image : images[index];
     const VkImageView dst_view = offscreen ? shot_target.view : views[index];
-    if (take_latest) {
+    if (take_latest && !offscreen) {
         // Acquire can return before the image is usable. Wait here so the shared GPU queue stays free.
         Check(vkWaitForFences(device, 1, &fifo_available, VK_TRUE, UINT64_MAX), "Wait for FIFO image");
         Check(vkResetFences(device, 1, &fifo_available), "Reset FIFO image fence");
@@ -751,39 +826,7 @@ VkPipeline CreateCompute(std::span<const u32> code, VkPipelineLayout layout) {
     return result;
 }
 
-// The pass: a full-screen triangle (no vertex buffers) and one texture read, compiled once at startup.
-void CreatePass(const Config& config) {
-    static constexpr const char* vertex = R"(#version 450
-layout(location = 0) out vec2 uv;
-void main() {
-    uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
-    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
-})";
-    static constexpr const char* lanczos = R"(
-float weight(float x) {
-    x = abs(x);
-    if (x < 0.00001) return 1.0;
-    if (x >= 2.0) return 0.0;
-    float p = 3.141592653589793 * x;
-    return sin(p) * sin(p * 0.5) / (p * p * 0.5);
-}
-vec4 filtered(vec2 uv) {
-    ivec2 size = textureSize(game, 0);
-    float ratio = max(fwidth(uv.y) * float(size.y), 1.0);
-    if (ratio <= 1.0001) return texture(game, uv);
-    float pos = uv.y * float(size.y) - 0.5;
-    int center = int(floor(pos));
-    int radius = int(ceil(2.0 * ratio));
-    vec4 sum = vec4(0.0);
-    float total = 0.0;
-    for (int y = -radius; y <= radius; ++y) {
-        float w = weight((float(center + y) - pos) / ratio);
-        float vy = (float(clamp(center + y, 0, size.y - 1)) + 0.5) / float(size.y);
-        sum += texture(game, vec2(uv.x, vy)) * w;
-        total += w;
-    }
-    return sum / total;
-})";
+void CreatePassResources(const Config& config) {
     static constexpr const char* lanczos_h_compute = R"(#version 450
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) uniform sampler2D src_tex;
@@ -812,23 +855,6 @@ void main() {
     }
     imageStore(dst_img, p, sum / total);
 })";
-    const std::string fragment = std::string(R"(#version 450
-layout(set = 0, binding = 0) uniform sampler2D game;
-layout(push_constant) uniform Output { float gamma; };
-layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 color;)") + (config.scaling_filter == ScalingFilter::Fsr1 ? lanczos : "\nvec4 filtered(vec2 uv) { return texture(game, uv); }") + (hdr ? Hdr::GameShader(*hdr) : R"(
-void main() { color = vec4(pow(max(filtered(uv).rgb, 0.0), vec3(gamma)), 1.0); }
-)");
-    Gcn::Compiler compiler;
-    std::string error;
-    VkShaderModule modules[2]{};
-    const char* sources[2]{vertex, fragment.c_str()};
-    for (int k = 0; k < 2; ++k) {
-        const auto spirv = compiler.Spirv(sources[k], k ? shaderc_fragment_shader : shaderc_vertex_shader, error);
-        if (spirv.empty()) throw std::runtime_error("Presentation shader: " + error);
-        const VkShaderModuleCreateInfo info{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = spirv.size() * 4, .pCode = spirv.data()};
-        Check(vkCreateShaderModule(device, &info, nullptr, &modules[k]), "Create presentation shader");
-    }
     const VkFilter filter = VK_FILTER_LINEAR;
     const VkSamplerCreateInfo sampler_info{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = filter, .minFilter = filter,
         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -861,6 +887,8 @@ void main() { color = vec4(pow(max(filtered(uv).rgb, 0.0), vec3(gamma)), 1.0); }
     if (config.anti_aliasing == AntiAliasing::Faaa) faaa_pipeline = CreateCompute(faaa_spv, filter_layout);
     if (config.scaling_filter == ScalingFilter::Fsr1) {
         easu_pipeline = CreateCompute(easu_spv, filter_layout);
+        Gcn::Compiler compiler;
+        std::string error;
         const auto lh_spirv = compiler.Spirv(lanczos_h_compute, shaderc_compute_shader, error);
         if (lh_spirv.empty()) throw std::runtime_error("Presentation Lanczos-H shader: " + error);
         lanczos_h_pipeline = CreateCompute(lh_spirv, filter_layout);
@@ -875,6 +903,62 @@ void main() { color = vec4(pow(max(filtered(uv).rgb, 0.0), vec3(gamma)), 1.0); }
         Check(vkCreatePipelineLayout(device, &layout, nullptr, &cmaa_layout), "Create CMAA2 pipeline layout");
         const std::span<const u32> code[]{cmaa0_spv, cmaa1_spv, cmaa2_spv, cmaa3_spv};
         for (size_t pass = 0; pass < cmaa_pipelines.size(); ++pass) cmaa_pipelines[pass] = CreateCompute(code[pass], cmaa_layout);
+    }
+    if (!config.skip_intro) {
+        const VkQueryPoolCreateInfo query_info{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = u32(frames.size())};
+        Check(vkCreateQueryPool(device, &query_info, nullptr, &probe_queries), "Create splash frame queries");
+    }
+}
+
+// The pass: a full-screen triangle (no vertex buffers) and one texture read, built for the current swapchain format.
+void CreateOutputPipelines() {
+    static constexpr const char* vertex = R"(#version 450
+layout(location = 0) out vec2 uv;
+void main() {
+    uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+})";
+    static constexpr const char* lanczos = R"(
+float weight(float x) {
+    x = abs(x);
+    if (x < 0.00001) return 1.0;
+    if (x >= 2.0) return 0.0;
+    float p = 3.141592653589793 * x;
+    return sin(p) * sin(p * 0.5) / (p * p * 0.5);
+}
+vec4 filtered(vec2 uv) {
+    ivec2 size = textureSize(game, 0);
+    float ratio = max(fwidth(uv.y) * float(size.y), 1.0);
+    if (ratio <= 1.0001) return texture(game, uv);
+    float pos = uv.y * float(size.y) - 0.5;
+    int center = int(floor(pos));
+    int radius = int(ceil(2.0 * ratio));
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int y = -radius; y <= radius; ++y) {
+        float w = weight((float(center + y) - pos) / ratio);
+        float vy = (float(clamp(center + y, 0, size.y - 1)) + 0.5) / float(size.y);
+        sum += texture(game, vec2(uv.x, vy)) * w;
+        total += w;
+    }
+    return sum / total;
+})";
+    const std::string fragment = std::string(R"(#version 450
+layout(set = 0, binding = 0) uniform sampler2D game;
+layout(push_constant) uniform Output { float gamma; };
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;)") + (scaling == ScalingFilter::Fsr1 ? lanczos : "\nvec4 filtered(vec2 uv) { return texture(game, uv); }") + (hdr ? Hdr::GameShader(*hdr) : R"(
+void main() { color = vec4(pow(max(filtered(uv).rgb, 0.0), vec3(gamma)), 1.0); }
+)");
+    Gcn::Compiler compiler;
+    std::string error;
+    VkShaderModule modules[2]{};
+    const char* sources[2]{vertex, fragment.c_str()};
+    for (int k = 0; k < 2; ++k) {
+        const auto spirv = compiler.Spirv(sources[k], k ? shaderc_fragment_shader : shaderc_vertex_shader, error);
+        if (spirv.empty()) throw std::runtime_error("Presentation shader: " + error);
+        const VkShaderModuleCreateInfo info{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = spirv.size() * 4, .pCode = spirv.data()};
+        Check(vkCreateShaderModule(device, &info, nullptr, &modules[k]), "Create presentation shader");
     }
     const VkPipelineShaderStageCreateInfo stages[2]{
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, modules[0], "main", nullptr},
@@ -896,7 +980,7 @@ void main() { color = vec4(pow(max(filtered(uv).rgb, 0.0), vec3(gamma)), 1.0); }
         .pVertexInputState = &vertex_input, .pInputAssemblyState = &assembly, .pViewportState = &viewport, .pRasterizationState = &raster,
         .pMultisampleState = &multisample, .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = pipeline_layout};
     Check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "Create presentation pipeline");
-    if (!config.skip_intro) {
+    if (probe_queries) {
         // The probe writes its attachment, blended to what is there (source x 0 + destination x 1): a fragment shader that
         // writes nothing, with no depth attachment, may not run at all (Intel's Windows driver), and none of its fragments
         // is discarded or counted.
@@ -927,8 +1011,6 @@ void main() {
         const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &probe_info, nullptr, &probe_pipeline);
         vkDestroyShaderModule(device, fragment_module, nullptr);
         Check(result, "Create splash frame probe pipeline");
-        const VkQueryPoolCreateInfo query_info{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = u32(frames.size())};
-        Check(vkCreateQueryPool(device, &query_info, nullptr, &probe_queries), "Create splash frame queries");
     }
     for (auto module : modules) vkDestroyShaderModule(device, module, nullptr);
 }
@@ -971,6 +1053,7 @@ s64 TakeVblankCorrection() {
 }
 
 void UpdateDisplay() {
+    display_hdr.store(Hdr::DisplayEnabled(window), std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->UpdateDisplay(window);
 }
 
@@ -1004,30 +1087,10 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     reflex_requested = config.nvidia_reflex;
     if (reflex_requested && !vk.reflex) Log("NVIDIA Reflex unavailable; using normal presentation pacing");
     timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested), std::memory_order_release);
-    std::vector<VkSurfaceFormatKHR> formats;
-    VkResult format_result;
-    do {
-        u32 count{};
-        Check(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &count, nullptr), "Count surface formats");
-        formats.resize(count);
-        format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &count, formats.data());
-        Check(format_result, "Query surface formats");
-        formats.resize(count);
-    } while (format_result == VK_INCOMPLETE);
-    if (formats.empty()) throw std::runtime_error("The window surface has no formats");
+    const auto formats = SurfaceFormats();
     hdr = Hdr::Select(window, config, formats);
-    if (hdr) {
-        format = hdr->format;
-    } else {
-        const auto preferred = std::ranges::find_if(formats, [](const auto& f) {
-            return f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-        });
-        if (preferred != formats.end()) format = *preferred;
-        else {
-            const auto sdr = std::ranges::find(formats, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, &VkSurfaceFormatKHR::colorSpace);
-            format = sdr != formats.end() ? *sdr : formats.front();
-        }
-    }
+    display_hdr.store(hdr.has_value(), std::memory_order_relaxed);
+    format = hdr ? hdr->format : SdrFormat(formats);
     const VkPresentModeKHR wanted = config.vsync == VSync::Mailbox ? VK_PRESENT_MODE_MAILBOX_KHR
                                   : config.vsync == VSync::Off ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     u32 mode_count{};
@@ -1071,13 +1134,12 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     info.DescriptorPoolSize = 512; // one set per texture: the save list alone shows a thumbnail for every save
     info.MinImageCount = 2; info.ImageCount = 3;
     info.UseDynamicRendering = true;
-    auto& rendering = info.PipelineInfoMain.PipelineRenderingCreateInfo;
-    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendering.colorAttachmentCount = 1; rendering.pColorAttachmentFormats = &format.format;
+    info.PipelineInfoMain = DialogPipeline();
     if (hdr) info.CustomShaderFragCreateInfo = Hdr::OverlayShader(*hdr);
     info.CheckVkResultFn = [](VkResult result) { Check(result, "Dialog Vulkan operation"); };
     if (!ImGui_ImplVulkan_Init(&info)) throw std::runtime_error("Initialize dialog renderer");
-    CreatePass(config);
+    CreatePassResources(config);
+    CreateOutputPipelines();
     thread = std::jthread(Run);
 }
 } // namespace Gow3::Presenter

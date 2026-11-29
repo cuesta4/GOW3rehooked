@@ -44,10 +44,21 @@ vec3 pq_encode(vec3 nits) {
 )";
 }
 
+bool DisplayEnabled(SDL_Window* window) {
+    const auto properties = SDL_GetWindowProperties(window);
+    if (SDL_GetBooleanProperty(properties, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false)) return true;
+#ifdef _WIN32
+    // SDL can report zero headroom with Windows HDR on when SDR white reaches the display's peak.
+    const float white = SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.f);
+    return std::isfinite(white) && white > 1.f;
+#else
+    return false;
+#endif
+}
+
 std::optional<Output> Select(SDL_Window* window, const Config& config, std::span<const VkSurfaceFormatKHR> formats) {
     if (!config.hdr) return std::nullopt;
-    const auto properties = SDL_GetWindowProperties(window);
-    if (!SDL_GetBooleanProperty(properties, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false)) {
+    if (!DisplayEnabled(window)) {
         Log("HDR10 unavailable: the window's display has no active HDR output; using SDR");
         return std::nullopt;
     }
@@ -57,13 +68,17 @@ std::optional<Output> Select(SDL_Window* window, const Config& config, std::span
         });
         if (candidate == formats.end()) continue;
         Output hdr{*candidate, float(config.hdr_paper_white), float(config.hdr_peak)};
+#ifdef _WIN32
+        // Windows reports white in scRGB's 80-nit units. Wayland's ratio can use another reference.
         if (config.hdr_auto) {
+            const auto properties = SDL_GetWindowProperties(window);
             const auto reported = [](float x) { return std::isfinite(x) && x > 1.f ? double(x) : 1.0; };
             const double white = reported(SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.f)) * 80.0;
             const double headroom = reported(SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.f));
             if (white > 80.0 || headroom > 1.0) hdr.paper_white = float(std::round(std::clamp(white, 80.0, 500.0)));
             if (headroom > 1.0) hdr.peak = float(std::round(std::clamp(white * headroom, 400.0, 10000.0)));
         }
+#endif
         Log(std::format("HDR10 enabled: paper white {:.0f} nits, peak {:.0f} nits", hdr.paper_white, hdr.peak));
         return hdr;
     }

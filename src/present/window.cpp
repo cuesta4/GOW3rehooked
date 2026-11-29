@@ -512,7 +512,8 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         }
         const bool captured = ImGui::Core::ProcessEvent(event);
         if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
-        if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) Presenter::UpdateDisplay();
+        if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
+            event.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED) Presenter::UpdateDisplay();
         if (captured || (SaveImportUi::Active() && (event.type == SDL_EVENT_KEY_DOWN ||
                          event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))) continue;
         switch (event.type) {

@@ -1260,7 +1260,7 @@ bool ImGui_ImplVulkan_CreateDeviceObjects()
     return true;
 }
 
-void ImGui_ImplVulkan_CreateMainPipeline(const ImGui_ImplVulkan_PipelineInfo* pipeline_info_in)
+void ImGui_ImplVulkan_CreateMainPipeline(const ImGui_ImplVulkan_PipelineInfo* pipeline_info_in, const VkShaderModuleCreateInfo* fragment_shader)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
@@ -1268,6 +1268,13 @@ void ImGui_ImplVulkan_CreateMainPipeline(const ImGui_ImplVulkan_PipelineInfo* pi
     {
         vkDestroyPipeline(v->Device, bd->Pipeline, v->Allocator);
         bd->Pipeline = VK_NULL_HANDLE;
+    }
+    if (fragment_shader)
+    {
+        if (bd->ShaderModuleFrag)
+            vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator);
+        bd->ShaderModuleFrag = VK_NULL_HANDLE;
+        v->CustomShaderFragCreateInfo = *fragment_shader;
     }
     ImGui_ImplVulkan_PipelineInfo* pipeline_info = &v->PipelineInfoMain;
     if (pipeline_info != pipeline_info_in)

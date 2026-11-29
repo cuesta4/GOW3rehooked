@@ -5,6 +5,7 @@ struct SDL_Window;
 union SDL_Event;
 struct VkCommandBuffer_T;
 struct VkQueue_T;
+struct ImGui_ImplVulkan_PipelineInfo;
 namespace ImGui::Core {
 void Initialize(SDL_Window* window);
 void SetMouseCursorHidden(bool hidden);
@@ -12,6 +13,8 @@ bool ProcessEvent(const SDL_Event& event);
 void NewFrame();
 // Records the last UI frame into a dynamic rendering pass; `queue` is idled before textures are destroyed.
 void Render(VkCommandBuffer_T* cmd, VkQueue_T* queue);
+// The caller has idled the device before replacing the pipeline.
+void UseSdrPipeline(const ImGui_ImplVulkan_PipelineInfo& info);
 void AcquireGamepadInputCapture();
 void ReleaseGamepadInputCapture();
 bool IsGamepadInputCaptured();

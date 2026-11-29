@@ -18,6 +18,7 @@ struct Output {
     float peak;
 };
 
+bool DisplayEnabled(SDL_Window* window);
 std::optional<Output> Select(SDL_Window* window, const Config& config, std::span<const VkSurfaceFormatKHR> formats);
 std::string GameShader(const Output& hdr);
 VkShaderModuleCreateInfo OverlayShader(const Output& hdr);

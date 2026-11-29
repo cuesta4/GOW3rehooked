@@ -269,6 +269,12 @@ void NewFrame() {
     ui_capture = MustKeepDrawing() && (GetIO().NavActive || GetIO().WantCaptureMouse || GetIO().WantCaptureKeyboard);
     if (!MustKeepDrawing()) { GetIO().ClearInputKeys(); GetIO().ClearEventsQueue(); }
 }
+void UseSdrPipeline(const ImGui_ImplVulkan_PipelineInfo& info) {
+    std::scoped_lock lock(ui_mutex);
+    const VkShaderModuleCreateInfo default_shader{};
+    ImGui_ImplVulkan_CreateMainPipeline(&info, &default_shader);
+}
+
 void Render(VkCommandBuffer cmd, VkQueue queue) {
     if (!ui_visible && !retiring) return;
     std::scoped_lock lock(ui_mutex);

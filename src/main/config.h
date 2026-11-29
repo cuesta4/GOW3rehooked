@@ -87,7 +87,7 @@ struct Config {
     VSync vsync = VSync::Fifo;
     bool nvidia_reflex = false;
     bool hdr = false;
-    bool hdr_auto = true;                   // match the display's luminance when reported
+    bool hdr_auto = true;                   // use the luminance reported by Windows
     unsigned hdr_paper_white = 200;          // nits
     unsigned hdr_peak = 1000;                // nits
     AntiAliasing anti_aliasing = AntiAliasing::None;
