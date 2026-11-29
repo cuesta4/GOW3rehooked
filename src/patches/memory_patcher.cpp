@@ -180,8 +180,12 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
             value(0x1f0c77, 0x3fe38e39, aspect);
             value(0x1f0c7b, 0x3fe38e39, aspect + (resolution.aspect == AspectRatio::Standard));
         }
-        if (width_error > 9)
-            AddUltrawideProjection(eboot, patches, float(resolution.width * 9) / (resolution.height * 16));
+        if (width_error > 9) {
+            const float scale = float(resolution.width * 9) / (resolution.height * 16);
+            // Photo mode initializes its HUD camera width in code.
+            value(0x0c0339, 0x42000000, std::bit_cast<u32>(32.f * scale));
+            AddUltrawideProjection(eboot, patches, scale);
+        }
     }
     value(0x3cd918, 0x50000000, VideoArenaHighByte(config) << 24);
     if (config.msaa != 2) value(0x3cdcd0, 1, std::countr_zero(config.msaa));

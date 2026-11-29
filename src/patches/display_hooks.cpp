@@ -170,6 +170,27 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
                 patch(at, name, 0x9c, 0x43c80000, 400.f - hud_edge_offset);
             patch(0x2d45d98, "gouilogoag", 0x238, 0xc3c80000, -400.f - hud_edge_offset);
             patch(0x2d6febc, "menuItem9", 0x84, 0xc3c38c6a, -391.097f - hud_edge_offset); // the rows' root
+            patch(0x2d7d1ec, "menuItem9", 0x84, 0xc3c38c6a, -391.097f - hud_edge_offset); // challenge sets
+            // The submenus' headers (0x900 apart) and bodies follow, the same way.
+            constexpr std::string_view headers[]{"gouichosedifficultyheaderag", "gouioptionsheaderag", "gouitreasuresheaderag",
+                                                 "gouivideoheaderag", "gouicostumeselectheaderag", "gouichallengeheaderag",
+                                                 "gouichallengesetheaderag", "gouistatheaderag", "gouichalsetcompheaderag",
+                                                 "gouigamecompheaderag", "gouifreemodeheaderag", "gouicreatureeditheaderag"};
+            for (size_t i = 0; i < std::size(headers); ++i)
+                patch(0x2d46728 + i * 0x900, headers[i], 0x238, 0xc3c80000, -400.f - hud_edge_offset);
+            constexpr std::string_view arrows[]{"gouivideotoparrowag",   "gouivideobottomarrowag",  "gouichalsettoparrowag",
+                                                "gouichalsetbottomarrowag", "gouicostumetoparrowag", "gouicostumebottomarrowag"};
+            for (size_t i = 0; i < std::size(arrows); ++i) // the scroll arrows
+                patch(0x2db3ec8 + i * 0x900, arrows[i], 0x238, 0xc3c80000, -400.f - hud_edge_offset);
+            for (const auto& [at, name] : {std::pair<u64, std::string_view>{0x2d5f04c, "menuItem3"}, // difficulty
+                                           {0x2d6358c, "menuItem3"},                                  // treasures
+                                           {0x2d81d5c, "menuItem6"},                                  // challenges
+                                           {0x2d8367c, "menuItem17"},                                 // their description
+                                           {0x2d8664c, "menuItem17"},                                 // and stats
+                                           {0x2d95fdc, "menuItem19"},                                 // combat arena
+                                           {0x2d9c6ec, "menuItem8"},                                  // its character select
+                                           {0x2da1d6c, "costumeDescription4"}})
+                patch(at, name, 0x84, 0xc3c80000, -400.f - hud_edge_offset);
             patch(0x2db3168, "gofxalphaag", 0x208, 0x3f800000, aspect_scale);
             patch(0x2db3168, "gofxalphaag", 0x238, 0xc3c80000, -400.f * aspect_scale);
             // The logo's lights (positions, read once): left behind, they leave it dull.
@@ -280,6 +301,10 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
         const float x = std::bit_cast<float>(anchor.original);
         patch(anchor.offset, anchor.name, 0x9c, anchor.original, x + (x < 0.f ? -hud_edge_offset : hud_edge_offset));
     }
+    // The combo rating and its orb bonus, beside the hit counter: on the right, though their x is negative.
+    for (const auto& [at, name, x] : {std::tuple<u64, std::string_view, u32>{0x1974a98, "gohitbonus", 0xbe4ccccd},
+                                      {0x1971b38, "gohitbonusorb", 0xc04ccccd}})
+        patch(at, name, 0x9c, x, std::bit_cast<float>(x) + hud_edge_offset);
 }
 
 namespace Hooks {
