@@ -441,8 +441,9 @@ bool CreateSwapchain() {
             })) next_format = SdrFormat(formats);
     }
     {
+        // Only this queue uses the swapchain. vkDeviceWaitIdle would race the renderer's copy queues, which have their own locks.
         std::scoped_lock lock(Vulkan::QueueMutex());
-        Check(vkDeviceWaitIdle(device), "Idle device before recreating the swapchain");
+        Check(vkQueueWaitIdle(queue), "Idle queue before recreating the swapchain");
     }
     if (auto* t = timing.load(std::memory_order_acquire)) t->Detach();
     DestroySwapchainViews();
