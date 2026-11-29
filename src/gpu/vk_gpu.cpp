@@ -718,6 +718,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     waiting = false;
     read_prog = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
     const ShaderRef vs = Shader(Gcn::Stage::Vertex, (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], vs_mask, rect_vs, vs_table);
+    const bool probe_vs = prep.in.probe;
     const bool clear_vs = rect_vs && ClearVs(prep.in.code);
     const bool shadow_quad = vs && prim == 6 && op == 0x2D && b[0] == 4 && instances <= 1 && mask0 == VK_COLOR_COMPONENT_B_BIT &&
                              !stats.trace && !boom_on && ShadowQuad(prep.pkey, prep.in, vs_table);
@@ -835,10 +836,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         if (at != ~0ull) std::memcpy(TablePtr() + at, t.data(), n);
         return (u32)at;
     };
-    if (stats.trace && vertex_probe.buf) {  // the probe programs write it in every traced draw: the last one shared past the end
-        const u64 at = vertex_probe.addr + std::min<u64>(stat_count, kProbes - 1) * kVertexProbe;
+    if (probe_vs) {
+        const u64 at = vertex_probe.addr + u64(stat_count) * kVertexProbe;
         vs_table.push_back((u32)at), vs_table.push_back((u32)(at >> 32));
-    } else if (boom_on) {  // this draw's exploded-vertex record (the last one shared past the end)
+    } else if (!stats.trace && boom_on) {  // this draw's exploded-vertex record (the last one shared past the end)
         const u32 k = std::min(boom_next.fetch_add(1, std::memory_order_relaxed), kBoomDraws - 1);
         const u64 at = boom_buf.addr + ((u64)slot * kBoomDraws + k) * kBoomRec;
         vs_table.push_back((u32)at), vs_table.push_back((u32)(at >> 32));
@@ -1717,6 +1718,9 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     const u64 rb_total = r.stats.replay ? 0 : r.RecordReadback(bi);
     const bool rb_async = r.rbq && rb_total;
     if (r.prof) vkCmdWriteTimestamp2(r.primary, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, r.prof_pool, r.prof_base + 2);
+    if (r.stats.trace && r.vertex_probe.buf)
+        Impl::StageBarrier(r.primary, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     temp_ts(r.primary, 5), r.TempCheck(r.primary, 7, 0);
     vkEndCommandBuffer(r.primary);
     // What recording staged (the deferred spans, newly tracked pages) goes to VRAM on the copy engine too, before the tables.
@@ -1976,7 +1980,10 @@ void Renderer::Impl::BeginTraceProbes() {
         qi.queryType = VK_QUERY_TYPE_OCCLUSION, qi.pipelineStatistics = 0;
         vkCreateQueryPool(dev, &qi, nullptr, &q_occ);
         probe_buf = MakeBuffer(kProbes * kProbeBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-        vertex_probe = MakeBuffer(kProbes * kVertexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        VkPhysicalDeviceFeatures features{};
+        vkGetPhysicalDeviceFeatures(pd, &features);
+        if (features.vertexPipelineStoresAndAtomics)
+            vertex_probe = MakeBuffer(kProbes * kVertexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         // TEMP index probe: the record's address comes in the first two push constant dwords (VS user data in a guest program).
         index_probe = MakeBuffer(kProbes * kIndexProbe, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         std::string err;
@@ -2170,13 +2177,20 @@ void Renderer::Impl::CollectTraceProbes() {
                 }
             }
             if (!vertex_probe.ptr || p.stat_idx == ~0u) continue;
-            const float* vp = (const float*)(vertex_probe.ptr + (size_t)p.stat_idx * kVertexProbe);
-            const u32* vu = (const u32*)vp;
-            if (!vu[4]) continue;
-            l += std::format(" pos {:g} {:g} {:g} {:g} @{}", vp[0], vp[1], vp[2], vp[3], vu[5]);
-            if (vu[6]) l += std::format(" BOOM {} @{} ({:g} {:g} {:g} {:g})", vu[6], vu[7], vp[68], vp[69], vp[70], vp[71]);  // exploded vertices
-            if (static const char* want = DebugOption("GOW3_PROBE_DRAW"); want && std::strtoull(want, nullptr, 10) == p.line)
-                for (u32 k = 0; k < 64; ++k) l += std::format("{}v{}={:x}/{:g}", k % 8 ? " " : "\n  ", k, vu[8 + k], vp[8 + k]);
+            const auto& vertex = reinterpret_cast<const Gcn::VertexProbeRecord*>(vertex_probe.ptr)[p.stat_idx];
+            if (vertex.taken) {
+                const auto& pos = vertex.position;
+                l += std::format(" pos {:g} {:g} {:g} {:g} @{}", pos[0], pos[1], pos[2], pos[3], vertex.index);
+            }
+            if (vertex.bad_count) {
+                const auto& pos = vertex.bad_position;
+                l += std::format(" BOOM {} @{} ({:g} {:g} {:g} {:g})", vertex.bad_count, vertex.bad_index, pos[0], pos[1], pos[2], pos[3]);
+            }
+            if (static const char* want = DebugOption("GOW3_PROBE_DRAW"); vertex.taken && want && std::strtoull(want, nullptr, 10) == p.line)
+                for (u32 k = 0; k < 64; ++k) {
+                    const u32 bits = vertex.registers[k];
+                    l += std::format("{}v{}={:x}/{:g}", k % 8 ? " " : "\n  ", k, bits, std::bit_cast<float>(bits));
+                }
         }
         probes.clear();  // read once: the dump takes the lines after this Submit
         stat_count = 0;

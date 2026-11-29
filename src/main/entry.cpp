@@ -254,8 +254,12 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             const bool aot = !jit_once &&
                 (TakeScheduledAotBuild() || config.shader_mechanism == ShaderMechanism::Aot);
             if (config.shader_mechanism == ShaderMechanism::Jit) ResetAotCooldown();
-            Gpu::ShaderCache::Instance().Configure(app / PortDir::ShaderCache, aot ? Gpu::CacheKind::Aot : Gpu::CacheKind::Jit);
-            Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(config.msaa));
+            // GOW3_NO_SHADER_CACHE (debug.ps1 -GpuAv): no shader, binary, pipeline or recipe is read or stored, so every shader is
+            // made from its SPIR-V (all GPU-assisted validation can instrument).
+            if (!std::getenv("GOW3_NO_SHADER_CACHE")) {
+                Gpu::ShaderCache::Instance().Configure(app / PortDir::ShaderCache, aot ? Gpu::CacheKind::Aot : Gpu::CacheKind::Jit);
+                Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(config.msaa));
+            }
             Gpu::Aot::game_directory = game;
             Gpu::Aot::lazy = config.lazy_aot;
             Gpu::Aot::sample_log2 = std::countr_zero(config.msaa);

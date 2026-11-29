@@ -9,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <format>
 #include <map>
@@ -302,6 +303,41 @@ struct Gen : Ops {
             for (u32 k = 0; k < count; ++k) BoomLoad(k ? R(spv::OpIAdd, tU64, addr, CU64(4 * k)) : addr, out[k]);
     }
 
+    Id probe_owner;
+    Id ProbeAddress() {
+        const u32 at = res + u32(a.slots.size());
+        return U64(TableAt(at), TableAt(at + 1));
+    }
+    Id ProbeWord(Id record, u32 offset) {
+        return R(spv::OpConvertUToPtr, Ptr(spv::StorageClassPhysicalStorageBuffer, tU32), R(spv::OpIAdd, tU64, record, CU64(offset)));
+    }
+    void ProbeStore(Id record, u32 offset, Id value) {
+        b.Do(spv::OpStore, ProbeWord(record, offset), value, u32(spv::MemoryAccessAlignedMask), 4u);
+    }
+    Id ClaimProbe(Id record) {
+        return Eq(R(spv::OpAtomicCompareExchange, tU32, ProbeWord(record, offsetof(VertexProbeRecord, taken)), CU(1), CU(0), CU(0), CU(1), CU(0)), 0);
+    }
+    void ProbeRegisters(Id record) {
+        ProbeStore(record, offsetof(VertexProbeRecord, index), VertexIndex());
+        for (const auto& [reg, value] : vreg)
+            if (reg < 64) ProbeStore(record, offsetof(VertexProbeRecord, registers) + 4 * reg, LdU(value));
+    }
+    void ProbePosition(const Id* c) {
+        const Id record = ProbeAddress();
+        const bool at_export = in.probe_pc == ~0u;
+        const IfCtx sample = IfBegin(at_export ? ClaimProbe(record) : Ld(probe_owner, tBool));
+        if (at_export) ProbeRegisters(record);
+        for (u32 k = 0; k < 4; ++k) ProbeStore(record, offsetof(VertexProbeRecord, position) + 4 * k, Uf(c[k]));
+        IfEnd(sample);
+
+        const IfCtx bad = IfBegin(BadPosition(c));
+        const IfCtx first = IfBegin(Eq(R(spv::OpAtomicIAdd, tU32, ProbeWord(record, offsetof(VertexProbeRecord, bad_count)), CU(1), CU(0), CU(1)), 0));
+        ProbeStore(record, offsetof(VertexProbeRecord, bad_index), VertexIndex());
+        for (u32 k = 0; k < 4; ++k) ProbeStore(record, offsetof(VertexProbeRecord, bad_position) + 4 * k, Uf(c[k]));
+        IfEnd(first);
+        IfEnd(bad);
+    }
+
     // Exploded vertices (in.boom, VS; GOW3_BOOM): this invocation keeps its first kBoomLoads guest loads (pc, address / 4, value);
     // when the position has a NaN or Inf component or lies BoomClip() half-screens off the screen's centre in front of the camera, the
     // first such invocation of the draw writes them to the record at table dword res + slots (Impl::kBoomRec: count, index, loads,
@@ -326,14 +362,12 @@ struct Gen : Ops {
         IfEnd(room);
         Ops::St(boom_n, Add(n, CU(1)));
     }
-    void BoomExport(const Id* c) {
-        BoomInit();
+    Id BadPosition(const Id* c) {
         Id bad = CB(false);
         for (u32 k = 0; k < 4; ++k) bad = LOr(bad, Eq(And(Shr(Uf(c[k]), 23), 0xFFu), 0xFF));
         const Id reach = FMul(c[3], CF(float(BoomClip())));
-        bad = LOr(bad, LAnd(Bool(spv::OpFOrdGreaterThan, c[3], CF(0)),
-                            LOr(Bool(spv::OpFOrdGreaterThan, FAbs(c[0]), reach), Bool(spv::OpFOrdGreaterThan, FAbs(c[1]), reach))));
-        BoomRecord(c, bad, 0);
+        return LOr(bad, LAnd(Bool(spv::OpFOrdGreaterThan, c[3], CF(0)),
+                             LOr(Bool(spv::OpFOrdGreaterThan, FAbs(c[0]), reach), Bool(spv::OpFOrdGreaterThan, FAbs(c[1]), reach))));
     }
     void BoomParam(const Id* c, u32 param) {
         BoomInit();
@@ -1519,7 +1553,8 @@ void Gen::Exp(const Inst& i) {
         Id c[4];
         for (u32 k = 0; k < 4; ++k) c[k] = en >> k & 1 ? fv(k) : CF(k == 3 ? 1.f : 0.f);
         b.Do(spv::OpStore, PositionPtr(), R(spv::OpCompositeConstruct, tV4F, c[0], c[1], c[2], c[3]));
-        if (in.boom) BoomExport(c);
+        if (in.probe) ProbePosition(c);
+        if (in.boom) BoomInit(), BoomRecord(c, BadPosition(c), 0);
     } else if (tgt >= 32 && tgt < 64) {
         Id c[4];
         for (u32 k = 0; k < 4; ++k) c[k] = en >> k & 1 ? fv(k) : CF(0.f);
@@ -1722,6 +1757,13 @@ void Gen::OneInst(const Inst& i, bool last, bool loop) {
     } else if (!loop && full && i.enc == SOP1 && i.op == 4 && i.src[0] == 126 && i.dst < 104) {
         entry = i.dst;  // copy of the all-ones EXEC
     }
+    if (probe_owner && i.pc == in.probe_pc && b.Open()) {
+        const Id record = ProbeAddress();
+        const IfCtx sample = IfBegin(ClaimProbe(record));
+        Ops::St(probe_owner, CB(true));
+        ProbeRegisters(record);
+        IfEnd(sample);
+    }
 }
 
 // Structured control flow for [from, to): a backward branch closes a do-while from its target, a forward branch skips an
@@ -1849,7 +1891,8 @@ void Gen::BlendAlpha() {
 }
 
 bool Gen::Run(std::vector<u32>& words, u64& out_mask) {
-    b.Start();  // (in.probe, the vertex probe of the GLSL path, is not translated: such a program is the plain one; in.boom is)
+    b.Start();
+    if (in.probe && in.probe_pc != ~0u) probe_owner = Var(pFnB, CB(false));
     const auto& I = p.insts;
     for (size_t k = 0; k < I.size(); ++k) index[I[k].pc] = k;
 

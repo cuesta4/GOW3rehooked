@@ -1317,9 +1317,9 @@ struct Renderer::Impl {
         VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
     VkQueryPool q_stat = VK_NULL_HANDLE, q_occ = VK_NULL_HANDLE;
-    // Texels; per draw {vec4 gl_Position, taken, gl_VertexIndex, pad[2], v0..v63} of the first VS invocation
+    // Texels and per-draw vertex probe records
     // (GOW3_PROBE_DRAW=<draw> prints the registers of that draw).
-    static constexpr u32 kVertexProbe = 288;
+    static constexpr u32 kVertexProbe = sizeof(Gcn::VertexProbeRecord);
     Buffer probe_buf, vertex_probe, probe_scratch;
     std::vector<Buffer> probe_old_bufs;
     std::map<VkFormat, Tex> probe_img;     // 16x16 resolve images of multisampled targets

@@ -433,8 +433,9 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     p.dof_composite = stage == Gcn::Stage::Pixel && pm.orb_hash == kDofCompositeOrbHash;
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
     Gcn::Input& in = p.in;
-    in.stage = stage, in.code = code, in.fetch = fetch, in.rsrc1 = rsrc1, in.rsrc2 = rsrc2, in.probe = stats.trace && stage == Gcn::Stage::Vertex;
-    in.boom = boom_on && !in.probe && stage == Gcn::Stage::Vertex;
+    in.stage = stage, in.code = code, in.fetch = fetch, in.rsrc1 = rsrc1, in.rsrc2 = rsrc2;
+    in.probe = stage == Gcn::Stage::Vertex && stats.trace && vertex_probe.buf && probes.size() < kProbes && stat_count < kProbes;
+    in.boom = stage == Gcn::Stage::Vertex && boom_on && !stats.trace;
     in.rect = rect && stage == Gcn::Stage::Vertex;
     in.no_storage_read_nofmt = !caps.storage_image_read_without_format;
     in.no_float_controls = !caps.signed_zero_inf_nan_preserve;

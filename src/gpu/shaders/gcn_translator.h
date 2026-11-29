@@ -57,6 +57,12 @@ struct Const {
     bool buffer = false;
 };
 
+struct VertexProbeRecord {
+    float position[4];
+    std::uint32_t taken, index, bad_count, bad_index, registers[64];
+    float bad_position[4];
+};
+
 struct Input {
     Stage stage = Stage::Pixel;
     std::span<const std::uint32_t> code, fetch;  // program from its start; VS fetch shader
