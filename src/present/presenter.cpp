@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "present/presenter.h"
+#include "present/hdr.h"
 #include "present/presentation_timing.h"
 #include "present/splash.h"
 #include <SDL3/SDL.h>
@@ -37,6 +38,7 @@ SDL_Window* window;
 VkDevice device;
 VkQueue queue;
 VkSurfaceFormatKHR format;
+std::optional<Hdr::Output> hdr;
 VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
 VkSwapchainKHR swapchain{};
 VkFence fifo_available{};
@@ -667,6 +669,9 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     }
     vkCmdEndRendering(frame.cmd);
     const bool cap_screen = LiveFrame::Wanted(LiveFrame::kScreen);
+    const auto capture_screen = [&](u32 texel) {
+        LiveFrame::Screen(extent.width, extent.height, u32(format.format), texel, screen_stage.ptr, hdr ? &*hdr : nullptr);
+    };
     bool do_screen_copy = false;
     u32 screen_texel = 4;
     if (cap_screen) {
@@ -709,7 +714,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
             Check(vkQueueSubmit(queue, 1, &alone, frame.fence), "Submit screen capture");
         }
         vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
-        if (do_screen_copy) LiveFrame::Screen(extent.width, extent.height, u32(format.format), screen_texel, screen_stage.ptr);
+        if (do_screen_copy) capture_screen(screen_texel);
         return;
     }
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -724,7 +729,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, cinematic ? 0 : latch, Vulkan::QueueMutex());
     if (do_screen_copy && screen_stage.ptr) {
         vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
-        LiveFrame::Screen(extent.width, extent.height, u32(format.format), screen_texel, screen_stage.ptr);
+        capture_screen(screen_texel);
     }
     GpuThread::RecordPresent(t_start, t_acquired);
     if (presented == VK_SUBOPTIMAL_KHR || Remake(presented)) CreateSwapchain();
@@ -811,9 +816,9 @@ void main() {
 layout(set = 0, binding = 0) uniform sampler2D game;
 layout(push_constant) uniform Output { float gamma; };
 layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 color;)") + (config.scaling_filter == ScalingFilter::Fsr1 ? lanczos : "\nvec4 filtered(vec2 uv) { return texture(game, uv); }") + R"(
+layout(location = 0) out vec4 color;)") + (config.scaling_filter == ScalingFilter::Fsr1 ? lanczos : "\nvec4 filtered(vec2 uv) { return texture(game, uv); }") + (hdr ? Hdr::GameShader(*hdr) : R"(
 void main() { color = vec4(pow(max(filtered(uv).rgb, 0.0), vec3(gamma)), 1.0); }
-)";
+)");
     Gcn::Compiler compiler;
     std::string error;
     VkShaderModule modules[2]{};
@@ -999,13 +1004,30 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     reflex_requested = config.nvidia_reflex;
     if (reflex_requested && !vk.reflex) Log("NVIDIA Reflex unavailable; using normal presentation pacing");
     timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested), std::memory_order_release);
-    u32 format_count{};
-    vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &format_count, nullptr);
-    std::vector<VkSurfaceFormatKHR> formats(format_count);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &format_count, formats.data());
+    std::vector<VkSurfaceFormatKHR> formats;
+    VkResult format_result;
+    do {
+        u32 count{};
+        Check(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &count, nullptr), "Count surface formats");
+        formats.resize(count);
+        format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &count, formats.data());
+        Check(format_result, "Query surface formats");
+        formats.resize(count);
+    } while (format_result == VK_INCOMPLETE);
     if (formats.empty()) throw std::runtime_error("The window surface has no formats");
-    const auto preferred = std::ranges::find_if(formats, [](const auto& f) { return f.format == VK_FORMAT_B8G8R8A8_UNORM; });
-    format = preferred != formats.end() ? *preferred : formats[0];
+    hdr = Hdr::Select(window, config, formats);
+    if (hdr) {
+        format = hdr->format;
+    } else {
+        const auto preferred = std::ranges::find_if(formats, [](const auto& f) {
+            return f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        });
+        if (preferred != formats.end()) format = *preferred;
+        else {
+            const auto sdr = std::ranges::find(formats, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, &VkSurfaceFormatKHR::colorSpace);
+            format = sdr != formats.end() ? *sdr : formats.front();
+        }
+    }
     const VkPresentModeKHR wanted = config.vsync == VSync::Mailbox ? VK_PRESENT_MODE_MAILBOX_KHR
                                   : config.vsync == VSync::Off ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     u32 mode_count{};
@@ -1052,6 +1074,7 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     auto& rendering = info.PipelineInfoMain.PipelineRenderingCreateInfo;
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = 1; rendering.pColorAttachmentFormats = &format.format;
+    if (hdr) info.CustomShaderFragCreateInfo = Hdr::OverlayShader(*hdr);
     info.CheckVkResultFn = [](VkResult result) { Check(result, "Dialog Vulkan operation"); };
     if (!ImGui_ImplVulkan_Init(&info)) throw std::runtime_error("Initialize dialog renderer");
     CreatePass(config);

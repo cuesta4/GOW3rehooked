@@ -9,6 +9,8 @@ class Renderer;
 struct Stats;
 }
 
+namespace Gow3::Hdr { struct Output; }
+
 // The picture for tools/gowscope (exported as gow3_frame() / gow3_frame_request()): freeze the game on a frame, draw that
 // frame again traced (every draw's targets, shaders, textures, buffers, constants, PM4 address, and what it wrote inside a
 // probe rectangle), stop it after draw N, and write render targets, bound textures and the swapchain image as PNG files.
@@ -38,5 +40,5 @@ bool AutoStep(u32 n, u32 timeout_ms);
 void AutoThaw();
 // Presenter: current swapchain extent and letterboxed game area; the swapchain image just presented (kScreen).
 void Geometry(u32 w, u32 h, s32 ax, s32 ay, u32 aw, u32 ah);
-void Screen(u32 w, u32 h, u32 format, u32 texel, const u8* pixels);
+void Screen(u32 w, u32 h, u32 format, u32 texel, const u8* pixels, const Hdr::Output* hdr = nullptr);
 } // namespace Gow3::LiveFrame

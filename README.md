@@ -231,6 +231,10 @@ Defaults are in bold.
 | VRR | **Off**, On | For G-SYNC and FreeSync displays. The display runs at its highest refresh rate and follows the game, so drops below the selected FPS stay smooth. Full screen only. |
 | VSync | **FIFO**, Mailbox, Off | FIFO: no tearing, more input lag. Mailbox: no tearing, less lag, more GPU work. Off: least lag, may tear. |
 | NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in FPS and frame pacing. Requires a compatible NVIDIA GPU and driver. |
+| HDR10 | **Off**, On | Expands the game's SDR picture to HDR10. Applies on restart and uses SDR if the display or Vulkan surface lacks active HDR10 support. |
+
+HDR10 uses the display's reported brightness by default. In `config.cfg`, set `hdr_auto=false` to use
+`hdr_paper_white` (80–500 nits, default 200) and `hdr_peak` (400–10,000 nits, default 1000).
 
 ### Graphics
 

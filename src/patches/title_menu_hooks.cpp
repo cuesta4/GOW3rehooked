@@ -52,7 +52,7 @@ u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}
 bool continue_available{};
 UI::GameLanguage menu_language{};
 
-enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Msaa, Filtering, PostEffects, Scaler,
+enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, Msaa, Filtering, PostEffects, Scaler,
                     SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, OptionCount, Empty = OptionCount };
 struct Setting {
     std::string_view label;
@@ -74,14 +74,14 @@ constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS"
 Setting settings[OptionCount]{
     {"Aspect Ratio", AspectRatioNames, 0, 236}, {"Resolution", {}, 0, 201}, {"Frame Rate", frame_rates, 2, 206},
     {"Display Mode", display_modes, 1, 237},
-    {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260},
+    {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260}, {"HDR10", on_off, 0, 110},
     {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 319}, {"Post Effects", anti_aliasing, 0, 235},
     {"Scaler", scalers, 0, 116},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
 };
 constexpr Option pages[][kRows - 1]{
-    {Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Empty, Empty},
+    {Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, Empty},
     {Msaa, Filtering, PostEffects, Scaler, Empty, Empty, Empty, Empty, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
@@ -179,6 +179,7 @@ Config SelectedConfig() {
     config.vrr = settings[Vrr].index;
     config.vsync = VSync(settings[Vsync].index);
     config.nvidia_reflex = settings[Reflex].index;
+    config.hdr = settings[Hdr].index;
     config.msaa = MsaaLevels[settings[Msaa].index];
     config.anisotropy = AnisotropyLevels[settings[Filtering].index];
     config.anti_aliasing = AntiAliasing(settings[PostEffects].index);
@@ -205,6 +206,7 @@ void Configure(const Config& config) {
     settings[Vrr].index = config.vrr;
     settings[Vsync].index = u32(config.vsync);
     settings[Reflex].index = config.nvidia_reflex;
+    settings[Hdr].index = config.hdr;
     settings[Msaa].index = u32(std::ranges::find(MsaaLevels, config.msaa) - MsaaLevels.begin());
     settings[Filtering].index = u32(std::ranges::find(AnisotropyLevels, config.anisotropy) - AnisotropyLevels.begin());
     settings[PostEffects].index = u32(config.anti_aliasing);

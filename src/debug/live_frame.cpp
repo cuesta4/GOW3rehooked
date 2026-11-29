@@ -3,6 +3,7 @@
 #include "debug/debug.h"
 #include "gpu/vk_gpu.h"
 #include "main/host.h"
+#include "present/hdr.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -334,7 +335,7 @@ void Geometry(u32 w, u32 h, s32 ax, s32 ay, u32 aw, u32 ah) {
     info.area_h.store(ah, std::memory_order_relaxed);
 }
 
-void Screen(u32 w, u32 h, u32 format, u32 texel, const u8* pixels) {
+void Screen(u32 w, u32 h, u32 format, u32 texel, const u8* pixels, const Hdr::Output* hdr) {
     std::string dir_str;
     {
         std::scoped_lock lock(mtx);
@@ -363,7 +364,9 @@ void Screen(u32 w, u32 h, u32 format, u32 texel, const u8* pixels) {
             std::vector<u8> rgba(n * 4);
             // VkFormat values: R8G8B8A8_UNORM=37, R8G8B8A8_SRGB=43, B8G8R8A8_UNORM=44, B8G8R8A8_SRGB=50,
             // A2R10G10B10_UNORM_PACK32=58, A2B10G10R10_UNORM_PACK32=64, R16G16B16A16_SFLOAT=97.
-            if (texel == 4 && (format == 44 || format == 50)) {
+            if (hdr) {
+                Hdr::DecodeCapture(*hdr, pixels, rgba);
+            } else if (texel == 4 && (format == 44 || format == 50)) {
                 for (size_t i = 0; i < n; ++i) {
                     const u8* s = pixels + i * 4;
                     u8* d = rgba.data() + i * 4;

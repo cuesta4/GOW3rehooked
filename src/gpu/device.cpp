@@ -34,7 +34,7 @@ void Check(VkResult result, const char* what) {
 const Device& Get() { return context; }
 std::mutex& QueueMutex() { return queue_mutex; }
 
-void Initialize(SDL_Window* window) {
+void Initialize(SDL_Window* window, bool hdr) {
     u32 extension_count{};
     const auto* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!extensions) throw std::runtime_error(std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError());
@@ -61,13 +61,17 @@ void Initialize(SDL_Window* window) {
     const auto requested_shader_path = Gpu::RequestedShaderPath(&invalid_shader_path);
     if (!invalid_shader_path.empty())
         Log(std::format("Ignoring unrecognized GOW3_SHADER_PATH='{}' (expected auto, objects, gpl, or monolithic)", invalid_shader_path));
-#ifdef _WIN32
     auto has = [](std::span<const VkExtensionProperties> list, const char* name) {
         return std::ranges::any_of(list, [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
     };
     vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> instance_available(count);
     vkEnumerateInstanceExtensionProperties(nullptr, &count, instance_available.data());
+    constexpr auto colorspace = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+    if (hdr && has(instance_available, colorspace) && std::ranges::none_of(instance_extensions, [](const char* name) {
+        return std::strcmp(name, colorspace) == 0;
+    })) instance_extensions.push_back(colorspace);
+#ifdef _WIN32
     const bool caps2 = has(instance_available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);  // needed by full_screen_exclusive
     if (caps2) instance_extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 #endif

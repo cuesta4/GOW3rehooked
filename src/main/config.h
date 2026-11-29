@@ -86,6 +86,10 @@ struct Config {
     bool vrr = false;                       // full screen: the display at its highest refresh rate
     VSync vsync = VSync::Fifo;
     bool nvidia_reflex = false;
+    bool hdr = false;
+    bool hdr_auto = true;                   // match the display's luminance when reported
+    unsigned hdr_paper_white = 200;          // nits
+    unsigned hdr_peak = 1000;                // nits
     AntiAliasing anti_aliasing = AntiAliasing::None;
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;

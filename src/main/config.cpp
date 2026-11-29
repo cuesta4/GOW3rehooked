@@ -23,6 +23,14 @@ bool Boolean(std::string_view value, bool& out) {
     return true;
 }
 
+bool Nits(std::string_view value, unsigned min, unsigned max, unsigned& out) {
+    unsigned parsed{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (error != std::errc{} || end != value.data() + value.size() || parsed < min || parsed > max) return false;
+    out = parsed;
+    return true;
+}
+
 constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless", "fullscreen"};
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
 constexpr std::array<std::string_view, 3> AntiAliasingModes{"none", "cmaa2", "faaa"};
@@ -97,6 +105,14 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Boolean(value, ignored); // compatibility with older config files
         } else if (key == "nvidia_reflex") {
             valid = Boolean(value, config.nvidia_reflex);
+        } else if (key == "hdr") {
+            valid = Boolean(value, config.hdr);
+        } else if (key == "hdr_auto") {
+            valid = Boolean(value, config.hdr_auto);
+        } else if (key == "hdr_paper_white") {
+            valid = Nits(value, 80, 500, config.hdr_paper_white);
+        } else if (key == "hdr_peak") {
+            valid = Nits(value, 400, 10000, config.hdr_peak);
         } else if (key == "anti_aliasing") {
             valid = Choice(value, config.anti_aliasing, AntiAliasingModes);
         } else if (key == "scaling_filter") {
@@ -224,7 +240,9 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         {"resolution", std::string(Resolutions[config.resolution].name)}, {"fps", std::string(rate->name)},
         {"display_mode", std::string(DisplayModes[size_t(config.display_mode)])}, {"vrr", flag(config.vrr)},
         {"vsync", std::string(VSyncModes[size_t(config.vsync)])},
-        {"nvidia_reflex", flag(config.nvidia_reflex)}, {"msaa", std::to_string(config.msaa)}, {"anisotropy", std::to_string(config.anisotropy)},
+        {"nvidia_reflex", flag(config.nvidia_reflex)}, {"hdr", flag(config.hdr)}, {"hdr_auto", flag(config.hdr_auto)},
+        {"hdr_paper_white", std::to_string(config.hdr_paper_white)}, {"hdr_peak", std::to_string(config.hdr_peak)},
+        {"msaa", std::to_string(config.msaa)}, {"anisotropy", std::to_string(config.anisotropy)},
         {"anti_aliasing", std::string(AntiAliasingModes[size_t(config.anti_aliasing)])}, {"scaling_filter", std::string(ScalingFilters[size_t(config.scaling_filter)])},
         {"skip_intro", flag(config.skip_intro)},
         {"skip_videos", flag(config.skip_videos)}, {"cinematics_4k", flag(config.cinematics_4k)},
