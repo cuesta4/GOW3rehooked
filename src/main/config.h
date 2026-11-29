@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -47,6 +48,7 @@ inline constexpr auto Resolutions = std::to_array<Resolution>({
     {"1680x1050", 1680, 1050, AspectRatio::Tall},
     {"1920x1200", 1920, 1200, AspectRatio::Tall},
     {"2560x1600", 2560, 1600, AspectRatio::Tall},
+    {"2880x1800", 2880, 1800, AspectRatio::Tall},
     {"3840x2400", 3840, 2400, AspectRatio::Tall},
     {"5120x3200", 5120, 3200, AspectRatio::Tall},
     {"2560x1080", 2560, 1080, AspectRatio::Ultrawide},
@@ -56,8 +58,10 @@ inline constexpr auto Resolutions = std::to_array<Resolution>({
     {"3840x1080", 3840, 1080, AspectRatio::SuperUltrawide},
     {"5120x1440", 5120, 1440, AspectRatio::SuperUltrawide},
     {"7680x2160", 7680, 2160, AspectRatio::SuperUltrawide},
+    {"1024x768", 1024, 768, AspectRatio::Standard},
     {"1280x960", 1280, 960, AspectRatio::Standard},
     {"1440x1080", 1440, 1080, AspectRatio::Standard},
+    {"1600x1200", 1600, 1200, AspectRatio::Standard},
     {"1920x1440", 1920, 1440, AspectRatio::Standard},
     {"2048x1536", 2048, 1536, AspectRatio::Standard},
     {"2560x1920", 2560, 1920, AspectRatio::Standard},
@@ -67,7 +71,8 @@ inline constexpr auto Resolutions = std::to_array<Resolution>({
     {"1600x1280", 1600, 1280, AspectRatio::Classic},
     {"2560x2048", 2560, 2048, AspectRatio::Classic},
 });
-inline constexpr unsigned NativeResolution = 4;
+inline constexpr unsigned NativeResolution =
+    unsigned(std::ranges::find(Resolutions, std::string_view("1920x1080"), &Resolution::name) - Resolutions.begin());
 inline constexpr std::array<unsigned, 3> MsaaLevels{1, 2, 4};
 inline constexpr std::array<unsigned, 4> AnisotropyLevels{0, 4, 8, 16}; // 0 keeps the game's samplers
 struct FrameRate {

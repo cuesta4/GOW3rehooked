@@ -84,7 +84,7 @@ Setting settings[OptionCount]{
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
 };
 constexpr Option pages[][kRows - 1]{
-    {Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, Empty},
+    {Aspect, Resolution, DisplayModeOption, Hdr, Fps, Vrr, Vsync, Reflex, Empty},  // the picture, then its timing
     {Msaa, Filtering, PostEffects, Scaler, Empty, Empty, Empty, Empty, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
