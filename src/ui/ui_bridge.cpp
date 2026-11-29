@@ -105,6 +105,32 @@ static std::atomic<u32> captured;
 static std::atomic<bool> ui_capture;
 static std::atomic<bool> ui_visible;
 static std::mutex ui_mutex;
+// The UI is laid out in the game's area (its aspect, letterboxed in the window, as the presenter shows the game) and
+// moved there once drawn (ui_mutex held).
+static float game_aspect = 16.f / 9.f;
+static ImVec2 area_offset, window_size;
+static int offset_events_through = -1;
+static void FitGameArea() {
+    auto& io = GetIO();
+    window_size = io.DisplaySize;
+    const ImVec2 size = window_size.x > window_size.y * game_aspect ? ImVec2(std::round(window_size.y * game_aspect), window_size.y)
+                                                                    : ImVec2(window_size.x, std::round(window_size.x / game_aspect));
+    area_offset = ImFloor((window_size - size) * 0.5f);
+    io.DisplaySize = size;
+    for (auto& e : GImGui->InputEventsQueue)
+        if (e.Type == ImGuiInputEventType_MousePos && int(e.EventId) > offset_events_through && e.MousePos.PosX != -FLT_MAX)
+            e.MousePos.PosX -= area_offset.x, e.MousePos.PosY -= area_offset.y;
+    offset_events_through = int(GImGui->InputEventsNextEventId) - 1;
+}
+static void MoveToGameArea(ImDrawData* data) {
+    data->DisplaySize = window_size;
+    if (area_offset.x == 0.f && area_offset.y == 0.f) return;
+    const ImVec4 clip{area_offset.x, area_offset.y, area_offset.x, area_offset.y};
+    for (ImDrawList* list : data->CmdLists) {
+        for (ImDrawVert& v : list->VtxBuffer) v.pos += area_offset;
+        for (ImDrawCmd& cmd : list->CmdBuffer) cmd.ClipRect += clip;
+    }
+}
 void Layer::AddLayer(Layer* layer) {
     std::scoped_lock lock(layer_mutex);
     layer_changes.emplace_back(true, layer);
@@ -118,7 +144,8 @@ void Layer::RemoveLayer(Layer* layer) {
     SDL_PushEvent(&event);
 }
 namespace Core {
-void Initialize(SDL_Window* window) {
+void Initialize(SDL_Window* window, float aspect) {
+    game_aspect = aspect;
     CreateContext();
     auto& io = GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
@@ -260,10 +287,12 @@ void NewFrame() {
     std::scoped_lock lock(ui_mutex);
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
+    FitGameArea();
     UpdateTextures();
     ImGui::NewFrame();
     DrawLayers();
     ImGui::Render();
+    MoveToGameArea(GetDrawData());
     UpdateRetiring();
     ui_visible = GetDrawData()->CmdListsCount != 0;
     ui_capture = MustKeepDrawing() && (GetIO().NavActive || GetIO().WantCaptureMouse || GetIO().WantCaptureKeyboard);

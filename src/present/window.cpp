@@ -271,7 +271,7 @@ void Open(const Config& config, bool splash) {
     if (sets_mode) SetDisplayMode(config), SDL_ShowWindow(window);
     SetGameIcon();
     Vulkan::Initialize(window, config.hdr);
-    ImGui::Core::Initialize(window);
+    ImGui::Core::Initialize(window, float(resolution.width) / float(resolution.height));
     Presenter::Initialize(window, config);
     Splash::Show(!config.skip_intro, splash);
 }

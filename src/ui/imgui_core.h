@@ -7,7 +7,8 @@ struct VkCommandBuffer_T;
 struct VkQueue_T;
 struct ImGui_ImplVulkan_PipelineInfo;
 namespace ImGui::Core {
-void Initialize(SDL_Window* window);
+// `aspect`: the game's (width / height); the UI is laid out in that shape, letterboxed in the window like the game.
+void Initialize(SDL_Window* window, float aspect);
 void SetMouseCursorHidden(bool hidden);
 bool ProcessEvent(const SDL_Event& event);
 void NewFrame();
