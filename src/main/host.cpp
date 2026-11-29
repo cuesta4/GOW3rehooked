@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "main/host.h"
+#include "gpu/shaders/shader_cache.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -106,7 +108,7 @@ const std::filesystem::path& PortDirectory() {
 
 namespace {
 enum class LaunchPhase : std::uint32_t { Closed, Starting, Ready };
-constexpr std::uint32_t kSessionMagic = 0x534c3347, kSessionFormat = 1; // "G3LS"
+constexpr std::uint32_t kSessionMagic = 0x534c3347, kSessionFormat = 2; // "G3LS"
 constexpr std::uint32_t kForceAot = 1;
 constexpr auto kAotCooldown = std::chrono::minutes(10);
 struct LaunchSession {
@@ -114,6 +116,7 @@ struct LaunchSession {
     LaunchPhase phase = LaunchPhase::Closed;
     std::uint32_t flags = 0; // this field was zero in earlier records
     std::int64_t aot_time = 0; // UTC seconds; preserved across skipped launches
+    std::uint64_t aot_cache_version = 0; // format 1 did not record a cache version
 } session;
 std::mutex session_mutex;
 std::filesystem::path session_path;
@@ -152,10 +155,14 @@ bool BeginLaunchSession(const std::filesystem::path& port) {
     session_path = port / "launch.session";
     LaunchSession previous;
     std::ifstream in(session_path, std::ios::binary);
-    const bool valid = in.read(reinterpret_cast<char*>(&previous), sizeof(previous)) && in.peek() == std::char_traits<char>::eof() &&
-        previous.magic == kSessionMagic && previous.format == kSessionFormat && previous.phase <= LaunchPhase::Ready && previous.aot_time >= 0;
+    const bool valid = in.read(reinterpret_cast<char*>(&previous), offsetof(LaunchSession, aot_cache_version)) &&
+        previous.magic == kSessionMagic && previous.phase <= LaunchPhase::Ready && previous.aot_time >= 0 &&
+        (previous.format == 1 || (previous.format == kSessionFormat &&
+            in.read(reinterpret_cast<char*>(&previous.aot_cache_version), sizeof(previous.aot_cache_version)))) &&
+        in.peek() == std::char_traits<char>::eof();
     in.close();
     session = valid ? previous : LaunchSession{};
+    session.format = kSessionFormat;
     std::error_code error;
     if (session.phase == LaunchPhase::Starting || (!valid && std::filesystem::exists(port / "launch.flag", error))) return true;
     session.phase = LaunchPhase::Starting;
@@ -181,7 +188,7 @@ void EndLaunch() {
 bool AotBuildAllowed() {
     std::scoped_lock lock(session_mutex);
     const auto now = SessionTime();
-    return !session.aot_time || now < session.aot_time ||
+    return session.aot_cache_version != Gpu::kAotCacheVersion || !session.aot_time || now < session.aot_time ||
         now - session.aot_time >= std::chrono::duration_cast<std::chrono::seconds>(kAotCooldown).count();
 }
 
@@ -189,6 +196,7 @@ void BeginAotBuild() {
     std::scoped_lock lock(session_mutex);
     if (aot_building) return;
     aot_building = true;
+    session.aot_cache_version = Gpu::kAotCacheVersion;
     session.aot_time = SessionTime(); // a crash during compilation also trips the breaker
     SaveSession();
 }
