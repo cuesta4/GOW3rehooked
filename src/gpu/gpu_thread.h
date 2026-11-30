@@ -29,6 +29,8 @@ void SetSpareArenas(u64 half, u64 small);
 // ---- Display ----
 // The image the renderer drew at a display buffer's guest address; callable from any thread.
 bool DisplaySurface(u64 address, Gpu::Surface& out);
+// Every renderer queue idle, each under its own lock (0 when there is no renderer); a VkResult. Any thread.
+int WaitRendererIdle();
 
 // ---- Video frame state ----
 void TraceDecodedVideo(u64 address, u32 width, u32 height, u64 tag);

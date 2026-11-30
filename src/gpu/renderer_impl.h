@@ -1016,6 +1016,7 @@ struct Renderer::Impl {
     u32 copy_family = ~0u;
     VkCommandPool copy_pool = VK_NULL_HANDLE;
     VkQueue rbq = VK_NULL_HANDLE;
+    std::mutex rbq_lock;  // its submits and WaitQueuesIdle (presentation thread)
     VkCommandBuffer rb_cmd = VK_NULL_HANDLE;
     VkSemaphore rendered = VK_NULL_HANDLE;
     // One frame stays in flight while the next one records: its share of the per-frame resources (the members above, from

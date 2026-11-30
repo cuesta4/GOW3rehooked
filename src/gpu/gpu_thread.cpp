@@ -589,6 +589,11 @@ bool DisplaySurface(u64 address, Gpu::Surface& out) {
     return r && address && r->FindTarget(address, out);
 }
 
+int WaitRendererIdle() {
+    auto* r = live.load(std::memory_order_acquire);
+    return r ? int(r->WaitQueuesIdle()) : 0;
+}
+
 // ---- Video frame state ----
 void TraceDecodedVideo(u64 address, u32 width, u32 height, u64 tag) {
     for (auto& slot : VideoVersions::slots) {

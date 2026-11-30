@@ -173,6 +173,8 @@ public:
     void SetQueries(std::uint64_t lo, std::uint64_t hi);
     // The single-sampled color target at `base`; callable from any thread.
     bool FindTarget(std::uint64_t base, Surface& out);
+    // Each of its queues idle, one at a time under that queue's own lock; callable from any thread. The worst result.
+    VkResult WaitQueuesIdle();
 
     // ---- Frame submission and retirement ----
     // Runs one frame: segments in chain order, registers carried over from the previous frame.

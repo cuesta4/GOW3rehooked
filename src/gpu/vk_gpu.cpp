@@ -1371,6 +1371,20 @@ void Renderer::Impl::Retire() {
     }
 }
 
+VkResult Renderer::WaitQueuesIdle() {
+    Impl& r = *d;
+    VkResult worst = VK_SUCCESS;
+    const auto idle = [&](VkQueue q, std::mutex& lock) {
+        if (!q) return;
+        std::scoped_lock guard(lock);
+        if (const VkResult result = vkQueueWaitIdle(q); result < worst) worst = result;
+    };
+    idle(r.queue, *r.queue_lock);
+    if (r.xfer != r.queue) idle(r.xfer, *r.xfer_lock);
+    idle(r.rbq, r.rbq_lock);
+    return worst;
+}
+
 bool Renderer::Retired() {
     if (d->flight.busy) {
         const VkResult status = vkGetFenceStatus(d->dev, d->flight.fence);
@@ -1843,6 +1857,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (rb_async) {
         const VkPipelineStageFlags rb_wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         const VkSubmitInfo ri{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &r.rendered, &rb_wait_stage, 1, &r.rb_cmd};
+        std::scoped_lock lock(r.rbq_lock);
         temp_call = "readback submit", r.TempLost("readback submit", vkQueueSubmit(r.rbq, 1, &ri, r.fence)), temp_call = nullptr;
         if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
