@@ -1,0 +1,76 @@
+name: Defender scan
+# Scans release ZIPs (and optionally a windows.yml run's artifacts) with Microsoft Defender's cloud protection on, the
+# way a user's PC sees a download: Mark of the Web, default cloud settings, real-time protection on.
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: Release tags to scan (space separated)
+        default: v0.2.7-alpha v0.3.1-alpha
+      run_id:
+        description: windows.yml run whose artifacts to scan (optional)
+        default: ''
+
+jobs:
+  scan:
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAGS: ${{ inputs.tags }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Configure Defender like a home PC
+        shell: pwsh
+        run: |
+          Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples -CloudBlockLevel Default `
+            -CloudExtendedTimeout 50 -DisableRealtimeMonitoring $false -DisableArchiveScanning $false `
+            -DisableBlockAtFirstSeen $false -DisableIOAVProtection $false
+          Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Out-Host
+          Get-MpComputerStatus | Format-List AMRunningMode, AMProductVersion, AntivirusSignatureVersion, RealTimeProtectionEnabled, IoavProtectionEnabled, IsTamperProtected
+          Get-MpPreference | Format-List MAPSReporting, SubmitSamplesConsent, CloudBlockLevel, DisableBlockAtFirstSeen, ExclusionPath
+
+      - name: Fetch samples
+        shell: pwsh
+        run: |
+          $root = 'C:\scan'; New-Item -ItemType Directory -Force $root | Out-Null
+          foreach ($tag in $env:TAGS -split '\s+' | Where-Object { $_ }) {
+            gh release download $tag -R $env:GITHUB_REPOSITORY -p 'GOW3rehooked-Windows-x86_64*.zip' -D "C:\dl\$tag"
+          }
+          if ($env:RUN_ID) { gh run download $env:RUN_ID -R $env:GITHUB_REPOSITORY -p '*Windows*' -D 'C:\dl\run' }
+          Get-ChildItem C:\dl -Recurse -File | Format-Table FullName, Length
+
+      - name: Scan as downloads
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          $motw = "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`n"
+          $eicar = 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+          New-Item -ItemType Directory -Force C:\scan\eicar | Out-Null
+          Set-Content C:\scan\eicar\eicar.com $eicar -NoNewline -ErrorAction SilentlyContinue
+          $results = @()
+          foreach ($zip in Get-ChildItem C:\dl -Recurse -Filter *.zip) {
+            $name = ($zip.FullName.Substring(6) -replace '[\\/]', '_')
+            $dir = "C:\scan\$name"; New-Item -ItemType Directory -Force $dir | Out-Null
+            # Written to disk the way a browser does (real-time scan on write), then tagged as an internet download.
+            Copy-Item $zip.FullName "$dir\$($zip.Name)"
+            Set-Content "$dir\$($zip.Name)" -Stream Zone.Identifier $motw
+            Expand-Archive "$dir\$($zip.Name)" "$dir\x" -Force -ErrorAction SilentlyContinue
+            Get-ChildItem "$dir\x" -Recurse -File | ForEach-Object { Set-Content $_.FullName -Stream Zone.Identifier $motw -ErrorAction SilentlyContinue }
+            Start-Sleep 20
+            foreach ($f in @(Get-Item "$dir\$($zip.Name)" -ErrorAction SilentlyContinue) + @(Get-ChildItem "$dir\x" -Recurse -Include *.exe, *.cmd -ErrorAction SilentlyContinue)) {
+              $out = & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation 2>&1 | Out-String
+              $results += [pscustomobject]@{ File = $f.FullName.Substring(8); Exit = $LASTEXITCODE; Exists = (Test-Path $f.FullName); Sha256 = (Get-FileHash $f.FullName -ErrorAction SilentlyContinue).Hash }
+              if ($LASTEXITCODE -ne 0) { $out | Out-Host }
+            }
+          }
+          Start-Sleep 20
+          "== Results (Exit 2 = threat found; Exists False = removed by real-time protection)"
+          $results | Format-Table -AutoSize | Out-String -Width 400
+          "== EICAR sanity check (should be detected): exists=$(Test-Path C:\scan\eicar\eicar.com)"
+          "== Detections"
+          Get-MpThreatDetection | Format-List InitialDetectionTime, ThreatID, Resources, ActionSuccess, DetectionSourceTypeID
+          Get-MpThreat | Format-List ThreatName, ThreatID, SeverityID
