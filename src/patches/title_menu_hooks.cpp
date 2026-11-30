@@ -24,7 +24,7 @@ namespace {
 namespace TitleMenu {
 constexpr u32 kQuitTarget = 0xffffff00, kBackTarget = 0xfffffe00, kPageNextTarget = 0xfffffd00, kOpenTabTarget = 0xfffffc00, kSettingTarget = 0xfffe0000,
               kMoveTarget = 0xfffd0000, kFirstItemTarget = 0xfffffb00, kBeforeNewGameTarget = 0xfffffa00, kContinueTarget = 0xfffff900,
-              kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700;
+              kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700, kRestartClosedTarget = 0xfffff600;
 constexpr u32 kMainShellSize = 0xc1e0, kRows = 10, kRowSize = 192, kLabelSize = 96;
 constexpr u32 kResidentSize = 0x132fe, kBrightnessState = 0x193c;
 constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLoadState = 0x148, kTreasuresState = 0x1c8;
@@ -38,6 +38,8 @@ constexpr u32 kMainItemSize = 0x34, kRehookedState = kMainShellSize - 4,
 // Quit Game asks with the pause's Yes/No dialog (FailSafeDisplay in the resident script) in a mode of its own; the title
 // waits in a child of Quit until the dialog's close broadcast.
 constexpr u32 kQuitConfirmState = kFirstRow + 0x44 * kRows + 8, kQuitConfirmSize = 0x38, kTitleQuitMode = 5;
+// Leaving Rehooked with changes that restart the game asks first, with the same dialog in the same mode: its enter opens it.
+constexpr u32 kRestartConfirmState = kQuitConfirmState + kQuitConfirmSize, kRestartConfirmSize = 0x3c;
 enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow, RehookedRow, QuitRow, kMainRows };
 constexpr const char* kMainLabels[kMainRows] = {
     "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "[msg_A[4012]]",
@@ -64,6 +66,10 @@ std::vector<u8> patched;
 std::vector<u8> patched_options;
 u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{};
 u32 vibration_label_at{}, vibration_frame_at{}, vibration_refresh_state{};
+constexpr u32 kResidentCodeBase = 0x1de4, kDialogTextAt = kResidentCodeBase + 0x93a7; // FailSafeDisplay's push.str
+constexpr u16 kDialogMessage = 0xe14d; // [msg[FailSafeDisplay:failSafeMsgNum]]
+constexpr char kRestartQuestion[] = "Changing settings restarts the game. Proceed?";
+u32 restart_label_at{}, restart_return_row{};
 bool continue_available{};
 UI::GameLanguage menu_language{};
 
@@ -92,9 +98,9 @@ Setting settings[OptionCount]{
     {"Aspect Ratio", AspectRatioNames, 0, 236}, {"Resolution", {}, 0, 201}, {"Frame Rate", frame_rates, 2, 206},
     {"Display Mode", display_modes, 1, 237},
     {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260}, {"HDR10", on_off, 0, 110},
-    {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 319}, {"Post Effects", anti_aliasing, 0, 235},
+    {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 307}, {"Post Effects", anti_aliasing, 0, 228},
     {"Scaler", scalers, 0, 116},
-    {"Motion Blur", on_off, 1, 251}, {"Depth of Field", on_off, 1, 302}, {"Bloom", on_off, 1, 142},
+    {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
 };
@@ -134,7 +140,7 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 305},
+        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);
@@ -289,6 +295,7 @@ void RefreshLanguage() {
     if (!patched_options.empty()) {
         WriteOptionsLabels(patched_options.data() + options_label_at);
         WriteText(patched_options.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
+        WriteText(patched_options.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
     }
 }
 
@@ -335,7 +342,7 @@ std::vector<u8> Build(const u8* blob) {
                     std::array<u8, 3>{0x17, 0, kLoadClosedEnd - kLoadClosedJump - 3}.begin()))
         return {};
     // State offsets are relative to blob + 4. The last settings row has an extra handler.
-    constexpr u32 records_end = kQuitConfirmState + 4 + kQuitConfirmSize;
+    constexpr u32 records_end = kRestartConfirmState + 4 + kRestartConfirmSize;
     std::vector<u8> out(blob, blob + kMainShellSize);
     out.resize(records_end);
     const auto string = [&](const std::string& s) {
@@ -410,22 +417,28 @@ std::vector<u8> Build(const u8* blob) {
     // X on Quit: open the dialog (event 0x4b to every script: open, mode) and wait for its answer. Its items sit in front of the
     // title camera's near plane: push the pause camera as EnterPause does (native 0x67), popped (0x68) when it closes.
     // The music volume (ctx0[0xb4], the Audio slider's) waits in the last VM global while the dialog is open.
-    const u32 ask_quit = block(Code().Call(here(), 0x1ab).Str(pause_cam).Native(0x67).Pop()
-                                   .Raw({0x03, 0x00, 0xb4, 0x07, 0xf0, 0xff, 0x43}).Float(0).Raw({0x07, 0x00, 0xb4, 0x43})
-                                   .Str(empty).Int(0x4b).Int(1).Int(kTitleQuitMode).Int(4).Native(0x5e).Pop()
-                                   .Goto(kQuitConfirmState).End());
-    {
+    const auto ask = [&](u32 then) {
+        Code c;
+        c.Call(here(), 0x1ab).Str(pause_cam).Native(0x67).Pop()
+            .Raw({0x03, 0x00, 0xb4, 0x07, 0xf0, 0xff, 0x43}).Float(0).Raw({0x07, 0x00, 0xb4, 0x43})
+            .Str(empty).Int(0x4b).Int(1).Int(kTitleQuitMode).Int(4).Native(0x5e).Pop();
+        return block((then ? c.Goto(then) : c).End());
+    };
+    const u32 ask_quit = ask(kQuitConfirmState);
+    for (const auto& [state, parent, enter, after] : {std::tuple{kQuitConfirmState, kQuitState, 0u, kQuitState},
+                                                     std::tuple{kRestartConfirmState, kSettingsState, ask(0), kRestartClosedTarget}}) {
         const u32 swallow = block(Code().End());
         // 0x4b with 0 first (native 0x47 reads the event's arguments) is the dialog closing.
         const u32 closed = block(Code().Int(0).Native(0x47).Int(0).Raw({0x3f, 0x17, 0, 24})
                                      .Str(pause_cam).Int(1).Native(0x68).Pop().Raw({0x03, 0xf0, 0xff, 0x07, 0x00, 0xb4, 0x43})
-                                     .Goto(kQuitState).End());
+                                     .Goto(after).End());
         std::vector<u32> entries;
+        if (enter) entries.push_back(0x01000000 | enter);
         handler(entries, swallow, up);
         handler(entries, swallow, down);
         handler(entries, swallow, {0xe9, 0xeb});
         handler(entries, closed, {0x4b});
-        record(kQuitConfirmState, kQuitState, entries);
+        record(state, parent, entries);
     }
     struct Item { u32 row, state, up, down, select; };
     for (const Item& item : {Item{RehookedRow, kRehookedState, kTreasuresState, kQuitState, kSettingsState},
@@ -518,7 +531,7 @@ bool IsResident(const u8* blob) {
 
 // R_UI.WAD's SMI_R_UI. Both the title and the in-game pause enter PauseOptions.
 std::vector<u8> BuildPauseOptions(const u8* blob) {
-    constexpr u32 code_base = 0x1de4, symbols = 0x11028;
+    constexpr u32 code_base = kResidentCodeBase, symbols = 0x11028;
     constexpr u32 options = 0x1424, controls = 0x1448, game_settings = 0x147c, audio = 0x14b0, display = 0x14e4;
     // PauseControls: Controller Display, Free Camera and Flight Control; its slot 4 text, the first's Up and the last's Down.
     constexpr u32 controls_page = 0x1518, controller_display = 0x1534, flight_control = 0x15a8;
@@ -530,7 +543,7 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     constexpr u32 options_exit = 0xa396;
     constexpr u32 pause_text = 0xd52f, select_sound = 0xd688, nav_sound = 0x2a, row_size = 0x34;
     constexpr u32 label_ref = symbols + 1 - code_base;
-    constexpr u32 label_bytes = (1 + (std::size(kOptionsShortcuts) + 1) * kLabelSize + 3) & ~3u;
+    constexpr u32 label_bytes = (1 + (std::size(kOptionsShortcuts) + 2) * kLabelSize + 3) & ~3u;  // shortcuts, Vibration, restart
     constexpr u32 empty = 0xc959, game_settings_text = 0xe568, audio_text = 0xe781, display_text = 0xe805;
     constexpr auto select_clip = [](u32 row) { return 0xee76 + row * 0x10; };
     // PauseOptions uses this flag on Back to choose between PauseMain and the title.
@@ -568,6 +581,9 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     WriteOptionsLabels(out.data() + options_label_at);
     vibration_label_at = options_label_at + std::size(kOptionsShortcuts) * kLabelSize;
     WriteText(out.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
+    restart_label_at = vibration_label_at + kLabelSize;
+    WriteText(out.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
+    if ((Be32(blob + kDialogTextAt) >> 8) != (0x160000u | kDialogMessage)) return {};
     out.insert(out.end(), blob + symbols, blob + 4 + kResidentSize);
     out.resize((out.size() + 3) & ~3u);
     const u32 first_shortcut = u32(out.size()) - 4;
@@ -759,17 +775,32 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         Splash::Reveal();
         return;
     }
+    // The Yes/No dialog shows the restart question while one is pending, its own message otherwise.
+    const auto set_dialog_message = [](u32 literal) {
+        patched_options[kDialogTextAt + 1] = u8(literal >> 8);
+        patched_options[kDialogTextAt + 2] = u8(literal);
+    };
     if (state == kBackTarget) {
         bool changed = false;
         for (u32 i = 0; i < OptionCount; ++i) changed |= settings[i].index != initial_indices[i];
-        if (changed) {
-            if (!Window::RequestSettingsRestart(SelectedConfig())) Log("Cannot request settings restart");
-        } else {
-            page = 0;
-            WriteRows();
-            RefreshContinue(script, false);
-            original_goto(script, kMainState);
+        if (changed && !patched_options.empty()) {
+            const auto depth = *reinterpret_cast<const u8*>(script + 0xb0);
+            const auto* stack = reinterpret_cast<const u32*>(script + 0x70);
+            restart_return_row = depth < 16 ? stack[depth] : kFirstRow;
+            set_dialog_message(restart_label_at - kResidentCodeBase);
+            original_goto(script, kRestartConfirmState);
+            return;
         }
+        if (changed) {
+            Config active = initial_config;
+            Extras::WriteToConfig(active);
+            Configure(active);
+            Log("Settings requiring a restart discarded: confirmation dialog unavailable");
+        }
+        page = 0;
+        WriteRows();
+        RefreshContinue(script, false);
+        original_goto(script, kMainState);
         return;
     }
     if (options_script && state >= kOpenTabTarget && state < kOpenTabTarget + 2 * std::size(kOptionsShortcuts)) {
@@ -788,6 +819,17 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             original_goto(script, vibration_refresh_state);
             Extras::Save();
         }
+        return;
+    }
+    if (title_script && state == kRestartClosedTarget && restart_return_row) {
+        set_dialog_message(kDialogMessage);
+        const u32 row = restart_return_row;
+        restart_return_row = 0;
+        original_goto(script, row);
+        return;
+    }
+    if (options_script && state == kQuitTarget && restart_return_row) {
+        if (!Window::RequestSettingsRestart(SelectedConfig())) Log("Cannot request settings restart");
         return;
     }
     if (state == kQuitTarget) {
