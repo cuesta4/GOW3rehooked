@@ -32,6 +32,9 @@ jobs:
           & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Out-Host
           Get-MpComputerStatus | Format-List AMRunningMode, AMProductVersion, AntivirusSignatureVersion, RealTimeProtectionEnabled, IoavProtectionEnabled, IsTamperProtected
           Get-MpPreference | Format-List MAPSReporting, SubmitSamplesConsent, CloudBlockLevel, DisableBlockAtFirstSeen, ExclusionPath
+          # Cloud (!ml) verdicts need a working MAPS connection; fail loudly when the runner cannot reach it.
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ValidateMapsConnection | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "MAPS connection failed ($LASTEXITCODE): cloud verdicts unavailable" }
 
       - name: Fetch samples
         shell: pwsh
@@ -61,7 +64,7 @@ jobs:
             Expand-Archive "$dir\$($zip.Name)" "$dir\x" -Force -ErrorAction SilentlyContinue
             Get-ChildItem "$dir\x" -Recurse -File | ForEach-Object { Set-Content $_.FullName -Stream Zone.Identifier $motw -ErrorAction SilentlyContinue }
             Start-Sleep 20
-            foreach ($f in @(Get-Item "$dir\$($zip.Name)" -ErrorAction SilentlyContinue) + @(Get-ChildItem "$dir\x" -Recurse -Include *.exe, *.cmd -ErrorAction SilentlyContinue)) {
+            foreach ($f in @(Get-Item "$dir\$($zip.Name)" -ErrorAction SilentlyContinue) + @(Get-ChildItem "$dir\x" -Recurse -Include *.exe, *.dll, *.cmd -ErrorAction SilentlyContinue)) {
               $out = & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation 2>&1 | Out-String
               $results += [pscustomobject]@{ File = $f.FullName.Substring(8); Exit = $LASTEXITCODE; Exists = (Test-Path $f.FullName); Sha256 = (Get-FileHash $f.FullName -ErrorAction SilentlyContinue).Hash }
               if ($LASTEXITCODE -ne 0) { $out | Out-Host }
