@@ -60,6 +60,8 @@ s64 flip_time{};
 std::atomic<PresentationTiming*> timing{};
 u64 present_id{};
 bool reflex_requested{};
+// Exclusive full screen state; always false off Windows.
+bool exclusive_mode{}, exclusive_held{}, exclusive_lost{};
 #ifdef _WIN32
 // Borderless and Exclusive display modes (VK_EXT_full_screen_exclusive, application controlled): exclusive access is held while
 // the window has the input focus and released when it loses it, so Alt+Tab and overlay windows get the composed desktop back
@@ -67,7 +69,7 @@ bool reflex_requested{};
 // otherwise makes a full-screen window exclusive by itself).
 // Lost (taken away by the driver, e.g. on Alt+Tab): NVIDIA then fails every acquire with it until it is taken again, so no
 // frames are drawn meanwhile. Refused: composed for the rest of the run (retrying it left the screen black).
-bool exclusive_mode{}, exclusive_held{}, exclusive_lost{}, exclusive_remade{};
+bool exclusive_remade{};
 PFN_vkAcquireFullScreenExclusiveModeEXT acquire_exclusive;
 PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive;
 #endif
