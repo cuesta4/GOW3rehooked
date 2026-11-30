@@ -336,7 +336,7 @@ private:
     void BeginList(const char* id, const Layout& L);
     void EndList();
     float BeginRow(int id, float height, ImRect& bb, bool activate_on_first_click = false);
-    void Heading(const char* text, ImFont* font, bool spaced, const char* badge = nullptr);
+    ImRect Heading(const char* text, ImFont* font, bool spaced, const char* badge = nullptr);
     void ControlRow(int index, ImFont* font);
     Act PromptStyleRow(ImFont* font);
     void DodgeToggleRow(ImFont* font);
@@ -532,8 +532,8 @@ float Screen::BeginRow(int id, float height, ImRect& bb, bool activate_on_first_
     return amount;
 }
 
-// The title of a group of rows, outside their cards; every group after the first has room above to set it apart.
-void Screen::Heading(const char* text, ImFont* font, bool spaced, const char* badge) {
+// Draws the group title and returns the heading's text area across the row.
+ImRect Screen::Heading(const char* text, ImFont* font, bool spaced, const char* badge) {
     const ImVec2 pos = GetCurrentWindow()->DC.CursorPos;
     const float width = GetContentRegionAvail().x - 16.0f * S, size = 19.0f * S, top = spaced ? 41.0f * S : 10.0f * S;
     ItemSize(ImVec2{width, top + size * 1.25f + 1.0f * S});
@@ -545,6 +545,7 @@ void Screen::Heading(const char* text, ImFont* font, bool spaced, const char* ba
         draw->AddText(font, badge_size, {pos.x + width - 8.0f * S - ext.x, pos.y + top + size * 1.25f - ext.y - 2.0f * S},
                       Theme::GoldMuted, badge);
     }
+    return {{pos.x, pos.y + top}, {pos.x + width, pos.y + top + size}};
 }
 
 // A row's card, which the focus t grows, from the row's left to `right`, with the name centered in it.
@@ -842,21 +843,20 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     const auto act = PromptStyleRow(font);
     DodgeToggleRow(font);
     { // the titles of the two columns, over their boxes
-        const ImVec2 pos = GetCurrentWindow()->DC.CursorPos;
-        const float width = GetContentRegionAvail().x - 16.0f * S, size = 18.0f * S;
-        ItemSize(ImVec2{width, size * 1.25f + 6.0f * S});
-        const Columns c = ColumnsOf(ImRect{pos, pos + ImVec2{width, 0.0f}});
+        const ImRect heading = Heading(Tr(actions[first_binding].section), font, true);
+        const Columns c = ColumnsOf(heading);
+        const float size = heading.GetHeight();
         auto* draw = GetWindowDrawList();
         const struct { const char* name; float min, max; } columns[]{{Tr("Gamepad"), c.pad_min, c.pad_max}, {Tr("Mouse & keys"), c.key_min, c.key_max}};
         for (const auto& column : columns) {
             const float text_width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, column.name).x;
             const float fit = std::min(1.0f, (column.max - column.min - 4.0f * S) / text_width);
-            draw->AddText(font, size * fit, {(column.min + column.max - text_width * fit) * 0.5f, pos.y},
+            draw->AddText(font, size * fit, {(column.min + column.max - text_width * fit) * 0.5f, heading.Min.y},
                           Theme::GoldBronze, column.name);
         }
     }
     for (int i = first_binding; i < action_count; ++i) {
-        if (actions[i].section) Heading(Tr(actions[i].section), font, true);
+        if (i != first_binding && actions[i].section) Heading(Tr(actions[i].section), font, true);
         if (ControlVisible(i)) ControlRow(i, font);
     }
     EndList();
