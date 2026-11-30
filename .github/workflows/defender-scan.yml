@@ -59,7 +59,8 @@ jobs:
             $name = ($zip.FullName.Substring(6) -replace '[\\/]', '_')
             $dir = "C:\scan\$name"; New-Item -ItemType Directory -Force $dir | Out-Null
             # Written to disk the way a browser does (real-time scan on write), then tagged as an internet download.
-            Copy-Item $zip.FullName "$dir\$($zip.Name)"
+            try { Copy-Item $zip.FullName "$dir\$($zip.Name)" -ErrorAction Stop }
+            catch { $results += [pscustomobject]@{ File = "$name (blocked on write)"; Exit = 'BLOCKED'; Exists = $false; Sha256 = '' }; continue }
             Set-Content "$dir\$($zip.Name)" -Stream Zone.Identifier $motw
             Expand-Archive "$dir\$($zip.Name)" "$dir\x" -Force -ErrorAction SilentlyContinue
             Get-ChildItem "$dir\x" -Recurse -File | ForEach-Object { Set-Content $_.FullName -Stream Zone.Identifier $motw -ErrorAction SilentlyContinue }
