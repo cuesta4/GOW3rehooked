@@ -25,6 +25,7 @@ jobs:
       matrix:
         os: [windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -75,6 +76,7 @@ jobs:
           $motw = "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`n"
           $zips = @(Get-ChildItem C:\dl -Recurse -Filter *.zip | Sort-Object FullName)
           $hashes = @{}; foreach ($zip in $zips) { $hashes[$zip.FullName] = (Get-FileHash $zip.FullName).Hash }
+          "$(Get-Date -Format T) hashed $($zips.Count) ZIP(s); removing the C:\dl exclusion"
           Remove-MpPreference -ExclusionPath C:\dl
           Start-Sleep 5
           New-Item -ItemType Directory -Force C:\scan\eicar | Out-Null
@@ -85,6 +87,7 @@ jobs:
             $group = $zip.Directory.Name
             $dir = "C:\scan\$group\$($zip.BaseName)"
             New-Item -ItemType Directory -Force $dir | Out-Null
+            "$(Get-Date -Format T) $group/$($zip.Name)"
             # Written to disk the way a browser does (real-time scan on write), then tagged as an internet download.
             try { Copy-Item $zip.FullName "$dir\$($zip.Name)" -ErrorAction Stop }
             catch { & $row $group $zip.Name $hashes[$zip.FullName] $zip.FullName 'blocked'; continue }
@@ -94,6 +97,7 @@ jobs:
             Start-Sleep 20
             foreach ($f in @(Get-Item "$dir\$($zip.Name)" -ErrorAction SilentlyContinue) + @(Get-ChildItem "$dir\x" -Recurse -Include *.exe, *.dll, *.cmd -ErrorAction SilentlyContinue)) {
               $sha = (Get-FileHash $f.FullName -ErrorAction SilentlyContinue).Hash
+              "$(Get-Date -Format T)   scanning $($f.Name)"
               $out = & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation 2>&1 | Out-String
               $result = switch ($LASTEXITCODE) { 0 { 'clean' } 2 { 'detected' } default { "scan error $_" } }
               if ($LASTEXITCODE -ne 0) { $out | Out-Host }
@@ -102,6 +106,7 @@ jobs:
             }
           }
           Start-Sleep 20
+          "$(Get-Date -Format T) collecting detections"
           foreach ($r in $rows) { if ($r.Result -eq 'clean' -and -not (Test-Path $r.Path)) { $r.Result = 'removed' } }
           $names = @{}; Get-MpThreat | ForEach-Object { $names[$_.ThreatID] = $_.ThreatName }
           $detections = @(Get-MpThreatDetection)
