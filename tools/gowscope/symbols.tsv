@@ -1,16 +1,24 @@
 # EBOOT VA	name	note (gowscope sym add/rm; used by every gowscope output)
+0100cf80	UpdateScriptEntities	Per-entity zone query at +0x563. Emits exit event 4 when a previously tracked zone is absent this frame (#130).
+0100ea50	TrackEntityZoneHit	Refreshes the entity zone slot and frame stamp after a point query. Slots at +0x50, sensor IDs at +0xB0, stamps at +0xC8.
+01011340	HandleEntityZoneExit	Event 4 invokes the level exit sensor. HDS600 ExitSensor1 leads to evtDieGrp-evtDie (#130).
+01013a80	SendScriptActorMessage	Evaluates the level script message ID and queues it. HDS600 evtDieGrp-evtDie sends 0x2730 (#130).
+01050160	SubtractActorHealth	Actor vtable+0x58. Clamps current HP (float +0x1CC) to [0, max HP (float +0x1D0)].
 0105f920	RebaseActor	vtable+0x28 rebase: copies the translation into actor+0xA0 and shifts +0x2E0/+0x150/+0xF0/+0x100 (#41)
 01073180	ActorController	actor's controller: actor+0x238 when actor+0x1C7 & 0x10
 0107c710	MoveCollisionStep	ledge/grapple release: candidate position in xmm0, collision query at 0107CAF4 (#41)
+010e7840	ApplyActorDamage	Damage in xmm0, target combat context in rdi. Reads actor from context+0x20 and calls its damage vfunc.
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
 011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta (detoured by the port for #116)
+01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
 0117b6d0	AnimationDelta	returns the frame dt for the animation (xmm0)
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)
 0120c350	PadRead	scePadReadState -> PS3-style mask + pressures
+012b66c0	HandleActorDamageMessage	Message 0x2730 applies 10000 damage and 0x272A takes the amount from message+4.
 014203d0	InShell	Script global 0x111; main menu is open
 014203d4	InPauseMenu	Script global 0x112; pause menu is open
 014203d8	InPowerUpMenu	Script global 0x113; power-up menu is open

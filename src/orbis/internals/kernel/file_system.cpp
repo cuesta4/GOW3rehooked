@@ -366,6 +366,7 @@ s64 ReadFile(Core::FileSys::File* file, void* buf, u64 nbytes) {
         return bytes;
     }
     Gow3::PatchAspectAssets(file->m_guest_name, offset, {file_buf.data(), size_t(bytes)});
+    Gow3::PatchGameplayAssets(file->m_guest_name, offset, {file_buf.data(), size_t(bytes)});
     std::memcpy(buf, file_buf.data(), bytes);
     // Without page protection on cached images, an upload during the read would keep the partial contents.
     memory->InvalidateMemory(reinterpret_cast<VAddr>(buf), u64(bytes));

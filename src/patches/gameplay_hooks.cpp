@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <immintrin.h>
 
@@ -317,3 +318,32 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
     }
 }
 } // namespace Gow3::Hooks
+
+void Gow3::PatchGameplayAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
+    constexpr u64 volume = 0x24aa238, mesh = 0x24aa378, end = 0x24aa4b8;
+    if (path != "/app0/EXEC/WAD/PS4_LE/HDS600.WAD" || offset > volume || end - offset > bytes.size()) return;
+    const auto at = [&](u64 position) { return bytes.data() + (position - offset); };
+    if (std::memcmp(at(volume), "ENV_evtDieGrp", sizeof("ENV_evtDieGrp")) ||
+        std::memcmp(at(mesh), "ENZ_evtDieGrp", sizeof("ENZ_evtDieGrp"))) return;
+
+    // ExitSensor1 tracks a bone that dips below the room's floor during the dog's spawn animation (#130).
+    // Extend the volume down to -35, including the bounding sphere and the matching big-endian zone mesh.
+    struct Field { u64 position; float expected, replacement; bool big_endian = false; };
+    constexpr Field fields[]{
+        {0x24aa288, -24.f, -25.f}, {0x24aa290, 19.865171f, 20.337772f}, {0x24aa34c, -33.f, -35.f},
+        {0x24aa404, -33.f, -35.f, true}, {0x24aa414, -33.f, -35.f, true},
+        {0x24aa464, -33.f, -35.f, true}, {0x24aa474, -33.f, -35.f, true}, {0x24aa4b4, -24.f, -25.f, true},
+    };
+    const auto bits = [](float value, bool big_endian) {
+        const auto word = std::bit_cast<u32>(value);
+        return big_endian ? std::byteswap(word) : word;
+    };
+    for (const auto& field : fields) {
+        const u32 expected = bits(field.expected, field.big_endian);
+        if (std::memcmp(at(field.position), &expected, sizeof(expected))) return;
+    }
+    for (const auto& field : fields) {
+        const u32 replacement = bits(field.replacement, field.big_endian);
+        std::memcpy(at(field.position), &replacement, sizeof(replacement));
+    }
+}
