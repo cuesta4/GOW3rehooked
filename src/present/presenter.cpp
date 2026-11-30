@@ -3,6 +3,7 @@
 #include "present/hdr.h"
 #include "present/presentation_timing.h"
 #include "present/splash.h"
+#include "present/window.h"
 #include <SDL3/SDL.h>
 #include <backends/imgui_impl_vulkan.h>
 #include <algorithm>
@@ -53,7 +54,8 @@ std::array<Frame, 2> frames;
 u32 frame_index;
 std::mutex flip_mutex;
 std::condition_variable_any flip_cv;
-bool flipped;
+bool flipped, redraw;
+u32 remake_retries{};
 s64 flip_time{};
 std::atomic<PresentationTiming*> timing{};
 u64 present_id{};
@@ -65,7 +67,7 @@ bool reflex_requested{};
 // otherwise makes a full-screen window exclusive by itself).
 // Lost (taken away by the driver, e.g. on Alt+Tab): NVIDIA then fails every acquire with it until it is taken again, so no
 // frames are drawn meanwhile. Refused: composed for the rest of the run (retrying it left the screen black).
-bool exclusive_mode{}, exclusive_held{}, exclusive_lost{};
+bool exclusive_mode{}, exclusive_held{}, exclusive_lost{}, exclusive_remade{};
 PFN_vkAcquireFullScreenExclusiveModeEXT acquire_exclusive;
 PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive;
 #endif
@@ -532,21 +534,6 @@ bool CreateSwapchain() {
     return true;
 }
 
-#ifdef _WIN32
-// Exclusive mode: taken while the window is full screen with the input focus, given back when it loses either. Refused: exclusive
-// mode ends, and the swapchain is remade without it when the driver next fails it (NVIDIA: on the next acquire).
-void HoldExclusive() {
-    const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
-    const bool want = (flags & SDL_WINDOW_INPUT_FOCUS) && (flags & SDL_WINDOW_FULLSCREEN);
-    if (want == exclusive_held) return;
-    if (!want) return release_exclusive(device, swapchain), exclusive_held = false, Log("Presentation: exclusive full screen released");
-    const VkResult result = acquire_exclusive(device, swapchain);
-    exclusive_mode = exclusive_held = result == VK_SUCCESS;
-    exclusive_lost = false;  // frames again
-    Log(exclusive_held ? "Presentation: exclusive full screen acquired"
-                       : "Presentation: exclusive full screen refused (" + std::to_string(int(result)) + "); composed from now on");
-}
-
 // The swapchain must be remade: out of date, or its exclusive access taken away (taken again as soon as the window has the focus;
 // a retry delay here was pushed on by every failing frame, so it never came: black screen after Alt+Tab). Out of exclusive mode
 // (refused) it is only remade, without exclusive access.
@@ -556,8 +543,41 @@ bool Remake(VkResult result) {
     exclusive_held = false;
     return true;
 }
-#else
-bool Remake(VkResult result) { return result == VK_ERROR_OUT_OF_DATE_KHR; }
+
+#ifdef _WIN32
+// Exclusive mode: taken while the window is full screen with the input focus, given back when it loses either. Refused: exclusive
+// mode ends, and the swapchain is remade without it when the driver next fails it (NVIDIA: on the next acquire).
+void HoldExclusive() {
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    const bool want = (flags & SDL_WINDOW_INPUT_FOCUS) && (flags & SDL_WINDOW_FULLSCREEN) && !(flags & SDL_WINDOW_MINIMIZED);
+    if (want == exclusive_held) return;
+    if (!want) {
+        const VkResult result = release_exclusive(device, swapchain);
+        if (result == VK_ERROR_DEVICE_LOST) Check(result, "Release exclusive full screen");
+        exclusive_held = false;
+        exclusive_remade = false;
+        Log("Presentation: exclusive full screen released");
+        Redraw();
+        return;
+    }
+    const VkResult result = acquire_exclusive(device, swapchain);
+    if (result == VK_ERROR_DEVICE_LOST) Check(result, "Acquire exclusive full screen");
+    if (Remake(result) && !exclusive_remade) {
+        exclusive_remade = true;
+        Log("Presentation: exclusive full screen swapchain out of date; recreating");
+        if (CreateSwapchain()) {
+            exclusive_lost = false;
+            Redraw();
+        }
+        return;
+    }
+    exclusive_remade = false;
+    exclusive_mode = exclusive_held = result == VK_SUCCESS;
+    exclusive_lost = false;  // frames again
+    Log(exclusive_held ? "Presentation: exclusive full screen acquired"
+                       : "Presentation: exclusive full screen refused (" + std::to_string(int(result)) + "); composed from now on");
+    Redraw();
+}
 #endif
 
 // The flipped display buffer: a view of its image the pass can sample (UNORM sibling of an sRGB format; a BGRA buffer in an
@@ -612,7 +632,8 @@ VkRect2D CinematicPicture(VkRect2D area, VkExtent2D input) {
 
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
-    bool offscreen = (!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain();
+    bool offscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0 ||
+                     ((!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain());
 #ifdef _WIN32
     offscreen |= exclusive_lost;
 #endif
@@ -624,11 +645,12 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     auto& frame = frames[slot];
     frame_index ^= 1;
     const auto t_start = std::chrono::steady_clock::now();  // frame recorder: the fence and acquire waits, then the present
-    vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for presentation frame");
     if (frame.probed) {
         u64 samples{};
-        if (vkGetQueryPoolResults(device, probe_queries, slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && samples)
-            Splash::NonBlackFrame();
+        const VkResult q = vkGetQueryPoolResults(device, probe_queries, slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
+        if (q == VK_SUCCESS && samples) Splash::NonBlackFrame();
+        else if (q < 0) Check(q, "Query splash frame probe");
         frame.probed = false;
     }
     u32 index{};
@@ -637,8 +659,11 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     if (!offscreen) {
         const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
         if (Remake(acquired)) {
-            CreateSwapchain();
-            if (!want_screen) return;
+            const bool remade = CreateSwapchain();
+            if (!want_screen) {
+                if (remade && !exclusive_lost && remake_retries < 4) { ++remake_retries; Redraw(); }
+                return;
+            }
             offscreen = true, extent = last_extent;
         } else {
             Check(acquired, "Acquire swapchain image");
@@ -789,7 +814,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
             std::scoped_lock lock(Vulkan::QueueMutex());
             Check(vkQueueSubmit(queue, 1, &alone, frame.fence), "Submit screen capture");
         }
-        vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+        Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         if (do_screen_copy) capture_screen(screen_texel);
         return;
     }
@@ -804,12 +829,16 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
     const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, cinematic ? 0 : latch, Vulkan::QueueMutex());
     if (do_screen_copy && screen_stage.ptr) {
-        vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+        Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         capture_screen(screen_texel);
     }
     GpuThread::RecordPresent(t_start, t_acquired);
-    if (presented == VK_SUBOPTIMAL_KHR || Remake(presented)) CreateSwapchain();
-    else Check(presented, "Present");
+    if (presented == VK_SUBOPTIMAL_KHR || Remake(presented)) {
+        if (CreateSwapchain() && !exclusive_lost && remake_retries < 4) { ++remake_retries; Redraw(); }
+    } else {
+        Check(presented, "Present");
+        remake_retries = 0;
+    }
 }
 
 VkPipeline CreateCompute(std::span<const u32> code, VkPipelineLayout layout) {
@@ -1022,28 +1051,36 @@ void Run(const std::stop_token& token) {
     Splash::Priority priority;  // the splash's frames keep up with the shader build
     while (!token.stop_requested()) {
         priority.Update();
+        try {
 #ifdef _WIN32
-        if (exclusive_mode && swapchain) HoldExclusive();  // also while no frames come (16 ms wakes)
+            if (exclusive_mode && swapchain) HoldExclusive();  // also while no frames come (16 ms wakes)
 #endif
-        s64 latch{};
-        u64 address{};
-        bool bgra{}, cinematic{};
-        u64 guest_frame{};
-        {
-            std::unique_lock lock(flip_mutex);
-            flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return flipped || LiveFrame::Wanted(LiveFrame::kScreen); });
-            if (std::exchange(flipped, false)) latch = flip_time, guest_frame = flipped_frame;
-            else if (!ImGui::Core::MustKeepDrawing() && !LiveFrame::Wanted(LiveFrame::kScreen)) continue;
-            address = display; bgra = display_bgra; cinematic = display_cinematic;
+            s64 latch{};
+            u64 address{};
+            bool bgra{}, cinematic{};
+            u64 guest_frame{};
+            {
+                std::unique_lock lock(flip_mutex);
+                flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return flipped || redraw || LiveFrame::Wanted(LiveFrame::kScreen); });
+                const bool was_flipped = std::exchange(flipped, false);
+                const bool was_redraw = std::exchange(redraw, false);
+                if (was_flipped) latch = flip_time, guest_frame = flipped_frame, remake_retries = 0;
+                else if (!was_redraw && !ImGui::Core::MustKeepDrawing() && !LiveFrame::Wanted(LiveFrame::kScreen)) continue;
+                address = display; bgra = display_bgra; cinematic = display_cinematic;
+            }
+            if (cinematic) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto deadline = last_movie_present + std::chrono::nanoseconds(FramePeriodNs(60));
+                if (last_movie_present != std::chrono::steady_clock::time_point{} && deadline > now)
+                    Common::AccurateSleep(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now), nullptr, false);
+                last_movie_present = std::chrono::steady_clock::now();
+            } else last_movie_present = {};
+            Draw(latch, address, bgra, guest_frame, cinematic);
+        } catch (const std::exception& error) {
+            Log(std::string("Presentation: ") + error.what());
+            Window::CloseOnDeviceLost(error.what());
+            return;
         }
-        if (cinematic) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto deadline = last_movie_present + std::chrono::nanoseconds(FramePeriodNs(60));
-            if (last_movie_present != std::chrono::steady_clock::time_point{} && deadline > now)
-                Common::AccurateSleep(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now), nullptr, false);
-            last_movie_present = std::chrono::steady_clock::now();
-        } else last_movie_present = {};
-        try { Draw(latch, address, bgra, guest_frame, cinematic); } catch (const std::exception& error) { Log(std::string("Presentation: ") + error.what()); return; }
     }
 }
 } // namespace
@@ -1056,6 +1093,11 @@ s64 TakeVblankCorrection() {
 void UpdateDisplay() {
     display_hdr.store(Hdr::DisplayEnabled(window), std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->UpdateDisplay(window);
+}
+
+void Redraw() {
+    { std::scoped_lock lock(flip_mutex); redraw = true; }
+    flip_cv.notify_one();
 }
 
 void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic) {

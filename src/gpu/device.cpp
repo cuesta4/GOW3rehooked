@@ -17,7 +17,9 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include "debug/dump_archive.h"
 #include "main/host.h"
+#include "present/window.h"
 
 // ---- Shared live Vulkan instance, window surface and device ----
 
@@ -789,77 +791,94 @@ void Renderer::Impl::TempDeviceReport(std::span<const VkQueueFamilyProperties> f
 
 void Renderer::Impl::TempLost(const char* where, VkResult r) {  // TEMP fault
     if (r != VK_ERROR_DEVICE_LOST || temp_lost.exchange(true)) return;
-    std::scoped_lock lock(note_lock);
-    auto note = [&](std::string s) { stats.notes.push_back("TEMP fault: " + std::move(s)); };
-    note(std::format("{}: device lost at frame {}, mirror at {:#x}", where, frame, mirror_addr));
-    if (temp_get_fault) {
-        VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
-        temp_get_fault(dev, &n, nullptr);
-        std::vector<VkDeviceFaultAddressInfoEXT> addr(n.addressInfoCount);
-        std::vector<VkDeviceFaultVendorInfoEXT> vendor(n.vendorInfoCount);
-        n.vendorBinarySize = 0;
-        VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, nullptr, {}, addr.data(), vendor.data(), nullptr};
-        note(std::format("fault info result {} '{}', {} addresses, {} vendor", (int)temp_get_fault(dev, &n, &info), info.description, addr.size(), vendor.size()));
-        for (auto& a : addr) {
-            const u64 g = a.reportedAddress - mirror_addr;
-            note(std::format("address type {} {:#x} precision {:#x}{}", (int)a.addressType, a.reportedAddress, a.addressPrecision,
-                             a.reportedAddress >= mirror_addr && g < mirror_size ? std::format(" = guest {:#x}, page bound {}", g, bound[g / page / 64] >> (g / page % 64) & 1) : ""));
-            // Every binding over the faulting range, then the nearest ones below and above it, with the resource still holding the handle.
-            auto name = [&](u64 h) -> std::string {
-                auto is = [&](auto x) { return x && (u64)x == h; };
-                if (is(mirror)) return "mirror";
-                for (auto m : chunks)
-                    if (is(m)) return "mirror chunk";
-                const std::pair<const Buffer*, const char*> bufs[]{{&tables_host, "tables_host"}, {&tables, "tables"}, {&rb, "rb"}, {&scratch, "scratch"},
-                                                                   {&flight.tables_host, "flight tables_host"}, {&flight.tables, "flight tables"},
-                                                                   {&flight.rb, "flight rb"}, {&flight.scratch, "flight scratch"}, {&probe_buf, "probe"}, {&vertex_probe, "vertex probe"}};
-                for (auto [b, n] : bufs)
-                    if (is(b->buf) || is(b->mem)) return std::format("{} size {:#x}", n, b->size);
-                for (auto [v, n] : {std::pair{&frame_temp, "temp"}, {&flight.temp, "flight temp"}, {&stage, "stage"}, {&flight.stage, "flight stage"}})
-                    for (auto& b : *v)
-                        if (is(b.buf) || is(b.mem)) return std::format("{} size {:#x}", n, b.size);
-                for (auto& t : dummies)
-                    if (is(t.img) || is(t.mem)) return "dummy";
-                for (auto& [k, t] : targets)
-                    if (is(t.t.img) || is(t.t.mem)) return std::format("target {:#x} {}x{} format {} samples {} usage {:#x}", t.base, t.w, t.h, (int)t.fmt, t.samples, t.t.usage);
-                for (auto& [k, x] : textures)
-                    if (is(x.t.img) || is(x.t.mem)) return std::format("texture {:#x} {}x{}x{} format {} tile {} storage {}", x.base, x.w, x.h, x.layers, (int)x.fmt, x.tile, x.storage);
-                std::scoped_lock temp_l(temp_alloc_lock);
-                for (auto it = temp_allocs.rbegin(); it != temp_allocs.rend(); ++it)
-                    if (it->handle == h)
-                        return std::format("freed buffer '{}' size {:#x}, made at frame {} slot {}, freed at frame {} (frame in flight busy {})", it->tag, it->size,
-                                           it->made, it->slot, it->freed, it->busy);
-                return "(no live resource)";
-            };
-            const u64 lo = a.reportedAddress & ~(std::max<u64>(a.addressPrecision, 1) - 1), hi = lo + std::max<u64>(a.addressPrecision, 1);
-            std::scoped_lock bl(temp_bind_lock);
-            const TempBinding *below = nullptr, *above = nullptr;
-            u32 shown = 0;
-            for (const TempBinding& b : temp_binds) {
-                if (b.base < hi && b.base + b.size > lo && shown++ < 24)
-                    note(std::format("binding over it: #{} {} at frame {} type {} flags {:#x} [{:#x}, {:#x}) handle {:#x}, thread {} tid {} in '{}' {:.1f} ms before this: {}; by '{}'",
-                                     &b - temp_binds.data(), b.bound ? "bind" : "UNBIND", b.frame, b.type, b.flags, b.base, b.base + b.size, b.handle, b.thread, b.tid, b.call,
-                                     TempBindMs() - b.ms, name(b.handle), b.who));
-                if (b.bound && b.base + b.size <= lo && (!below || b.base + b.size > below->base + below->size)) below = &b;
-                if (b.bound && b.base >= hi && (!above || b.base < above->base)) above = &b;
+    std::vector<std::string> lines;
+    {
+        std::scoped_lock lock(note_lock);
+        auto note = [&](std::string s) {
+            std::string msg = "TEMP fault: " + std::move(s);
+            lines.push_back(msg);
+            stats.notes.push_back(std::move(msg));
+        };
+        note(std::format("{}: device lost at frame {}, mirror at {:#x}", where, frame, mirror_addr));
+        if (temp_get_fault) {
+            VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+            temp_get_fault(dev, &n, nullptr);
+            std::vector<VkDeviceFaultAddressInfoEXT> addr(n.addressInfoCount);
+            std::vector<VkDeviceFaultVendorInfoEXT> vendor(n.vendorInfoCount);
+            n.vendorBinarySize = 0;
+            VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, nullptr, {}, addr.data(), vendor.data(), nullptr};
+            note(std::format("fault info result {} '{}', {} addresses, {} vendor", (int)temp_get_fault(dev, &n, &info), info.description, addr.size(), vendor.size()));
+            for (auto& a : addr) {
+                const u64 g = a.reportedAddress - mirror_addr;
+                note(std::format("address type {} {:#x} precision {:#x}{}", (int)a.addressType, a.reportedAddress, a.addressPrecision,
+                                 a.reportedAddress >= mirror_addr && g < mirror_size ? std::format(" = guest {:#x}, page bound {}", g, bound[g / page / 64] >> (g / page % 64) & 1) : ""));
+                // Every binding over the faulting range, then the nearest ones below and above it, with the resource still holding the handle.
+                auto name = [&](u64 h) -> std::string {
+                    auto is = [&](auto x) { return x && (u64)x == h; };
+                    if (is(mirror)) return "mirror";
+                    for (auto m : chunks)
+                        if (is(m)) return "mirror chunk";
+                    const std::pair<const Buffer*, const char*> bufs[]{{&tables_host, "tables_host"}, {&tables, "tables"}, {&rb, "rb"}, {&scratch, "scratch"},
+                                                                       {&flight.tables_host, "flight tables_host"}, {&flight.tables, "flight tables"},
+                                                                       {&flight.rb, "flight rb"}, {&flight.scratch, "flight scratch"}, {&probe_buf, "probe"}, {&vertex_probe, "vertex probe"}};
+                    for (auto [b, n] : bufs)
+                        if (is(b->buf) || is(b->mem)) return std::format("{} size {:#x}", n, b->size);
+                    for (auto [v, n] : {std::pair{&frame_temp, "temp"}, {&flight.temp, "flight temp"}, {&stage, "stage"}, {&flight.stage, "flight stage"}})
+                        for (auto& b : *v)
+                            if (is(b.buf) || is(b.mem)) return std::format("{} size {:#x}", n, b.size);
+                    for (auto& t : dummies)
+                        if (is(t.img) || is(t.mem)) return "dummy";
+                    for (auto& [k, t] : targets)
+                        if (is(t.t.img) || is(t.t.mem)) return std::format("target {:#x} {}x{} format {} samples {} usage {:#x}", t.base, t.w, t.h, (int)t.fmt, t.samples, t.t.usage);
+                    for (auto& [k, x] : textures)
+                        if (is(x.t.img) || is(x.t.mem)) return std::format("texture {:#x} {}x{}x{} format {} tile {} storage {}", x.base, x.w, x.h, x.layers, (int)x.fmt, x.tile, x.storage);
+                    std::scoped_lock temp_l(temp_alloc_lock);
+                    for (auto it = temp_allocs.rbegin(); it != temp_allocs.rend(); ++it)
+                        if (it->handle == h)
+                            return std::format("freed buffer '{}' size {:#x}, made at frame {} slot {}, freed at frame {} (frame in flight busy {})", it->tag, it->size,
+                                               it->made, it->slot, it->freed, it->busy);
+                    return "(no live resource)";
+                };
+                const u64 lo = a.reportedAddress & ~(std::max<u64>(a.addressPrecision, 1) - 1), hi = lo + std::max<u64>(a.addressPrecision, 1);
+                std::scoped_lock bl(temp_bind_lock);
+                const TempBinding *below = nullptr, *above = nullptr;
+                u32 shown = 0;
+                for (const TempBinding& b : temp_binds) {
+                    if (b.base < hi && b.base + b.size > lo && shown++ < 24)
+                        note(std::format("binding over it: #{} {} at frame {} type {} flags {:#x} [{:#x}, {:#x}) handle {:#x}, thread {} tid {} in '{}' {:.1f} ms before this: {}; by '{}'",
+                                         &b - temp_binds.data(), b.bound ? "bind" : "UNBIND", b.frame, b.type, b.flags, b.base, b.base + b.size, b.handle, b.thread, b.tid, b.call,
+                                         TempBindMs() - b.ms, name(b.handle), b.who));
+                    if (b.bound && b.base + b.size <= lo && (!below || b.base + b.size > below->base + below->size)) below = &b;
+                    if (b.bound && b.base >= hi && (!above || b.base < above->base)) above = &b;
+                }
+                for (const TempBinding* b : {below, above})
+                    if (b)
+                        note(std::format("nearest {}: #{} at frame {} type {} [{:#x}, {:#x}) handle {:#x}: {}", b == below ? "below" : "above", b - temp_binds.data(), b->frame, b->type,
+                                         b->base, b->base + b->size, b->handle, name(b->handle)));
+                note(std::format("{} bindings recorded; this (GPU) thread {} tid {}", temp_binds.size(), std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000, Gow3::ThreadId()));
             }
-            for (const TempBinding* b : {below, above})
-                if (b)
-                    note(std::format("nearest {}: #{} at frame {} type {} [{:#x}, {:#x}) handle {:#x}: {}", b == below ? "below" : "above", b - temp_binds.data(), b->frame, b->type,
-                                     b->base, b->base + b->size, b->handle, name(b->handle)));
-            note(std::format("{} bindings recorded; this (GPU) thread {} tid {}", temp_binds.size(), std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000, Gow3::ThreadId()));
+            for (auto& v : vendor) note(std::format("vendor '{}' code {:#x} data {:#x}", v.description, v.vendorFaultCode, v.vendorFaultData));
         }
-        for (auto& v : vendor) note(std::format("vendor '{}' code {:#x} data {:#x}", v.description, v.vendorFaultCode, v.vendorFaultData));
+        if (temp_get_checks)
+            for (VkQueue q : {queue, xfer, rbq}) {
+                if (!q) continue;
+                u32 c = 0;
+                temp_get_checks(q, &c, nullptr);
+                std::vector<VkCheckpointDataNV> d(c, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+                temp_get_checks(q, &c, d.data());
+                for (auto& x : d)
+                    note(std::format("queue {} stage {:#x} checkpoint {:#x}", q == queue ? "main" : q == xfer ? "xfer" : "readback", (u32)x.stage, (u64)x.pCheckpointMarker));
+            }
     }
-    if (temp_get_checks)
-        for (VkQueue q : {queue, xfer, rbq}) {
-            if (!q) continue;
-            u32 c = 0;
-            temp_get_checks(q, &c, nullptr);
-            std::vector<VkCheckpointDataNV> d(c, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
-            temp_get_checks(q, &c, d.data());
-            for (auto& x : d)
-                note(std::format("queue {} stage {:#x} checkpoint {:#x}", q == queue ? "main" : q == xfer ? "xfer" : "readback", (u32)x.stage, (u64)x.pCheckpointMarker));
-        }
+#ifndef GOW3_OFFLINE
+    std::string dump;
+    for (const auto& line : lines) {
+        Gow3::Log("Renderer: " + line);
+        dump += line;
+        dump.push_back('\n');
+    }
+    if (Gow3::DebugEnabled() && !dump.empty()) Gow3::DumpArchive::Add("device_lost.txt", dump);
+    Gow3::Window::CloseOnDeviceLost(lines.empty() ? "Vulkan device lost" : lines.front());
+#endif
 }
 } // namespace Gpu

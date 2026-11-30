@@ -12,6 +12,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <linux/close_range.h>
@@ -31,7 +32,9 @@
 #include "present/save_import_ui.h"
 #include "present/splash.h"
 #include "gpu/gpu_thread.h"
+#include "debug/debug.h"
 #include "debug/dump_archive.h"
+#include "debug/live_frame.h"
 #include "debug/render_probe.h"
 #include "debug/s4_trace.h"
 #include "patches/hooks.h"
@@ -46,7 +49,7 @@ namespace Gow3::Window {
 using UI::Tr;
 namespace {
 SDL_Window* window;
-Uint32 restart_event, main_menu_event, tools_event;
+Uint32 restart_event, main_menu_event, tools_event, device_lost_event;
 enum class ToolRequest : Sint32 { Import, Reset };
 Frontend::WindowSDL input_window;
 
@@ -248,10 +251,11 @@ void SetDisplayMode(const Config& config) {
 void Open(const Config& config, bool splash) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) throw std::runtime_error(std::string("SDL_Init: ") + SDL_GetError());
     // The input and ImGui code use SDL_EVENT_USER through SDL_EVENT_USER + 15 directly.
-    if (!(restart_event = SDL_RegisterEvents(19))) throw std::runtime_error(std::string("SDL_RegisterEvents: ") + SDL_GetError());
+    if (!(restart_event = SDL_RegisterEvents(20))) throw std::runtime_error(std::string("SDL_RegisterEvents: ") + SDL_GetError());
     restart_event += 16;
     main_menu_event = restart_event + 1;
     tools_event = restart_event + 2;
+    device_lost_event = restart_event + 3;
     // Keep the restored window size within the desktop work area.
     const auto& resolution = Resolutions[config.resolution];
     int width = resolution.width, height = resolution.height;
@@ -284,6 +288,7 @@ Prompt::Answer Ask(const Prompt::Content& content) {
     Prompt::Answer answer;
     for (SDL_Event event; (answer = Prompt::Result()) == Prompt::Answer::Pending;) {
         if (SDL_WaitEventTimeout(&event, 16)) {
+            if (device_lost_event && event.type == device_lost_event) ExitImmediately(1);
             if (event.type == SDL_EVENT_QUIT) {
 #ifdef _WIN32
                 TerminateProcess(GetCurrentProcess(), 0);
@@ -321,7 +326,10 @@ void OfferUpdate(const std::string& tag) {
     while (poll(&input, 1, 0) == 0) {
 #endif
         SDL_Event event;
-        if (SDL_WaitEventTimeout(&event, 16)) ImGui::Core::ProcessEvent(event);
+        if (SDL_WaitEventTimeout(&event, 16)) {
+            if (device_lost_event && event.type == device_lost_event) ExitImmediately(1);
+            ImGui::Core::ProcessEvent(event);
+        }
         ImGui::Core::NewFrame();
     }
 #ifndef _WIN32
@@ -405,6 +413,23 @@ void NotifyMainMenuReady() {
     if (!SDL_PushEvent(&event)) queued.clear();
 }
 
+void CloseOnDeviceLost(std::string_view reason) {
+    static std::atomic<bool> closing{false};
+    if (closing.exchange(true)) return;
+    Log(std::format("Vulkan device lost (closing): {}", reason));
+    SDL_Event event{};
+    event.type = device_lost_event;
+    if (!device_lost_event || !SDL_PushEvent(&event)) {
+        EndLaunch();
+        ExitImmediately(1);
+    }
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        EndLaunch();
+        ExitImmediately(1);
+    }).detach();
+}
+
 bool TakeJitOnce() {
 #ifdef _WIN32
     const bool set = GetEnvironmentVariableW(JitOnceVariable, nullptr, 0) != 0;
@@ -430,6 +455,8 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     SDL_AddTimer(33, Input::MousePolling, controllers[0]);
     Uint64 mouse_time = SDL_GetTicks();
     bool mouse_hidden = false, reset_prompt = false;
+    bool step_key_down = false;
+    int exit_code = 0;
     Splash::Priority priority;  // the hold-to-skip input and the splash's frames keep up with the shader build
     for (SDL_Event event;;) {
         priority.Update();
@@ -510,15 +537,33 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                 continue;
             }
         }
+        if (event.type == device_lost_event) {
+            exit_code = 1;
+            break;
+        }
+        if (event.type == SDL_EVENT_KEY_DOWN && DebugEnabled()) {
+            if (event.key.scancode == SDL_SCANCODE_F2) {
+                if (!event.key.repeat) LiveFrame::ToggleManualPause();
+                continue;
+            }
+            if (event.key.scancode == SDL_SCANCODE_RIGHT) {
+                if (!event.key.repeat) step_key_down = LiveFrame::AdvanceManualFrame();
+                if (step_key_down) continue;
+            }
+        }
         const bool captured = ImGui::Core::ProcessEvent(event);
         if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
         if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
-            event.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED) Presenter::UpdateDisplay();
+            event.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED) Presenter::UpdateDisplay(), Presenter::Redraw();
         if (captured || (SaveImportUi::Active() && (event.type == SDL_EVENT_KEY_DOWN ||
                          event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))) continue;
         switch (event.type) {
         case SDL_EVENT_QUIT: case SDL_EVENT_QUIT_DIALOG: break;
-        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: UpdateWindowSize(); continue;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: UpdateWindowSize(); Presenter::Redraw(); continue;
+        case SDL_EVENT_WINDOW_EXPOSED: case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: case SDL_EVENT_WINDOW_FOCUS_LOST:
+            Presenter::Redraw();
+            continue;
         case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_MOUSE_WHEEL:
         case SDL_EVENT_MOUSE_WHEEL_OFF: case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
             OnInput(event);
@@ -560,8 +605,8 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     try { FlushLog(log_path); } catch (...) {}
     EndLaunch();
 #ifndef _WIN32
-    if (restart) Restart(game_directory, jit_once);
+    if (restart && exit_code == 0) Restart(game_directory, jit_once);
 #endif
-    ExitImmediately(0);
+    ExitImmediately(exit_code);
 }
 } // namespace Gow3::Window

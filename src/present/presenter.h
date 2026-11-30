@@ -18,5 +18,6 @@ void BeginRender(u64 frame_id);
 void EndRender(u64 frame_id);
 u64 FrameForFlip();
 void UpdateDisplay();
+void Redraw();
 s64 TakeVblankCorrection();
 } // namespace Gow3::Presenter

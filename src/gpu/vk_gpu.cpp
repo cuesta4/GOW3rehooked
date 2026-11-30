@@ -1304,6 +1304,10 @@ void Renderer::Impl::Retire() {
     }
     const auto temp_t0 = DiagNow();
     temp_call = "fence", TempLost("fence", vkWaitForFences(dev, 1, &flight.fence, VK_TRUE, ~0ull)), temp_call = nullptr;
+    if (temp_lost.load(std::memory_order_relaxed)) {
+        flight.busy = false;
+        return;
+    }
     GOW3_DIAG temp_fence_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - temp_t0).count();
     vkResetFences(dev, 1, &flight.fence);
     flight.busy = false;
@@ -1368,14 +1372,25 @@ void Renderer::Impl::Retire() {
 }
 
 bool Renderer::Retired() {
-    if (d->flight.busy && vkGetFenceStatus(d->dev, d->flight.fence) == VK_SUCCESS)
-        d->boom_up[d->slot].clear(), d->Retire();  // the next frame's uploads (BOOM's "next"): not staged yet
+    if (d->flight.busy) {
+        const VkResult status = vkGetFenceStatus(d->dev, d->flight.fence);
+        if (status == VK_ERROR_DEVICE_LOST) {
+            d->TempLost("fence status", status);
+            d->flight.busy = false;
+        } else if (status == VK_SUCCESS) {
+            d->boom_up[d->slot].clear(), d->Retire();  // the next frame's uploads (BOOM's "next"): not staged yet
+        }
+    }
     return !d->flight.busy;
 }
 
 void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<u64, u64>> deferred,
                       const std::function<void()>& staged) {
     Impl& r = *d;
+    if (r.temp_lost.load(std::memory_order_relaxed)) {
+        if (staged) staged();
+        return;
+    }
     r.skip_motion_blur = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::MotionBlur);
     r.skip_dof_spartan = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::DepthOfField);
     r.mb_seen_blur = false;
@@ -1787,6 +1802,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         const VkSubmitInfo xi{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &r.xfer_cmd, 1, &r.copied};
         std::scoped_lock lock(*r.xfer_lock);
         temp_call = "xfer submit", r.TempLost("xfer submit", vkQueueSubmit(r.xfer, 1, &xi, VK_NULL_HANDLE)), temp_call = nullptr;
+        if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
     // This frame goes to the GPU before the wait for the frame before (the frame in flight, which records nothing more),
     // so the GPU goes on to it without a gap. The frame's fence: the readback's, which waits for the frame.
@@ -1819,13 +1835,16 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 temp_call = "bind sparse", r.TempLost("bind sparse", vkQueueBindSparse(r.queue, 1, &bsi, VK_NULL_HANDLE)), temp_call = nullptr;  // TEMP fault
             });
             r.pending_binds.clear();
+            if (r.temp_lost.load(std::memory_order_relaxed)) return;
         }
         temp_call = "submit", r.TempLost("submit", vkQueueSubmit(r.queue, 1, &si, rb_async ? VK_NULL_HANDLE : r.fence)), temp_call = nullptr;
+        if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
     if (rb_async) {
         const VkPipelineStageFlags rb_wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         const VkSubmitInfo ri{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &r.rendered, &rb_wait_stage, 1, &r.rb_cmd};
         temp_call = "readback submit", r.TempLost("readback submit", vkQueueSubmit(r.rbq, 1, &ri, r.fence)), temp_call = nullptr;
+        if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
     const auto temp_submitted = DiagNow();
     r.Retire();

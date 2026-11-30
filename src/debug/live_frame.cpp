@@ -281,9 +281,9 @@ void Hold(u64 submit_id, const std::function<void()>& render) {
         want_freeze = true;
         steps_left = 0;
         freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-        SetActiveBit(kFrozen, true);
+        SetActiveBit(kToolFrozen, true);
     }
-    if (!want_freeze || shutting_down) return;
+    if (shutting_down || (!want_freeze && !Wanted(kManualFrozen))) return;
     if (steps_left > 0) {
         --steps_left;
         return;
@@ -291,25 +291,43 @@ void Hold(u64 submit_id, const std::function<void()>& render) {
     held = true;
     info.held_frame.store(submit_id, std::memory_order_release);
     UpdateStateLocked();
-    while (want_freeze && steps_left == 0 && !shutting_down) {
+    while (steps_left == 0 && !shutting_down) {
+        const bool manual = Wanted(kManualFrozen);
         const auto now = std::chrono::steady_clock::now();
-        if (now >= freeze_until) {
+        if (want_freeze && now >= freeze_until) {
             want_freeze = false;
-            SetActiveBit(kFrozen, false);
-            Log("LiveFrame: freeze expired, thawing game");
-            break;
+            SetActiveBit(kToolFrozen, false);
+            if (!manual) Log("LiveFrame: freeze expired, thawing game");
         }
+        if (!want_freeze && !manual) break;
         if (capture_pending && !capture_running) {
             lock.unlock();
             render();
             lock.lock();
             continue;
         }
-        cv.wait_until(lock, std::min(freeze_until, now + std::chrono::milliseconds(50)));
+        if (want_freeze) cv.wait_until(lock, std::min(freeze_until, now + std::chrono::milliseconds(50)));
+        else cv.wait(lock);
     }
     if (steps_left > 0) --steps_left;
     held = false;
     UpdateStateLocked();
+}
+
+void ToggleManualPause() {
+    std::scoped_lock lock(mtx);
+    if (shutting_down) return;
+    SetActiveBit(kManualFrozen, !Wanted(kManualFrozen));
+    if (!want_freeze) steps_left = 0;
+    cv.notify_all();
+}
+
+bool AdvanceManualFrame() {
+    std::scoped_lock lock(mtx);
+    if (!Wanted(kManualFrozen)) return false;
+    ++steps_left;
+    cv.notify_all();
+    return true;
 }
 
 void Shutdown() {
@@ -447,7 +465,7 @@ void Screen(u32 w, u32 h, u32 format, u32 texel, const u8* pixels, const Hdr::Ou
 void TriggerFreeze(u32 timeout_ms) {
     const u32 ms = std::clamp(timeout_ms ? timeout_ms : 60000u, 1000u, 300000u);
     auto_freeze_ms.store(ms, std::memory_order_release);
-    SetActiveBit(kFrozen, true);
+    SetActiveBit(kToolFrozen, true);
 }
 } // namespace Gow3::LiveFrame
 
@@ -470,18 +488,18 @@ GOW3_EXPORT u64 gow3_frame_request() {
         want_freeze = true;
         steps_left = 0;
         freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
-        SetActiveBit(kFrozen, true);
+        SetActiveBit(kToolFrozen, true);
     } else if (req.flags & kOpThaw) {
         auto_freeze_ms.store(0, std::memory_order_release);
         want_freeze = false;
         steps_left = 0;
-        SetActiveBit(kFrozen, false);
+        SetActiveBit(kToolFrozen, false);
     } else if (req.flags & kOpStep) {
         auto_freeze_ms.store(0, std::memory_order_release);
         want_freeze = true;
         steps_left = std::max(1u, req.step_count);
         freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
-        SetActiveBit(kFrozen, true);
+        SetActiveBit(kToolFrozen, true);
     }
 
     if (req.flags & kOpCapture) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <filesystem>
+#include <string_view>
 #include "main/config.h"
 
 namespace Gow3::Window {
@@ -22,6 +23,7 @@ bool RequestJitRestart();
 bool RequestSaveImport();
 bool RequestResetSettings();
 void NotifyMainMenuReady();
+void CloseOnDeviceLost(std::string_view reason);
 // True when this process is such a restart; the request is consumed, so later restarts are AOT again.
 bool TakeJitOnce();
 [[noreturn]] void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::path& game_directory);

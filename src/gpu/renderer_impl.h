@@ -193,8 +193,8 @@ struct Renderer::Impl {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &c};
         {
             std::scoped_lock lock(*queue_lock);
-            vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
-            vkQueueWaitIdle(queue);
+            TempLost("once submit", vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            TempLost("once idle", vkQueueWaitIdle(queue));
         }
         vkFreeCommandBuffers(dev, cmd_pool, 1, &c);
     }

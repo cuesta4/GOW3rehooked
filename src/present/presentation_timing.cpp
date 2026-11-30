@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "present/presentation_timing.h"
+#include "present/window.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <immintrin.h>
@@ -81,12 +82,21 @@ void PresentationTiming::BeginInput() {
         epoch = generation;
         value = ++sleep_value;
         const VkLatencySleepInfoNV info{.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV, .signalSemaphore = sleep_semaphore, .value = value};
-        if (latency_sleep(device, swapchain, &info) != VK_SUCCESS) value = 0;
+        const VkResult sleep_result = latency_sleep(device, swapchain, &info);
+        if (sleep_result == VK_ERROR_DEVICE_LOST) {
+            Window::CloseOnDeviceLost("vkLatencySleepNV failed: -4");
+            return;
+        }
+        if (sleep_result != VK_SUCCESS) value = 0;
         slept_present = present;
     }
     if (!value) return DisableReflex();
     const VkSemaphoreWaitInfo wait{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &sleep_semaphore, .pValues = &value};
-    if (vkWaitSemaphores(device, &wait, 100'000'000) != VK_SUCCESS) {
+    if (const VkResult wait_result = vkWaitSemaphores(device, &wait, 100'000'000); wait_result != VK_SUCCESS) {
+        if (wait_result == VK_ERROR_DEVICE_LOST) {
+            Window::CloseOnDeviceLost("vkWaitSemaphores (Reflex) failed: -4");
+            return;
+        }
         return DisableReflex();
     }
     std::scoped_lock guard(handle_mutex);
@@ -166,6 +176,11 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                 if (epoch != generation) { display.Reset(); epoch = generation; last = 0; }
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
                 const auto result = wait_present(device, swapchain, sample.id, 0);
+                if (result == VK_ERROR_DEVICE_LOST) {
+                    Log("Presentation timing: device lost");
+                    Window::CloseOnDeviceLost("vkWaitForPresentKHR failed: -4");
+                    return;
+                }
                 const s64 shown = Now();
                 if (result != VK_TIMEOUT || shown >= timeout) {
                     if (result != VK_SUCCESS || shown - sample.latch > 250'000'000) {
