@@ -119,6 +119,7 @@ struct Config {
     bool cheat_auto_qte = false;
     bool motion_blur = true;
     bool depth_of_field = true;
+    bool bloom = true;
 };
 // MSAA above the game's 2x grows its two color targets and its depth/stencil (4 + 4 + 4 + 1 bytes a sample) inside the
 // Video Arena, and the texture heap (the arena's largest free block - 256 MiB) loses them: at 2160p 4x it fell to 768 MiB

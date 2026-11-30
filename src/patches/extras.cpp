@@ -132,6 +132,54 @@ size_t EmitAbsJump(u8* out, size_t n, uintptr_t target) {
     return n + 8;
 }
 
+// fxBloom's inactive path and menu exception come from SpartanPort #957 and #1177.
+constexpr Signature kBloomSig{"80 bb 69 04 00 00 00 48 89 da 0f 84 ?? ?? ?? ?? 4c 89 ad c0 fb ff ff", 0};
+constexpr u8 kBloomCompare[]{0x80, 0xbb, 0x69, 0x04, 0x00, 0x00, 0x00}; // cmp byte [rbx+0x469], 0
+
+std::array<uintptr_t, 3> FindBloomMenuFlags(const Core::Module& eboot) {
+    // The script setter has consecutive RIP-relative LEAs for inShell, inPauseMenu and inPowerUpMenu.
+    constexpr Signature menu_sig{
+        "48 8d 05 ?? ?? ?? ?? 44 89 38 e9 ?? ?? ?? ?? 48 8d 05 ?? ?? ?? ?? 44 89 38 e9 ?? ?? ?? ?? "
+        "48 8d 05 ?? ?? ?? ?? 44 89 38 e9 ?? ?? ?? ?? 41 83 fd 0f 0f 8f", 0};
+    const u64 site = FindUniqueSignature(eboot, menu_sig);
+    if (site == ~u64(0)) return {};
+
+    const VAddr base = eboot.GetBaseAddress();
+    std::array<uintptr_t, 3> flags{};
+    for (size_t i = 0; i < flags.size(); ++i) {
+        const u64 lea = site + i * 15;
+        s32 disp;
+        std::memcpy(&disp, reinterpret_cast<const void*>(base + lea + 3), sizeof(disp));
+        const u64 target = lea + 7 + disp;
+        if (!eboot.Contains(target, sizeof(u32), PF_WRITE)) return {};
+        flags[i] = base + target;
+    }
+    return flags;
+}
+
+void BuildBloomStub(u8* out, uintptr_t flag, const std::array<uintptr_t, 3>& menus, uintptr_t resume) {
+    size_t n = 0;
+    // RAX is scratch at this site. A nonzero setting or menu flag runs the original comparison.
+    const auto check = [&](uintptr_t address, u8 cmp) {
+        out[n++] = 0x48;
+        out[n++] = 0xb8; // movabs rax, address
+        EmitPtr(out + n, address);
+        n += sizeof(address);
+        out[n++] = cmp; // cmp byte (0x80) or dword (0x83) [rax], 0
+        out[n++] = 0x38;
+        out[n++] = 0x00;
+        out[n++] = 0x75; // jne original comparison
+        return n++;
+    };
+    const size_t branches[]{check(flag, 0x80), check(menus[0], 0x83), check(menus[1], 0x83), check(menus[2], 0x83)};
+    // All checks returned zero. Carry ZF to the game's JE so it takes the inactive path.
+    out[n++] = 0xeb;
+    out[n++] = sizeof(kBloomCompare);
+    for (const size_t branch : branches) out[branch] = static_cast<u8>(n - branch - 1);
+    std::memcpy(out + n, kBloomCompare, sizeof(kBloomCompare));
+    EmitAbsJump(out, n + sizeof(kBloomCompare), resume);
+}
+
 // Preserves SysV red zone, GPRs, and RFLAGS; dispatches live between `repl` (flag != 0) and `orig` (flag == 0).
 size_t BuildCheatStub(u8* out, std::span<const u8> orig, std::span<const u8> repl, uintptr_t flag, uintptr_t resume) {
     static constexpr u8 kPrefix[]{
@@ -340,6 +388,7 @@ constexpr ToggleBinding kBindings[]{
     {Toggle::AutoQte, &Config::cheat_auto_qte},
     {Toggle::MotionBlur, &Config::motion_blur},
     {Toggle::DepthOfField, &Config::depth_of_field},
+    {Toggle::Bloom, &Config::bloom},
 };
 
 } // namespace
@@ -602,6 +651,21 @@ void InstallHooks(Core::Module& eboot) {
 
     if (qte_ready > 0) {
         pending_available[size_t(Toggle::AutoQte)] = true;
+    }
+
+    if (const u64 rva = FindUniqueSignature(eboot, kBloomSig); rva != ~u64(0)) {
+        const auto menu_flags = FindBloomMenuFlags(eboot);
+        u8* stub = stubs + next_slot * kStubSlotBytes;
+        MemoryPatch patch;
+        if (menu_flags[0] && make_jump_patch(rva, sizeof(kBloomCompare), 0xe9, stub,
+                                             {std::begin(kBloomCompare), std::end(kBloomCompare)}, patch)) {
+            constexpr size_t bloom = size_t(Toggle::Bloom);
+            BuildBloomStub(stub, reinterpret_cast<uintptr_t>(&g_flags[bloom]), menu_flags,
+                           base + rva + sizeof(kBloomCompare));
+            patches.push_back(std::move(patch));
+            ++next_slot;
+            pending_available[bloom] = true;
+        }
     }
 
     if (patches.empty()) {

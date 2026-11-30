@@ -22,6 +22,7 @@ enum class Toggle : size_t {
     AutoQte,
     MotionBlur,
     DepthOfField,
+    Bloom,
     Count
 };
 

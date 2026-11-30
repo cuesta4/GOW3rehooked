@@ -184,6 +184,12 @@ constexpr ExtraItem extras[]{
         nullptr,
     },
     {
+        "Visual", "Bloom", false, Extras::Toggle::Bloom, "Author", "MayankS-Code",
+        "Adds a glow around bright areas.",
+        "Bloom stays on in the game menus to keep text legible.",
+        nullptr,
+    },
+    {
         "Cheats", "Infinite Health", false, Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
         "Kratos's health stays full, whatever hits him. Enemies are not affected.",
         nullptr,

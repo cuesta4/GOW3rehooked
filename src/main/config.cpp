@@ -159,6 +159,8 @@ Config LoadConfig(const std::filesystem::path& path) {
         } else if (key == "depth_of_field" || key == "remove_dof_spartan") {
             const bool legacy = key == "remove_dof_spartan";
             valid = (legacy && seen.contains("depth_of_field")) || Boolean(value, config.depth_of_field, legacy);
+        } else if (key == "bloom") {
+            valid = Boolean(value, config.bloom);
         }
         if (!valid) Log(std::format("Invalid or unsupported config option: {}={}; using default", key, value));
     }
@@ -215,12 +217,13 @@ void WriteConfigValues(const std::filesystem::path& path,
     } catch (...) { std::filesystem::remove(temporary); throw; }
 }
 
-std::array<std::pair<std::string_view, std::string>, 11> ExtrasValues(const Config& config) {
+auto ExtrasValues(const Config& config) {
     const auto flag = [](bool value) { return value ? "true" : "false"; };
-    return {{
+    return std::to_array<std::pair<std::string_view, std::string>>({
         {"vibration", std::to_string(config.vibration)},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
+        {"bloom", flag(config.bloom)},
         {"cheat_infinite_health", flag(config.cheat_infinite_health)},
         {"cheat_infinite_magic", flag(config.cheat_infinite_magic)},
         {"cheat_infinite_item", flag(config.cheat_infinite_item)},
@@ -229,7 +232,7 @@ std::array<std::pair<std::string_view, std::string>, 11> ExtrasValues(const Conf
         {"cheat_infinite_double_jumps", flag(config.cheat_infinite_double_jumps)},
         {"cheat_unlock_chaos", flag(config.cheat_unlock_chaos)},
         {"cheat_auto_qte", flag(config.cheat_auto_qte)},
-    }};
+    });
 }
 } // namespace
 

@@ -165,6 +165,7 @@ The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or Dua
 | Vibration | Strength of the controller's vibration, from 0% (off) to **100%** (the game's own). |
 | Motion Blur | Adds blur during fast movement. |
 | Depth of Field | Blurs the background in cutscenes and close-ups. |
+| Bloom | Adds a glow around bright areas. It stays on in the game's menus to keep text legible. |
 | Infinite Health | Kratos's health stays full. |
 | Infinite Magic | The magic meter stays full. |
 | Infinite Item Meter | The item meter stays full: the Bow of Apollo, the Head of Helios and the Boots of Hermes never run dry. |
@@ -174,9 +175,9 @@ The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or Dua
 | Unlock Chaos Difficulty | Chaos can be chosen in New Game without finishing the game first. |
 | Automatic QTE | Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations. |
 
-Motion blur and depth of field are on when you first launch the game. You can turn them off here. Cheats are off by default.
+Motion blur, depth of field and bloom are on when you first launch the game. You can turn them off here. Cheats are off by default.
 
-Thanks to the people involved in developing, researching and porting these cheats and patches: **SpartanPort** and **Celogamez**.
+Thanks to the people involved in developing, researching and porting these cheats and patches: **SpartanPort**, **Celogamez** and **MayankS-Code**.
 
 <table>
   <tr>
