@@ -160,23 +160,32 @@ void PS4_SYSV_ABI SetFrameRate(float) {
 }
 
 // 011EF9E0: the frame's step, the TSC since its last call (02A77F40) in nominal frames, at least one and four above four.
-// Short frames (catch-ups after a stall, FIFO jitter) counted whole ran the game ahead of the clock: ~2% on average and
-// ~20% over the half second after a stall at 59.94 Hz FIFO. Their excess is now debt the next longer frames pay.
+// The game thread runs up to two frames ahead of the screen (the spare arenas), so a late frame the queue absorbs is still
+// shown one vblank after the last, while its whole time as a step jumped the motion ahead (2.4 to 4 frames on one vblank,
+// FPS steady: issue 128). The step is one frame while the clock's lead over the steps fits in that queue, and takes only
+// what exceeds it (the screen dropped a vblank too); short catch-up frames pay the lead back. Frames on time forgive a
+// little of what is left (0.6 frames a second at any rate), which would otherwise sit at the queue's depth after a load and
+// leave no room for the next. Replayed at 59.94 Hz FIFO: 25 and 32 such jumps down to 5 and 11 (the rest real drops); at
+// 479.52 Hz just under the rate the forgiving costs at most 0.14% of the game's speed.
 // The cap is the game's four 59.94 Hz frames (66.7 ms) at any rate: four frames of 479.52 Hz slowed the game below 120 FPS.
 using FrameStepFn = void(PS4_SYSV_ABI*)();
 FrameStepFn original_frame_step;
 void PS4_SYSV_ABI StepFrame() {
+    constexpr float kQueued = 2.f, kForgive = 0.6f;  // frames the queue hides; lead forgiven a second, in frames on time
     static const float tsc = float(Libraries::Kernel::sceKernelGetTscFrequency());
-    static float debt;  // <= 0
+    static float lead;  // the clock's frames the steps have not covered (negative: the steps ran ahead)
     original_frame_step();
     // The variable step only: not the fixed step (02A77F50) or the averaged and doubled ones (02A77F34).
     if ((*Guest<const u32*>(0x3cdcc0) & 3) != 1 || *Guest<const s32*>(0x1a77f50) || *Guest<const s32*>(0x1a77f34)) {
-        debt = 0;
+        lead = 0;
         return UpdateMotionSound();
     }
     const float rate = *Guest<const float*>(0x3cdc80), cap = 4.f * rate / GameFrameRate(60);
-    const float want = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, cap) + debt, step = std::max(want, 1.f);
-    debt = std::max(want - step, -cap);
+    const float elapsed = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, cap);
+    lead = std::max(lead + elapsed - 1.f, -cap);
+    const float step = 1.f + std::max(lead - kQueued, 0.f);
+    lead -= step - 1.f;
+    if (const float forgive = kForgive / rate; elapsed <= 1.f) lead -= std::clamp(lead, -forgive, forgive);
     float& dt = *Guest<float*>(0x3cdca0);
     const float k = step / (dt * rate);  // the channels (013CDCB0) scale with the step
     dt *= k;
