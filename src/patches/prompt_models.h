@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <string_view>
 
-// The 3D interaction prompts of R_UI for Xbox controllers and the keyboard (tools/prompt-models). R_UI.PROMPTS.WAD in
+// The 3D interaction prompts of R_UI for Xbox controllers and the keyboard. R_UI.PROMPTS.WAD in
 // _rehooked_/textures replaces R_UI.WAD: it adds Xbox (MX_) and keyboard (MK_) versions of the prompt meshes and the
 // G3_PROMPTS record. The native HUD keeps drawing its own meshes; their parts take the variant's vertex streams and
 // segment when the prompt device changes, and their textures are uploaded again.

@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-// R_UI.PROMPTS.WAD from the game's own R_UI.WAD and R_LANG_EN.WAD (prompt_wad.cpp; the art comes from tools/prompt-models).
+// R_UI.PROMPTS.WAD from the game's own R_UI.WAD and R_LANG_EN.WAD.
 namespace Gow3::PromptModels {
 // The G3_PROMPTS record's version: raise it whenever the generated meshes or textures change, so older files are made again.
 inline constexpr std::uint32_t kFormat = 5;

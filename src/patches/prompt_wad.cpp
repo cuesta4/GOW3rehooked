@@ -4,8 +4,8 @@
 // Each variant record (" MX_"/" MK_" and the mesh's name) keeps the native mesh's groups and parts and replaces the geometry
 // of some parts. prompt_models.cpp swaps those parts' vertex streams and segment in the resident native mesh when the prompt
 // device changes and republishes the prompt textures: the Xbox ones from the G3_PROMPTS record, the keyboard legends drawn
-// from the bindings. The native HUD keeps its shaders, lights, animation and fire. The shapes are the review models'
-// (tools/prompt-models/art), subdivided less: R_UI has a fixed 40 MB budget.
+// from the bindings. The native HUD keeps its shaders, lights, animation and fire. R_UI has a fixed 40 MB budget, so the
+// shells are subdivided sparingly.
 #include "patches/prompt_wad.h"
 #include "main/host.h"
 #include <algorithm>
@@ -320,7 +320,7 @@ Bytes Variant(const Mesh& m, const Replace& replace) {
     return cpu;
 }
 
-// ---- Surfaces (tools/prompt-models/art/surfaces.py) ----
+// ---- Surfaces ----
 
 using Carried = std::array<double, 5>;  // texcoords and color
 struct Shell { std::vector<V3> pos, normals; std::vector<Carried> carried; std::vector<u32> indices; };
