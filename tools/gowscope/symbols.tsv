@@ -14,9 +14,13 @@
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
 0117b6d0	AnimationDelta	returns the frame dt for the animation (xmm0)
+011a52a0	GpuFrameDone	label [024B92F0] - n >= 0
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)
+011efe10	SetFrameRate	rate 013CDC80, int rate 02A77F30, dt 013CDCA0 = 1/rate and the 4 channels 013CDCB0 (detoured by the port)
+011f07d0	WaitGpuFrame	waits until the GPU frame label [024B92F0] >= frame counter 02A780A4 + arg (-1 from 011F0930), polling usleep(30); accumulates the wait TSC in 02A78098
+011f0930	FrameGpuSync	RunFrame mid-frame: WaitGpuFrame(-1) when mode > 1, then job kicks
 0120c350	PadRead	scePadReadState -> PS3-style mask + pressures
 012b66c0	HandleActorDamageMessage	Message 0x2730 applies 10000 damage and 0x272A takes the amount from message+4.
 014203d0	InShell	Script global 0x111; main menu is open
