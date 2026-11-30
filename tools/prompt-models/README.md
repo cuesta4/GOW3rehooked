@@ -20,7 +20,7 @@ Open `prompts.html` from the review directory. The viewer uses its own lighting.
 
 ## In-game prompts
 
-On first launch, the port generates `_rehooked_/textures/R_UI.PROMPTS.WAD` from the game's `R_UI.WAD` and `R_LANG_EN.WAD` in `EXEC/WAD/PS4_LE`. It reuses the file on later launches and regenerates it when the format changes. The generator recognizes the original CUSA01715 WAD by hash. If generation fails, the game uses its native prompts. An existing WAD mod or update takes precedence.
+On first launch, the port generates `_rehooked_/textures/R_UI.PROMPTS.WAD` from the game's `R_UI.WAD` and `R_LANG_EN.WAD` in `EXEC/WAD/PS4_LE`. It looks up the meshes and textures by name and uses the size of the installed `R_UI.WAD` to find the added records in the cache. If generation fails, the game uses its native prompts. An existing WAD mod or update takes precedence.
 
 The prompts follow the last device used (PlayStation, Xbox or keyboard). `build.py` remains a Python reference for comparing generated meshes and textures during development.
 

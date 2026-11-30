@@ -8,9 +8,9 @@
 // (tools/prompt-models/art), subdivided less: R_UI has a fixed 40 MB budget.
 #include "patches/prompt_wad.h"
 #include "main/host.h"
-#include <xxhash.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -18,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numbers>
 #include <set>
 #include <span>
@@ -39,7 +40,6 @@ using V3 = std::array<double, 3>;
 using V4 = std::array<double, 4>;
 using Bytes = std::vector<u8>;
 constexpr double kPi = std::numbers::pi;
-constexpr u64 kUiHash = 0xb7994722e0935b6a;  // CUSA01715's R_UI.WAD (XXH3-64)
 
 [[noreturn]] void Fail(const std::string& why) { throw std::runtime_error(why); }
 
@@ -88,11 +88,14 @@ std::vector<u32> Flip(std::vector<u32> indices) {  // native packets are clockwi
 struct Record { size_t at; u32 kind, size; std::string name; };
 std::map<std::string, Record> Definitions(std::span<const u8> d) {  // the first record of each name with a payload
     std::map<std::string, Record> out;
-    for (size_t at = 0; at + 64 <= d.size();) {
+    for (size_t at = 0; at < d.size();) {
+        if (d.size() - at < 64) Fail("incomplete WAD record header");
         const auto* name = reinterpret_cast<const char*>(d.data() + at + 8);
         const Record r{at, Get<u32>(d, at), Get<u32>(d, at + 4), std::string(name, strnlen(name, 32))};
+        const auto padded = (u64(r.size) + 15) & ~u64(15);
+        if (padded > d.size() - at - 64) Fail(std::format("incomplete WAD record {}", r.name));
         if (r.size) out.try_emplace(r.name, r);
-        at += 64 + ((u64(r.size) + 15) & ~u64(15));
+        at += 64 + padded;
     }
     return out;
 }
@@ -143,7 +146,7 @@ struct Stream { u32 entry, data, encoding, size; };
 struct Part { u32 segment, vertices, indices, triangles; std::vector<Stream> streams; std::vector<Buffer> buffers; };
 using Attributes = std::map<u8, std::vector<V4>>;
 
-Part ReadPart(std::span<const u8> d, u32 part) {
+Part ReadPart(std::span<const u8> d, u32 part, size_t mesh_size) {
     const u32 ms = part + Get<u32>(d, part + 24);
     if (ms != part + 0x20 || Get<u16>(d, ms + 8) != 1) Fail("unexpected part layout");
     Part p;
@@ -154,18 +157,27 @@ Part ReadPart(std::span<const u8> d, u32 part) {
     p.segment = ms + 0x18 + Get<u32>(d, ms + 0x18);
     p.vertices = Get<u32>(d, p.segment), p.triangles = Get<u32>(d, p.segment + 4) >> 8;
     p.indices = p.segment + 8 + Get<std::int32_t>(d, p.segment + 8);
+    if (u64(p.segment) + 16 > d.size() || u64(p.indices) + u64(p.triangles) * 6 > d.size() || p.vertices > 0xffff)
+        Fail("invalid mesh segment");
     auto sorted = p.streams;
     std::ranges::sort(sorted, {}, &Stream::data);
     for (const Stream& s : sorted) {
         const u32 stride = (s.encoding >> 24) * 4;
-        if (s.size != stride * p.vertices) Fail("stream size does not match the vertex count");
+        if (!stride || s.size != stride * p.vertices || s.data < d.size() || s.data >= mesh_size)
+            Fail("invalid vertex stream");
         auto b = std::ranges::find_if(p.buffers, [&](const Buffer& b) { return b.base <= s.data && s.data < b.base + b.stride; });
         if (b == p.buffers.end()) b = p.buffers.insert(p.buffers.end(), Buffer{s.data, stride, {}});
+        if (stride != b->stride || u64(b->base) + s.size > mesh_size) Fail("invalid vertex buffer");
         const u8 id = u8(s.encoding >> 8);
         b->attrs.push_back({id, s.data - b->base, 0, FormatOf(s.encoding, id)});
     }
     for (Buffer& b : p.buffers)
-        for (size_t i = 0; i < b.attrs.size(); ++i) b.attrs[i].size = (i + 1 < b.attrs.size() ? b.attrs[i + 1].offset : b.stride) - b.attrs[i].offset;
+        for (size_t i = 0; i < b.attrs.size(); ++i) {
+            auto& attr = b.attrs[i];
+            attr.size = (i + 1 < b.attrs.size() ? b.attrs[i + 1].offset : b.stride) - attr.offset;
+            const u32 required = attr.format == Format::Raw ? 0 : attr.format == Format::F3 ? 12 : 8;
+            if (attr.size < required) Fail("invalid vertex attribute");
+        }
     return p;
 }
 
@@ -175,13 +187,15 @@ struct Mesh {
     std::vector<std::vector<Part>> groups;
 
     explicit Mesh(std::span<const u8> payload) : data(payload.begin(), payload.end()) {
-        const std::span<const u8> d(data);
-        if ((Get<u32>(d, 0) & 0xffff00ff) != 0x1000d) Fail("not a mesh group");
-        cpu = Get<u32>(d, 4);
+        if ((Get<u32>(payload, 0) & 0xffff00ff) != 0x1000d) Fail("not a mesh group");
+        cpu = Get<u32>(payload, 4);
+        if (cpu > payload.size()) Fail("invalid mesh CPU section");
+        const auto d = payload.first(cpu);
         for (u32 g = 0; g < Get<u16>(d, 8); ++g) {
             const u32 group = Get<u32>(d, 24 + 4 * g), lod = group + Get<u32>(d, group + 4), table = lod + 16 + Get<u32>(d, lod + 16);
             auto& parts = groups.emplace_back();
-            for (u32 j = 0; j < Get<u16>(d, lod + 4); ++j) parts.push_back(ReadPart(d, table + 4 * j + Get<std::int32_t>(d, table + 4 * j)));
+            for (u32 j = 0; j < Get<u16>(d, lod + 4); ++j)
+                parts.push_back(ReadPart(d, table + 4 * j + Get<std::int32_t>(d, table + 4 * j), payload.size()));
         }
     }
     const Part& At(int group, int part) const { return groups.at(group).at(part); }
@@ -205,13 +219,21 @@ struct Mesh {
         return out;
     }
     std::vector<V3> Positions(const Part& p) const {
+        if (!p.vertices) Fail("empty prompt mesh");
         std::vector<V3> out;
-        for (const V4& v : Decode(p).at(0x01)) out.push_back(Xyz(v));
+        const auto attributes = Decode(p);
+        for (const V4& v : attributes.at(0x01)) {
+            if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) Fail("invalid vertex position");
+            out.push_back(Xyz(v));
+        }
         return out;
     }
     std::vector<u32> Triangles(const Part& p) const {
         std::vector<u32> out(3 * p.triangles);
-        for (size_t i = 0; i < out.size(); ++i) out[i] = Get<u16>(data, p.indices + 2 * i);
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i] = Get<u16>(data, p.indices + 2 * i);
+            if (out[i] >= p.vertices) Fail("mesh index is out of bounds");
+        }
         return out;
     }
 };
@@ -822,19 +844,27 @@ std::map<char, Glyph> PromptAlphabet(const std::filesystem::path& lang_wad) {
     const std::string_view font(reinterpret_cast<const char*>(smf.data() + 4), strnlen(reinterpret_cast<const char*>(smf.data() + 4), 64));
     const auto dds = std::string_view(reinterpret_cast<const char*>(texture.data()), texture.size()).find("DDS ");
     if (std::memcmp(smf.data(), "SMF2", 4) || font != "GoWIII_en" || dds == std::string_view::npos) Fail("expected the GoWIII_en SMF2 font");
-    const int height = int(Get<u32>(texture, dds + 12)), width = int(Get<u32>(texture, dds + 16));
-    if (Get<u16>(smf, 68) != width || Get<u16>(smf, 70) != height || Get<u32>(texture, dds + 88) != 8 || dds + 128 + size_t(width) * height > texture.size())
+    const int height = Get<u16>(smf, 70), width = Get<u16>(smf, 68);
+    if (!width || !height || Get<u32>(texture, dds + 16) != u32(width) || Get<u32>(texture, dds + 12) != u32(height) ||
+        Get<u32>(texture, dds + 88) != 8 || dds + 128 + size_t(width) * height > texture.size())
         Fail("unexpected glyph atlas layout");
     const auto atlas = texture.subspan(dds + 128);
     std::map<char, Glyph> glyphs;
     for (u32 i = 0, count = Get<u16>(smf, 76); i < count; ++i) {
         const size_t at = 84 + 20 * size_t(i);
-        const char ch = char(Get<u32>(smf, at + 16));
-        if (!std::strchr("LRBT", ch) || !ch) continue;
+        const u32 code = Get<u32>(smf, at + 16);
+        if (code < 32 || code > 126) continue;
+        const char ch = char(code);
+        const int adv = Get<std::int16_t>(smf, at + 12);
+        if (ch == ' ') {
+            glyphs.insert_or_assign(' ', Glyph{Image(1, 1, 1), 0, 0, adv});
+            continue;
+        }
         const int u = Get<std::int16_t>(smf, at), v = Get<std::int16_t>(smf, at + 2), ascent = Get<std::int16_t>(smf, at + 4);
         const int descent = Get<std::int16_t>(smf, at + 6), bearing = Get<std::int16_t>(smf, at + 8), right = Get<std::int16_t>(smf, at + 10);
         const int left = int(std::floor(u / 16.)) - 2, top = int(std::floor(v / 16.)) - 2;
         const int fw = int(std::ceil((u + right + bearing) / 16.)) + 2 - left, fh = int(std::ceil((v + ascent + descent) / 16.)) + 2 - top;
+        if (fw <= 0 || fh <= 0 || fw > width + 4 || fh > height + 4) Fail("invalid prompt glyph dimensions");
         Image field(fw, fh, 1);
         for (int y = 0; y < fh; ++y)
             for (int x = 0; x < fw; ++x)
@@ -845,13 +875,31 @@ std::map<char, Glyph> PromptAlphabet(const std::filesystem::path& lang_wad) {
             for (int x = 0; x < smooth.w; ++x)
                 if (Byte(smooth.at(x, y)) >= 128) x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x + 1), y1 = std::max(y1, y + 1);
         if (x1 <= x0) continue;
-        Glyph g{Image(x1 - x0, y1 - y0, 1), left * 16 - u - bearing + x0, top * 16 - v - ascent + y0, Get<std::int16_t>(smf, at + 12)};
+        Glyph g{Image(x1 - x0, y1 - y0, 1), left * 16 - u - bearing + x0, top * 16 - v - ascent + y0, adv};
         for (int y = y0; y < y1; ++y)
             for (int x = x0; x < x1; ++x) g.mask.at(x - x0, y - y0) = Byte(smooth.at(x, y)) >= 128 ? 255.f : 0.f;
         glyphs.insert_or_assign(ch, std::move(g));
     }
-    if (glyphs.size() != 4) Fail("incomplete prompt alphabet");
+    for (const char req : {'L', 'R', 'B', 'T'})
+        if (!glyphs.contains(req)) Fail("incomplete prompt alphabet");
     return glyphs;
+}
+
+const std::map<char, Glyph>* CachedAlphabet(const std::filesystem::path& lang_wad) {
+    static std::mutex m;
+    static std::filesystem::path cached_path;
+    static std::map<char, Glyph> cached;
+    std::scoped_lock lock(m);
+    if (lang_wad.empty()) return cached.empty() ? nullptr : &cached;
+    if (cached_path != lang_wad) {
+        try {
+            cached = PromptAlphabet(lang_wad);
+            cached_path = lang_wad;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    return &cached;
 }
 
 // A bumper or trigger legend in its 256-texel atlas: R1/L1 in R_UI have a 51-texel cap height and their baseline at y=206;
@@ -924,7 +972,55 @@ Image FaceTexture(char letter, std::array<float, 3> ink, int size = 128) {
     return image;
 }
 
-u16 To565(const u8* c) { return u16((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3); }
+u16 To565(const u8* c) {
+    const int r = (c[0] * 31 + 127) / 255, b = (c[2] * 31 + 127) / 255;
+    const int g = (c[0] == c[1] && c[1] == c[2]) ? std::min(63, r * 2) : (c[1] * 63 + 127) / 255;
+    return u16(r << 11 | g << 5 | b);
+}
+
+u32 ExpectedBlockBytes(u32 w, u32 h, u32 mips, bool bc3) {
+    const u32 block_bytes = bc3 ? 16u : 8u;
+    u32 total = 0;
+    for (u32 level = 0; level < mips; ++level)
+        total += block_bytes * std::max(1u, ((w >> level) + 3) / 4) * std::max(1u, ((h >> level) + 3) / 4);
+    return total;
+}
+
+void DecodeBc1Block(const u8* in, u8 (&texels)[16][3], bool bc3_color = false) {
+    u16 c0, c1;
+    u32 cbits;
+    std::memcpy(&c0, in, 2), std::memcpy(&c1, in + 2, 2), std::memcpy(&cbits, in + 4, 4);
+    const auto expand = [](u16 c, int i) { return i == 0 ? (c >> 11) * 255 / 31 : i == 1 ? (c >> 5 & 63) * 255 / 63 : (c & 31) * 255 / 31; };
+    u8 cpal[4][3]{};
+    for (int k = 0; k < 3; ++k) {
+        cpal[0][k] = u8(expand(c0, k)), cpal[1][k] = u8(expand(c1, k));
+        if (bc3_color || c0 > c1) {
+            cpal[2][k] = u8((2 * cpal[0][k] + cpal[1][k] + 1) / 3), cpal[3][k] = u8((cpal[0][k] + 2 * cpal[1][k] + 1) / 3);
+        } else {
+            cpal[2][k] = u8((cpal[0][k] + cpal[1][k]) / 2);
+        }
+    }
+    for (int i = 0; i < 16; ++i) std::memcpy(texels[i], cpal[cbits >> (2 * i) & 3], 3);
+}
+
+void DecodeBc3Block(const u8* in, u8 (&texels)[16][4]) {
+    const u8 a0 = in[0], a1 = in[1];
+    u8 apal[8]{a0, a1};
+    if (a0 > a1) {
+        for (int i = 1; i < 7; ++i) apal[i + 1] = u8(((7 - i) * a0 + i * a1 + 3) / 7);
+    } else {
+        for (int i = 1; i < 5; ++i) apal[i + 1] = u8(((5 - i) * a0 + i * a1 + 2) / 5);
+        apal[6] = 0, apal[7] = 255;
+    }
+    u64 abits = 0;
+    std::memcpy(&abits, in + 2, 6);
+    u8 rgb[16][3];
+    DecodeBc1Block(in + 8, rgb, true);
+    for (int i = 0; i < 16; ++i) {
+        std::memcpy(texels[i], rgb[i], 3);
+        texels[i][3] = apal[abits >> (3 * i) & 7];
+    }
+}
 
 // One 4x4 block: the darkest and brightest texels as endpoints (the legends are two colors and their blend).
 } // namespace
@@ -956,31 +1052,615 @@ void EncodeBc1Block(const u8 (&texels)[16][3], u8* out) {
     std::memcpy(out, &c0, 2), std::memcpy(out + 2, &c1, 2), std::memcpy(out + 4, &bits, 4);
 }
 
+void EncodeBc3Block(const u8 (&texels)[16][4], u8* out) {
+    u8 lo = 255, hi = 0;
+    for (int i = 0; i < 16; ++i) lo = std::min(lo, texels[i][3]), hi = std::max(hi, texels[i][3]);
+    out[0] = hi, out[1] = lo;
+    u64 bits = 0;
+    if (hi != lo) {
+        u8 palette[8]{hi, lo};
+        for (int p = 1; p < 7; ++p) palette[p + 1] = u8(((7 - p) * hi + p * lo + 3) / 7);
+        for (int i = 0; i < 16; ++i) {
+            int best = 0, best_d = 256;
+            for (int p = 0; p < 8; ++p)
+                if (const int d = std::abs(int(texels[i][3]) - palette[p]); d < best_d) best_d = d, best = p;
+            bits |= u64(best) << (3 * i);
+        }
+    }
+    std::memcpy(out + 2, &bits, 6);
+    u8 rgb[16][3];
+    for (int i = 0; i < 16; ++i) std::memcpy(rgb[i], texels[i], 3);
+    EncodeBc1Block(rgb, out + 8);
+}
+
 namespace {
-Bytes Bc1(const Image& full, u32 mips) {
+Bytes EncodeBlocks(const Image& full, u32 mips, bool bc3) {
     Bytes out;
+    const size_t block_bytes = bc3 ? 16 : 8;
     for (u32 level = 0; level < mips; ++level) {
         const int w = std::max(4, std::max(1, full.w >> level)), h = std::max(4, std::max(1, full.h >> level));
         const Image image = Resize(full, w, h, Lanczos, 3);
         for (int by = 0; by < (h + 3) / 4; ++by)
             for (int bx = 0; bx < (w + 3) / 4; ++bx) {
-                u8 texels[16][3];
-                for (int i = 0; i < 16; ++i)
-                    for (int k = 0; k < 3; ++k) texels[i][k] = Byte(image.at(std::min(bx * 4 + i % 4, w - 1), std::min(by * 4 + i / 4, h - 1), k));
-                out.resize(out.size() + 8);
-                EncodeBc1Block(texels, out.data() + out.size() - 8);
+                out.resize(out.size() + block_bytes);
+                u8* dst = out.data() + out.size() - block_bytes;
+                if (bc3) {
+                    u8 texels[16][4];
+                    for (int i = 0; i < 16; ++i) {
+                        const int x = std::min(bx * 4 + i % 4, w - 1), y = std::min(by * 4 + i / 4, h - 1);
+                        for (int k = 0; k < 3; ++k) texels[i][k] = Byte(image.at(x, y, k));
+                        texels[i][3] = full.c >= 4 ? Byte(image.at(x, y, 3)) : 255;
+                    }
+                    EncodeBc3Block(texels, dst);
+                } else {
+                    u8 texels[16][3];
+                    for (int i = 0; i < 16; ++i)
+                        for (int k = 0; k < 3; ++k)
+                            texels[i][k] = Byte(image.at(std::min(bx * 4 + i % 4, w - 1), std::min(by * 4 + i / 4, h - 1), k));
+                    EncodeBc1Block(texels, dst);
+                }
             }
     }
     return out;
 }
 
+// Some native DXT5 textures (TXD43D1443.2B12201C.dds) omit the smallest tail mipmaps despite declaring mips=6 in the DDS
+// header, whereas 011C7540 reads the full chain. Decode the last stored level and synthesize the missing tail mips.
+Bytes PadBc3Mips(std::span<const u8> native, u32 width, u32 height, u32 mips) {
+    Bytes out(native.begin(), native.end());
+    const u32 expected = ExpectedBlockBytes(width, height, mips, true);
+    if (out.size() == expected) return out;
+    if (out.size() > expected) Fail("native BC3 texture exceeds expected mip chain size");
+    u32 at = 0, stored = 0, last_off = 0, last_w = 1, last_h = 1;
+    for (u32 level = 0; level < mips; ++level) {
+        const u32 lw = std::max(1u, width >> level), lh = std::max(1u, height >> level);
+        const u32 bytes = 16u * ((lw + 3) / 4) * ((lh + 3) / 4);
+        if (at + bytes > out.size()) break;
+        last_off = at, last_w = lw, last_h = lh, at += bytes, stored = level + 1;
+    }
+    if (!stored || at != out.size()) Fail("truncated native BC3 mip chain");
+    Image cur(int(last_w), int(last_h), 4);
+    const u32 bwx = (last_w + 3) / 4, bhy = (last_h + 3) / 4;
+    for (u32 by = 0; by < bhy; ++by)
+        for (u32 bx = 0; bx < bwx; ++bx) {
+            u8 texels[16][4];
+            DecodeBc3Block(out.data() + last_off + (size_t(by) * bwx + bx) * 16, texels);
+            for (u32 i = 0; i < 16; ++i) {
+                const u32 x = bx * 4 + i % 4, y = by * 4 + i / 4;
+                if (x < last_w && y < last_h)
+                    for (int k = 0; k < 4; ++k) cur.at(int(x), int(y), k) = texels[i][k];
+            }
+        }
+    const Bytes tail = EncodeBlocks(cur, mips - stored + 1, true);
+    const u32 skip = 16u * bwx * bhy;
+    out.insert(out.end(), tail.begin() + skip, tail.end());
+    return out;
+}
+} // namespace
+
+Bytes PatchBc1Atlas(std::span<const u8> base, u32 w, u32 h, u32 mips, std::span<const AtlasPatch> patches) {
+    Bytes out(base.begin(), base.end());
+    if (out.size() != ExpectedBlockBytes(w, h, mips, false)) return {};
+    for (const AtlasPatch& p : patches) {
+        if (p.x0 >= p.x1 || p.y0 >= p.y1 || p.x1 > w || p.y1 > h || p.rgb.size() != size_t(p.x1 - p.x0) * (p.y1 - p.y0) * 3)
+            continue;
+        Bytes cur(p.rgb.begin(), p.rgb.end());
+        size_t mip_off = 0;
+        u32 lw = w, lh = h;
+        for (u32 level = 0; level < mips; ++level) {
+            const u32 lx0 = p.x0 >> level, ly0 = p.y0 >> level;
+            const u32 lx1 = std::max(lx0 + 1, u32(p.x1 >> level)), ly1 = std::max(ly0 + 1, u32(p.y1 >> level));
+            const u32 pw = lx1 - lx0, ph = ly1 - ly0;
+            const u32 bw = std::max(1u, (lw + 3) / 4), bh = std::max(1u, (lh + 3) / 4);
+            for (u32 by = ly0 / 4; by <= (ly1 - 1) / 4; ++by)
+                for (u32 bx = lx0 / 4; bx <= (lx1 - 1) / 4; ++bx) {
+                    u8* blk = out.data() + mip_off + (size_t(by) * bw + bx) * 8;
+                    u8 texels[16][3];
+                    DecodeBc1Block(blk, texels);
+                    for (int i = 0; i < 16; ++i) {
+                        const u32 gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
+                        if (gx >= lx0 && gx < lx1 && gy >= ly0 && gy < ly1)
+                            std::memcpy(texels[i], &cur[(size_t(gy - ly0) * pw + (gx - lx0)) * 3], 3);
+                    }
+                    EncodeBc1Block(texels, blk);
+                }
+            if (level + 1 < mips) {
+                const u32 nx0 = p.x0 >> (level + 1), ny0 = p.y0 >> (level + 1);
+                const u32 nx1 = std::max(nx0 + 1, u32(p.x1 >> (level + 1))), ny1 = std::max(ny0 + 1, u32(p.y1 >> (level + 1)));
+                const u32 nw = nx1 - nx0, nh = ny1 - ny0;
+                Bytes next(size_t(nw) * nh * 3);
+                for (u32 y = 0; y < nh; ++y)
+                    for (u32 x = 0; x < nw; ++x) {
+                        const u32 sx0 = std::min((nx0 + x) * 2 - lx0, pw - 1), sx1 = std::min(sx0 + 1, pw - 1);
+                        const u32 sy0 = std::min((ny0 + y) * 2 - ly0, ph - 1), sy1 = std::min(sy0 + 1, ph - 1);
+                        for (int k = 0; k < 3; ++k) {
+                            const int s = cur[(size_t(sy0) * pw + sx0) * 3 + k] + cur[(size_t(sy0) * pw + sx1) * 3 + k] +
+                                          cur[(size_t(sy1) * pw + sx0) * 3 + k] + cur[(size_t(sy1) * pw + sx1) * 3 + k];
+                            next[(size_t(y) * nw + x) * 3 + k] = u8((s + 2) / 4);
+                        }
+                    }
+                cur = std::move(next);
+            }
+            mip_off += size_t(bw) * bh * 8, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+        }
+    }
+    return out;
+}
+
+void PaintKeycap(std::span<const u8> legend, u8* rgba, int stride, int w, int h, std::array<u8, 3> ink) {
+    constexpr float kHalfOuter = 0.46875f, kRadius = 0.11f, kHalf = kHalfOuter - kRadius;  // 0.03125 AA pad outside 2D keycap
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            int hits = 0;
+            float sum = 0.f;
+            for (int sy = 0; sy < 4; ++sy)
+                for (int sx = 0; sx < 4; ++sx) {
+                    const float u = (x + (sx + 0.5f) / 4.f) / w, v = (y + (sy + 0.5f) / 4.f) / h;
+                    const float d = std::hypot(std::max(std::fabs(u - 0.5f) - kHalf, 0.f), std::max(std::fabs(v - 0.5f) - kHalf, 0.f)) - kRadius;
+                    if (d > 0.f) continue;
+                    ++hits;
+                    if (d > -0.016f) sum += 16.f;
+                    else if (d > -0.064f) sum += 16.f + 33.f * std::clamp(0.5f + (0.5f - v) * 1.15f, 0.f, 1.f);
+                    else sum += 24.f;
+                }
+            const float bg = hits ? sum / hits : 16.f;
+            const u8 cov = legend.size() >= size_t(w) * h ? legend[size_t(y) * w + x] : 0;
+            u8* dst = rgba + size_t(y) * stride + size_t(x) * 4;
+            for (int k = 0; k < 3; ++k) dst[k] = u8(std::clamp(std::nearbyint((bg * (255 - cov) + ink[k] * cov) / 255.f), 0.f, 255.f));
+            dst[3] = u8((hits * 255 + 8) / 16);
+        }
+}
+
+namespace {
+constexpr double kMenuMargin = 0.03125;  // keeps anti-aliased edge inside quad / tile bounds
+
+Geometry MenuQuad(const Mesh& m, double unit, double scale, bool left_align, int tile = -1) {
+    const Part& part = m.At(0, 0);
+    const auto pos = m.Positions(part);
+    const auto [tx, ty, tz] = Bounds(pos);
+    const double nw = tx.second - tx.first, nh = ty.second - ty.first;
+    const double side = unit * scale / (1.0 - 2.0 * kMenuMargin);
+    const double x0 = left_align ? tx.first - kMenuMargin * side : (tx.first + tx.second - side) / 2.0;
+    const double y0 = (ty.first + ty.second - side) / 2.0;
+    std::vector<V4> new_pos, new_uv;
+    new_pos.reserve(pos.size()), new_uv.reserve(pos.size());
+    for (const V3& p : pos) {
+        const double nx = nw ? (p[0] - tx.first) / nw : 0.0, ny = nh ? (p[1] - ty.first) / nh : 0.0, vu = nh ? (ty.second - p[1]) / nh : 0.0;
+        new_pos.push_back({x0 + nx * side, y0 + ny * side, p[2], 0});
+        new_uv.push_back(tile < 0 ? V4{nx, vu, 0, 0} : V4{((tile % 2) + nx) / 2.0, ((tile / 2) + vu) / 2.0, 0, 0});
+    }
+    return {{{0x01, std::move(new_pos)}, {0x0f, std::move(new_uv)}}, m.Triangles(part), true};
+}
+
+Image MenuFaceImage(char letter, std::array<float, 3> ink, int w, int h) {
+    constexpr double kRadius = 0.46875, kRim = 0.422, kScale = 0.56 / 128.0;
+    auto paths = GlyphPaths(letter);
+    for (auto& path : paths)
+        for (V2& p : path) p = {0.5 + (p[0] - 100.0) * kScale, 0.5 + (p[1] - 100.0) * kScale};
+    Image image(w, h, 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            int hits = 0;
+            double sr = 0, sg = 0, sb = 0;
+            for (int sy = 0; sy < 8; ++sy)
+                for (int sx = 0; sx < 8; ++sx) {
+                    const double u = (x + (sx + 0.5) / 8.0) / w, v = (y + (sy + 0.5) / 8.0) / h;
+                    const double r = std::hypot(u - 0.5, v - 0.5);
+                    if (r > kRadius) continue;
+                    ++hits;
+                    bool in_glyph = false;
+                    for (size_t k = 0; k < paths.size(); ++k)
+                        if (Inside(paths[k], u, v)) in_glyph = (k == 0);
+                    if (in_glyph) {
+                        const double lit = 1.0 - 0.18 * std::clamp((v - 0.25) / 0.5, 0.0, 1.0);
+                        sr += ink[0] * lit, sg += ink[1] * lit, sb += ink[2] * lit;
+                    } else if (r > kRim) {
+                        const double s = 16.0 + 33.0 * std::clamp(0.5 + (0.5 - v) * 1.15, 0.0, 1.0);
+                        sr += s, sg += s, sb += s;
+                    } else {
+                        const double d = std::hypot(u - 0.5, v - 0.36);
+                        const double s = d < 0.28 ? 32.0 : 24.0;
+                        sr += s, sg += s, sb += s;
+                    }
+                }
+            image.at(x, y, 0) = float(hits ? sr / hits : 16.0);
+            image.at(x, y, 1) = float(hits ? sg / hits : 16.0);
+            image.at(x, y, 2) = float(hits ? sb / hits : 16.0);
+            image.at(x, y, 3) = float((hits * 255 + 32) / 64);
+        }
+    return image;
+}
+
+std::vector<u8> GlyphCoverage(const std::map<char, Glyph>& glyphs, std::string_view label, int w, int h, float max_h = 0.44f,
+                              float max_w = 0.72f, bool normalize_cap = false, float cap_frac = 0.39f) {
+    std::vector<u8> cov(size_t(w) * h);
+    if (label.empty() || !std::ranges::all_of(label, [&](char c) { return glyphs.contains(c); })) return cov;
+    struct Placed { const Glyph* g; int x, y; };
+    auto layout = [&](std::string_view text, int y_off, std::vector<Placed>& run, int& l, int& t, int& r, int& b) {
+        const size_t start = run.size();
+        int pen = 0, ll = INT32_MAX, lr = INT32_MIN;
+        for (const char ch : text) {
+            const Glyph& g = glyphs.at(ch);
+            run.push_back({&g, pen + g.dx, y_off + g.dy});
+            if (g.mask.w > 1 || g.mask.h > 1) {
+                ll = std::min(ll, pen + g.dx), lr = std::max(lr, pen + g.dx + g.mask.w);
+                t = std::min(t, y_off + g.dy), b = std::max(b, y_off + g.dy + g.mask.h);
+            }
+            pen += g.advance;
+        }
+        if (lr > ll) {
+            const int cx = (ll + lr) / 2;
+            for (size_t i = start; i < run.size(); ++i) run[i].x -= cx;
+            l = std::min(l, ll - cx), r = std::max(r, lr - cx);
+        }
+    };
+    const Glyph* ref = glyphs.contains('E') ? &glyphs.at('E') : glyphs.contains('L') ? &glyphs.at('L') : nullptr;
+    const int cap_top = ref ? ref->dy : 0, cap_bot = ref ? ref->dy + ref->mask.h : 1;
+    const int cap_h = std::max(1, cap_bot - cap_top);
+    std::vector<Placed> run;
+    int left = INT32_MAX, top = INT32_MAX, right = INT32_MIN, bottom = INT32_MIN;
+    layout(label, 0, run, left, top, right, bottom);
+    if (right <= left || bottom <= top) return cov;
+    const double aspect = double(w) / std::max(1, h);
+    if (normalize_cap) {
+        const double single_s = std::min({(h * double(cap_frac)) / cap_h, (w * double(max_w)) / std::max(1.0, (right - left) * aspect),
+                                          (h * double(max_h)) / std::max(1, bottom - top)});
+        if (const auto sp = label.rfind(' '); sp != label.npos && single_s * cap_h < h * (cap_frac * 0.56f)) {
+            run.clear(), left = INT32_MAX, top = INT32_MAX, right = INT32_MIN, bottom = INT32_MIN;
+            const int pitch = int(std::nearbyint(cap_h * 1.32));
+            layout(label.substr(0, sp), -pitch / 2, run, left, top, right, bottom);
+            layout(label.substr(sp + 1), pitch - pitch / 2, run, left, top, right, bottom);
+        }
+    }
+    Image ink(right - left, bottom - top, 1);
+    for (const auto& [g, x, y] : run)
+        for (int j = 0; j < g->mask.h; ++j)
+            for (int i = 0; i < g->mask.w; ++i)
+                if (g->mask.at(i, j)) ink.at(x - left + i, y - top + j) = 255;
+    const double sy = normalize_cap
+        ? std::min({(h * double(cap_frac)) / cap_h, (w * double(max_w)) / std::max(1.0, ink.w * aspect),
+                    (h * double(max_h)) / std::max(1, ink.h)})
+        : std::min((w * double(max_w)) / std::max(1.0, ink.w * aspect), (h * double(max_h)) / std::max(1, ink.h));
+    const Image mark = Resize(ink, std::max(1, int(std::nearbyint(ink.w * sy * aspect))),
+                              std::max(1, int(std::nearbyint(ink.h * sy))), Lanczos, 3);
+    const int ox = (w - mark.w) / 2;
+    const int oy = normalize_cap && run.size() == label.size()
+        ? int(std::nearbyint(h * 0.5 - ((cap_top + cap_bot) * 0.5 - top) * sy))
+        : (h - mark.h) / 2;
+    for (int y = 0; y < mark.h; ++y)
+        for (int x = 0; x < mark.w; ++x)
+            if (ox + x >= 0 && ox + x < w && oy + y >= 0 && oy + y < h)
+                cov[size_t(oy + y) * w + ox + x] = u8(std::clamp(std::nearbyint(mark.at(x, y)), 0.f, 255.f));
+    return cov;
+}
+
+Image MenuKeyImage(const std::map<char, Glyph>& glyphs, std::string_view label, int w, int h, bool use_glyphs) {
+    const bool ok = use_glyphs && !label.empty() && std::ranges::all_of(label, [&](char c) { return glyphs.contains(c); });
+    const std::vector<u8> cov = ok ? GlyphCoverage(glyphs, label, w, h) : KeyLegend(label, w, h, 0.44f, 0.72f, true);
+    std::vector<u8> rgba(size_t(w) * h * 4);
+    PaintKeycap(cov, rgba.data(), w * 4, w, h);
+    Image image(w, h, 4);
+    for (size_t i = 0; i < rgba.size(); ++i) image.px[i] = float(rgba[i]);
+    return image;
+}
+
+Image MenuDpadImage(const std::map<char, Glyph>& glyphs, int w, int h) {
+    Image image(w, h, 4, 0.f);
+    constexpr const char* labels[4]{"UP", "DOWN", "LEFT", "RIGHT"};
+    const int tw = w / 2, th = h / 2;
+    for (int i = 0; i < 4; ++i) {
+        const Image tile = MenuKeyImage(glyphs, labels[i], tw, th, false);
+        const int ox = (i % 2) * tw, oy = (i / 2) * th;
+        for (int y = 0; y < th; ++y)
+            for (int x = 0; x < tw; ++x)
+                for (int k = 0; k < 4; ++k) image.at(ox + x, oy + y, k) = tile.at(x, y, k);
+    }
+    return image;
+}
+} // namespace
+
+std::vector<Bytes> CleanPumCells(std::span<const u8> native_bc1, u32 w, u32 h, std::span<const std::array<int, 4>> cells) {
+    std::vector<Bytes> out;
+    const u32 bw = std::max(1u, (w + 3) / 4), bh = std::max(1u, (h + 3) / 4);
+    if (native_bc1.size() < size_t(bw) * bh * 8 || cells.empty()) return out;
+    struct Cell {
+        int w, h;
+        std::vector<float> rgb, dist;
+        std::vector<u8> mask;
+    };
+    std::vector<Cell> decoded;
+    decoded.reserve(cells.size());
+    constexpr int kPatchR = 5, kPatchSide = kPatchR * 2 + 1;
+    std::vector<std::array<float, size_t(kPatchSide) * kPatchSide * 3>> pool;
+
+    auto blur_step = [](std::vector<float>& dst, const std::vector<float>& src, int cw, int ch, int chs, const std::vector<u8>* gate = nullptr) {
+        for (int y = 0; y < ch; ++y)
+            for (int x = 0; x < cw; ++x) {
+                if (gate && !(*gate)[size_t(y) * cw + x]) continue;
+                const int ym = std::max(0, y - 1), yp = std::min(ch - 1, y + 1);
+                const int xm = std::max(0, x - 1), xp = std::min(cw - 1, x + 1);
+                for (int k = 0; k < chs; ++k)
+                    dst[(size_t(y) * cw + x) * chs + k] =
+                        0.25f * (src[(size_t(ym) * cw + x) * chs + k] + src[(size_t(yp) * cw + x) * chs + k] +
+                                 src[(size_t(y) * cw + xm) * chs + k] + src[(size_t(y) * cw + xp) * chs + k]);
+            }
+    };
+
+    for (const auto& rect : cells) {
+        const int x0 = rect[0], y0 = rect[1], x1 = rect[2], y1 = rect[3], cw = x1 - x0, ch = y1 - y0;
+        if (x0 < 0 || y0 < 0 || x1 > int(w) || y1 > int(h) || cw <= 0 || ch <= 0) return {};
+        Cell c{cw, ch, std::vector<float>(size_t(cw) * ch * 3), std::vector<float>(size_t(cw) * ch), std::vector<u8>(size_t(cw) * ch)};
+        for (int by = y0 / 4; by <= (y1 - 1) / 4; ++by)
+            for (int bx = x0 / 4; bx <= (x1 - 1) / 4; ++bx) {
+                u8 texels[16][3];
+                DecodeBc1Block(native_bc1.data() + (size_t(by) * bw + bx) * 8, texels);
+                for (int i = 0; i < 16; ++i) {
+                    const int gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
+                    if (gx >= x0 && gx < x1 && gy >= y0 && gy < y1)
+                        for (int k = 0; k < 3; ++k) c.rgb[(size_t(gy - y0) * cw + (gx - x0)) * 3 + k] = float(texels[i][k]);
+                }
+            }
+        for (int y = 0; y < ch; ++y)
+            for (int x = 0; x < cw; ++x) {
+                const size_t idx = size_t(y) * cw + x;
+                const float r = c.rgb[idx * 3], g = c.rgb[idx * 3 + 1], b = c.rgb[idx * 3 + 2];
+                const float d = std::hypot((x + 0.5f) / cw - 0.5f, (y + 0.5f) / ch - 0.5f);
+                c.dist[idx] = d;
+                c.mask[idx] = d < 0.39f && (r > 88.f || g > 31.f || (r > 40.f && g > r * 0.40f) || (r > 54.f && b < 11.f));
+            }
+        for (int iter = 0; iter < 6; ++iter) {
+            std::vector<u8> next = c.mask;
+            for (int y = 0; y < ch; ++y)
+                for (int x = 0; x < cw; ++x) {
+                    u8 hit = 0;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            hit |= c.mask[size_t(std::clamp(y + dy, 0, ch - 1)) * cw + std::clamp(x + dx, 0, cw - 1)];
+                    next[size_t(y) * cw + x] = hit;
+                }
+            c.mask = std::move(next);
+        }
+        // Extract wide-band smoky detail relative to ~15px local mean over clean pixels and harvest crisp 11x11 patches.
+        std::vector<float> bn(size_t(cw) * ch * 3), bn_tmp(size_t(cw) * ch * 3), bd(size_t(cw) * ch), bd_tmp(size_t(cw) * ch);
+        for (size_t i = 0; i < c.mask.size(); ++i) {
+            const float v = c.mask[i] ? 0.f : 1.f;
+            bd[i] = v;
+            for (int k = 0; k < 3; ++k) bn[i * 3 + k] = c.rgb[i * 3 + k] * v;
+        }
+        for (int iter = 0; iter < 45; ++iter) {
+            blur_step(bn_tmp, bn, cw, ch, 3);
+            blur_step(bd_tmp, bd, cw, ch, 1);
+            bn.swap(bn_tmp), bd.swap(bd_tmp);
+        }
+        std::vector<float> det(size_t(cw) * ch * 3);
+        for (size_t i = 0; i < c.mask.size(); ++i)
+            if (!c.mask[i]) {
+                const float inv = 1.f / std::max(bd[i], 1e-4f);
+                for (int k = 0; k < 3; ++k) det[i * 3 + k] = c.rgb[i * 3 + k] - bn[i * 3 + k] * inv;
+            }
+        for (int y = kPatchR; y < ch - kPatchR; ++y)
+            for (int x = kPatchR; x < cw - kPatchR; ++x) {
+                if (c.dist[size_t(y) * cw + x] >= 0.36f) continue;
+                bool clean_patch = true;
+                for (int dy = -kPatchR; dy <= kPatchR && clean_patch; ++dy)
+                    for (int dx = -kPatchR; dx <= kPatchR; ++dx)
+                        if (c.mask[size_t(y + dy) * cw + (x + dx)] || c.dist[size_t(y + dy) * cw + (x + dx)] >= 0.36f) {
+                            clean_patch = false;
+                            break;
+                        }
+                if (!clean_patch) continue;
+                std::array<float, size_t(kPatchSide) * kPatchSide * 3> pt{};
+                double sum = 0, sum2 = 0;
+                for (int dy = -kPatchR; dy <= kPatchR; ++dy)
+                    for (int dx = -kPatchR; dx <= kPatchR; ++dx) {
+                        const size_t si = size_t(y + dy) * cw + (x + dx), di = size_t(dy + kPatchR) * kPatchSide + (dx + kPatchR);
+                        const float rv = det[si * 3];
+                        sum += rv, sum2 += double(rv) * rv;
+                        for (int k = 0; k < 3; ++k) pt[di * 3 + k] = det[si * 3 + k];
+                    }
+                constexpr double kCount = kPatchSide * kPatchSide;
+                const double mean = sum / kCount;
+                if (sum2 / kCount - mean * mean > 12.25) pool.push_back(pt);  // std > 3.5
+            }
+        decoded.push_back(std::move(c));
+    }
+
+    auto lnoise = [](u32& state, int grid, int cw, int ch) {
+        auto next_f = [&] {
+            state ^= state << 13, state ^= state >> 17, state ^= state << 5;
+            return (state & 0xFFFFFFu) / float(0xFFFFFFu) * 2.f - 1.f;
+        };
+        std::vector<float> g(size_t(grid) * grid), out_n(size_t(cw) * ch);
+        for (float& v : g) v = next_f();
+        for (int y = 0; y < ch; ++y)
+            for (int x = 0; x < cw; ++x) {
+                const float fx = (x + 0.5f) / cw * (grid - 1), fy = (y + 0.5f) / ch * (grid - 1);
+                const int ix = std::min(grid - 2, int(fx)), iy = std::min(grid - 2, int(fy));
+                const float tx = fx - ix, ty = fy - iy;
+                const float a = g[size_t(iy) * grid + ix] * (1 - tx) + g[size_t(iy) * grid + ix + 1] * tx;
+                const float b = g[size_t(iy + 1) * grid + ix] * (1 - tx) + g[size_t(iy + 1) * grid + ix + 1] * tx;
+                out_n[size_t(y) * cw + x] = a * (1 - ty) + b * ty;
+            }
+        return out_n;
+    };
+
+    out.reserve(decoded.size());
+    for (size_t ci = 0; ci < decoded.size(); ++ci) {
+        const Cell& c = decoded[ci];
+        const int cw = c.w, ch = c.h;
+        float mean[3]{};
+        int cnt = 0;
+        for (size_t i = 0; i < c.mask.size(); ++i)
+            if (!c.mask[i] && c.dist[i] < 0.32f) {
+                for (int k = 0; k < 3; ++k) mean[k] += c.rgb[i * 3 + k];
+                ++cnt;
+            }
+        if (cnt)
+            for (float& m : mean) m /= cnt;
+        std::vector<float> low = c.rgb, low_tmp = c.rgb;
+        for (size_t i = 0; i < c.mask.size(); ++i)
+            if (c.mask[i])
+                for (int k = 0; k < 3; ++k) low[i * 3 + k] = mean[k];
+        for (int iter = 0; iter < 200; ++iter) {
+            blur_step(low_tmp, low, cw, ch, 3, &c.mask);
+            low.swap(low_tmp);
+        }
+        u32 rng = u32(101 + ci * 101);
+        const std::vector<float> n1 = lnoise(rng, 7, cw, ch), n2 = lnoise(rng, 13, cw, ch);
+        for (size_t i = 0; i < c.mask.size(); ++i) {
+            const float clouds = n1[i] * 0.65f + n2[i] * 0.35f;
+            const float dome = std::clamp(1.f - (c.dist[i] / 0.29f) * (c.dist[i] / 0.29f), 0.f, 1.f);
+            low[i * 3 + 0] += dome * (22.f + clouds * 18.f);
+            low[i * 3 + 1] += dome * (7.5f + clouds * 6.f);
+            low[i * 3 + 2] += dome * (5.5f + clouds * 4.5f);
+        }
+        std::vector<float> acc_det(size_t(cw) * ch * 3), acc_w2(size_t(cw) * ch);
+        if (!pool.empty()) {
+            float win[kPatchSide][kPatchSide]{};
+            for (int dy = -kPatchR; dy <= kPatchR; ++dy)
+                for (int dx = -kPatchR; dx <= kPatchR; ++dx) {
+                    const float t = std::clamp(1.f - std::hypot(float(dx), float(dy)) / (kPatchR + 0.5f), 0.f, 1.f);
+                    win[dy + kPatchR][dx + kPatchR] = t * t * (3.f - 2.f * t);
+                }
+            for (int gy = 18; gy < ch - 18; gy += 4)
+                for (int gx = 18; gx < cw - 18; gx += 4) {
+                    if (c.dist[size_t(gy) * cw + gx] > 0.39f) continue;
+                    rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+                    const auto& pt = pool[rng % pool.size()];
+                    const int rot = (rng >> 16) & 3;
+                    const bool flip = ((rng >> 18) & 1) != 0;
+                    for (int dy = -kPatchR; dy <= kPatchR; ++dy)
+                        for (int dx = -kPatchR; dx <= kPatchR; ++dx) {
+                            const int px = dx + kPatchR, py = dy + kPatchR;
+                            int sx = rot == 0 ? px : rot == 1 ? py : rot == 2 ? kPatchSide - 1 - px : kPatchSide - 1 - py;
+                            int sy = rot == 0 ? py : rot == 1 ? kPatchSide - 1 - px : rot == 2 ? kPatchSide - 1 - py : px;
+                            if (flip) sx = kPatchSide - 1 - sx;
+                            const float wv = win[py][px];
+                            const size_t di = size_t(gy + dy) * cw + (gx + dx), si = size_t(sy) * kPatchSide + sx;
+                            for (int k = 0; k < 3; ++k) acc_det[di * 3 + k] += pt[si * 3 + k] * wv;
+                            acc_w2[di] += wv * wv;
+                        }
+                }
+        }
+        std::vector<float> alpha(c.mask.size()), alpha_tmp(c.mask.size());
+        for (size_t i = 0; i < c.mask.size(); ++i) alpha[i] = c.mask[i] ? 1.f : 0.f;
+        for (int iter = 0; iter < 4; ++iter) {
+            blur_step(alpha_tmp, alpha, cw, ch, 1);
+            for (size_t i = 0; i < alpha.size(); ++i) alpha[i] = std::max(alpha_tmp[i], c.mask[i] ? 0.75f : 0.f);
+        }
+        Bytes clean_rgb(size_t(cw) * ch * 3);
+        for (size_t i = 0; i < c.mask.size(); ++i) {
+            const float env = std::clamp(1.f - (c.dist[i] / 0.37f) * (c.dist[i] / 0.37f), 0.f, 1.f);
+            const float gain = (0.9f + 0.65f * env) / std::sqrt(std::max(acc_w2[i], 1e-4f));
+            const float a = std::clamp(alpha[i], 0.f, 1.f);
+            for (int k = 0; k < 3; ++k) {
+                const float synth = low[i * 3 + k] + acc_det[i * 3 + k] * gain;
+                clean_rgb[i * 3 + k] = u8(std::clamp(std::nearbyint(c.rgb[i * 3 + k] * (1.f - a) + synth * a), 0.f, 255.f));
+            }
+        }
+        out.push_back(std::move(clean_rgb));
+    }
+    return out;
+}
+
+std::vector<u8> GameGlyphCoverage(const std::filesystem::path& lang_wad, std::string_view label, int w, int h, float cap_frac,
+                                    float max_w, float max_h) {
+    if (label.empty()) return std::vector<u8>(size_t(w) * h);
+    std::string upper(label);
+    for (char& ch : upper)
+        if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+    if (const auto* glyphs = CachedAlphabet(lang_wad))
+        if (std::ranges::all_of(upper, [&](char c) { return glyphs->contains(c); }))
+            return GlyphCoverage(*glyphs, upper, w, h, max_h, max_w, true, cap_frac);
+    return KeyLegend(label, w, h, cap_frac, max_w, true);
+}
+
+Bytes PaintPumBadge(std::span<const u8> base_rgb, std::span<const u8> cov, int w, int h) {
+    Bytes out(base_rgb.begin(), base_rgb.end());
+    if (w <= 0 || h <= 0 || base_rgb.size() < size_t(w) * h * 3 || cov.size() < size_t(w) * h) return out;
+    const size_t n = size_t(w) * h;
+    std::vector<float> cf(n), sdf(n), sdf_tmp(n);
+    int y0 = h, y1 = -1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const float c = cov[size_t(y) * w + x] / 255.f;
+            cf[size_t(y) * w + x] = c;
+            if (c > 0.1f) y0 = std::min(y0, y), y1 = std::max(y1, y);
+            sdf[size_t(y) * w + x] = c > 0.35f ? 1e6f : 0.f;
+        }
+    if (y1 < y0) return out;
+    for (int y = 1; y < h - 1; ++y)
+        for (int x = 1; x < w - 1; ++x)
+            if (cf[size_t(y) * w + x] > 0.35f)
+                sdf[size_t(y) * w + x] = std::min({sdf[size_t(y) * w + x], sdf[size_t(y - 1) * w + x] + 1.f,
+                                                   sdf[size_t(y) * w + x - 1] + 1.f, sdf[size_t(y - 1) * w + x - 1] + 1.4142f,
+                                                   sdf[size_t(y - 1) * w + x + 1] + 1.4142f});
+    for (int y = h - 2; y > 0; --y)
+        for (int x = w - 2; x > 0; --x)
+            if (cf[size_t(y) * w + x] > 0.35f)
+                sdf[size_t(y) * w + x] = std::min({sdf[size_t(y) * w + x], sdf[size_t(y + 1) * w + x] + 1.f,
+                                                   sdf[size_t(y) * w + x + 1] + 1.f, sdf[size_t(y + 1) * w + x + 1] + 1.4142f,
+                                                   sdf[size_t(y + 1) * w + x - 1] + 1.4142f});
+    for (size_t i = 0; i < n; ++i)
+        sdf[i] = cf[i] > 0.35f ? sdf[i] + std::clamp(cf[i] - 0.35f, 0.f, 0.65f) : std::max(0.f, cf[i] - 0.1f);
+    std::vector<float> s_smooth = sdf;
+    auto blur = [&](std::vector<float>& dst, const std::vector<float>& src, bool take_max) {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float avg = 0.25f * (src[size_t(std::max(0, y - 1)) * w + x] + src[size_t(std::min(h - 1, y + 1)) * w + x] +
+                                           src[size_t(y) * w + std::max(0, x - 1)] + src[size_t(y) * w + std::min(w - 1, x + 1)]);
+                dst[size_t(y) * w + x] = take_max ? std::max(src[size_t(y) * w + x], avg) : avg;
+            }
+    };
+    for (int i = 0; i < 2; ++i) blur(sdf_tmp, s_smooth, false), s_smooth.swap(sdf_tmp);
+
+    std::vector<float> sh(n), outline = cf, glow = cf;
+    for (int y = 3; y < h; ++y)
+        for (int x = 2; x < w; ++x) sh[size_t(y) * w + x] = cf[size_t(y - 3) * w + (x - 2)];
+    for (int i = 0; i < 3; ++i) blur(sdf_tmp, sh, false), sh.swap(sdf_tmp);
+    for (int i = 0; i < 2; ++i) blur(sdf_tmp, outline, true), outline.swap(sdf_tmp);
+    for (int i = 0; i < 18; ++i) blur(sdf_tmp, glow, false), glow.swap(sdf_tmp);
+
+    const float inv_span = 1.f / std::max(1, y1 - y0);
+    for (int y = 0; y < h; ++y) {
+        const float t = std::clamp((y - y0) * inv_span, 0.f, 1.f);
+        const float br = 248.f - t * 25.f, bg = 180.f - t * 125.f, bb = 22.f - t * 19.f;
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            const float c = cf[i];
+            const float gx = 0.5f * (s_smooth[size_t(y) * w + std::min(w - 1, x + 1)] - s_smooth[size_t(y) * w + std::max(0, x - 1)]);
+            const float gy = 0.5f * (s_smooth[size_t(std::min(h - 1, y + 1)) * w + x] - s_smooth[size_t(std::max(0, y - 1)) * w + x]);
+            const float gn = std::hypot(gx, gy) + 1e-4f;
+            const float slope = std::clamp(1.f - sdf[i] / 4.5f, 0.f, 1.f);
+            const float nx = (gx / gn) * slope, ny = (gy / gn) * slope;
+            const float nz = std::sqrt(std::max(0.f, 1.f - nx * nx - ny * ny));
+            const float ndotl = nx * -0.50f + ny * -0.78f + nz * 0.38f;
+            const float ridge = std::clamp((sdf[i] - 1.5f) / 3.5f, 0.f, 1.f);
+            const float shade = std::clamp(ndotl * 1.45f + 0.35f * ridge, -0.65f, 1.1f);
+            const float spec = std::pow(std::clamp(ndotl - 0.30f, 0.f, 1.f), 1.8f);
+            const float gold[3]{std::clamp(br + shade * 30.f + spec * 42.f, 110.f, 255.f),
+                                std::clamp(bg + shade * 65.f + spec * 78.f, 22.f, 248.f),
+                                std::clamp(bb + shade * 26.f + spec * 55.f, 0.f, 175.f)};
+            const float dark = std::clamp(1.f - 0.78f * std::max(sh[i] * 1.2f, outline[i] * 0.75f), 0.12f, 1.f);
+            const float g_add[3]{glow[i] * 32.f, glow[i] * 16.f, glow[i] * 2.f};
+            for (int k = 0; k < 3; ++k) {
+                const float bg_lit = (base_rgb[i * 3 + k] + g_add[k]) * dark;
+                out[i * 3 + k] = u8(std::clamp(std::nearbyint(bg_lit * (1.f - c) + gold[k] * c), 0.f, 255.f));
+            }
+        }
+    }
+    return out;
+}
+
+namespace {
+
 // The G3_PROMPTS payload prompt_models.cpp reads (little endian, offsets from the payload's start):
 // "G3PM", u32 kFormat, u32 key face RGB, u32 key ink RGB, u32 texture count, u32 text count;
-// per texture: char name[32], u32 width, height, mips, pixel bytes, native offset, Xbox offset (0: none), region count,
+// per texture: char name[32], u32 width, height, mips, pixel bytes, native offset, Xbox offset (0: none), region count, u32 flags,
 // then per region: char binding[16], u16 x0, y0, x1, y1 (texels of mip 0), u32 flags (1: upside down);
-// per text: char script[32], char xbox[16], char binding[16]; then the BC1 pixels.
+// per text: char script[32], char xbox[16], char binding[16]; then the BC1/BC3 pixels.
 struct Region { const char* binding; u16 x0, y0, x1, y1; u32 flags; };
-struct Texture { std::string name; std::span<const u8> native; Bytes xbox; u32 width, height, mips; std::vector<Region> regions; };
+struct Texture { std::string name; Bytes native, xbox; u32 width, height, mips, flags; std::vector<Region> regions; };
 struct Text { const char *script, *xbox, *binding; };
 Bytes PromptData(const std::vector<Texture>& textures, std::span<const Text> texts, u32 key_face, u32 key_ink) {
     Bytes out{'G', '3', 'P', 'M'};
@@ -989,8 +1669,10 @@ Bytes PromptData(const std::vector<Texture>& textures, std::span<const Text> tex
     for (const Texture& t : textures) {
         AppendName(out, t.name, 32);
         for (const u32 v : {t.width, t.height, t.mips, u32(t.native.size())}) Append(out, v);
-        for (const std::span<const u8> pixels : {t.native, std::span<const u8>(t.xbox)}) fixups.push_back({out.size(), pixels}), Append(out, u32(0));
+        for (const std::span<const u8> pixels : {std::span<const u8>(t.native), std::span<const u8>(t.xbox)})
+            fixups.push_back({out.size(), pixels}), Append(out, u32(0));
         Append(out, u32(t.regions.size()));
+        Append(out, t.flags);
         for (const Region& r : t.regions) {
             AppendName(out, r.binding, 16);
             for (const u16 v : {r.x0, r.y0, r.x1, r.y1}) Append(out, v);
@@ -1010,7 +1692,7 @@ Bytes PromptData(const std::vector<Texture>& textures, std::span<const Text> tex
 
 Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
     const auto defs = Definitions(wad);
-    const auto mesh = [&](std::string_view model) { return Mesh(Payload(wad, defs, std::format("MG_{}_0", model))); };
+    const auto mesh = [&](std::string_view model) { return Mesh(Payload(wad, defs, std::format("MG_{}_0", model), 0x520001)); };
     Bytes variants;
     const auto emit = [&](char prefix, std::string_view model, const std::function<Replace(const Mesh&)>& replace) {
         const Mesh m = mesh(model);
@@ -1054,23 +1736,101 @@ Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
     // L3 and R3 keep their caps for Xbox (the port writes LS and RS in their texts); the keyboard keys show the binding.
     emit('K', "310e5102", [&](const Mesh& m) { return Replace{{{1, 0}, FaceKey(m, m.At(1, 0), key)}, {{3, 0}, FaceKey(m, m.At(3, 0), key)}}; });
 
+    // Menu, Power Up Menu, and tutorial inline prompt icons: 16 native quads sized for Xbox buttons (0.77x) and keyboard keycaps (1.15x).
+    struct MenuButton {
+        const char *model, *binding, *xbox_label, *texture;
+        double unit;
+        int tile;
+        char face;
+        std::array<float, 3> ink;
+    };
+    constexpr MenuButton menu_buttons[]{
+        {"add3824e", "circle", "B", "TXBA40AFD2.DB428DFA.dds", 1.0, -1, 'B', {240, 51, 44}},
+        {"90b0d35f", "square", "X", "TX64F3D812.CD2FFD2F.dds", 1.0, -1, 'X', {0, 160, 241}},
+        {"57bb7652", "cross", "A", "TX1BBACF4D.2E0253CF.dds", 1.0, -1, 'A', {113, 222, 61}},
+        {"f77ff72e", "triangle", "Y", "TX573C282A.E4490DC0.dds", 1.0, -1, 'Y', {247, 215, 3}},
+        {"78877c1f", "l1", "LB", "TX91A47980.237DCEAF.dds", 100. / 130, -1, 0, {}},
+        {"e5f679dc", "l2", "LT", "TX6FC83ACE.80BC4E8C.dds", 100. / 130, -1, 0, {}},
+        {"d37bed71", "r1", "RB", "TX5CED5AE9.16303354.dds", 100. / 130, -1, 0, {}},
+        {"124b163a", "r2", "RT", "TX67E86446.3AAC9982.dds", 100. / 130, -1, 0, {}},
+        {"cab2c28d", "pad_up", "UP", "TXBF2035D0.1F5248F7.dds", 1.0, 0, 0, {}},
+        {"d258c72e", "pad_down", "DOWN", "TXBF2035D0.1F5248F7.dds", 1.0, 1, 0, {}},
+        {"99e737ad", "pad_left", "LEFT", "TXBF2035D0.1F5248F7.dds", 1.0, 2, 0, {}},
+        {"58ff6684", "pad_right", "RIGHT", "TXBF2035D0.1F5248F7.dds", 1.0, 3, 0, {}},
+        {"c40a997e", "options", "MENU", "TX192AE9D1.6E1F6D78.dds", 100. / 130, -1, 0, {}},
+        {"ecc1409e", "touchpad_right", "VIEW", "TXD43D1443.2B12201C.dds", 100. / 130, -1, 0, {}},
+        {"b10f15e1", "l3", "LS", "TX9AE3BA81.58410055.dds", 100. / 120, -1, 0, {}},
+        {"c30f321b", "r3", "RS", "TXFB33513A.DD087FC5.dds", 100. / 120, -1, 0, {}},
+    };
+    for (const MenuButton& b : menu_buttons) {
+        emit('X', b.model, [&](const Mesh& m) { return Replace{{{0, 0}, MenuQuad(m, b.unit, 0.77, false, b.tile)}}; });
+        emit('K', b.model, [&](const Mesh& m) { return Replace{{{0, 0}, MenuQuad(m, b.unit, 1.01 * 1.15, true, b.tile)}}; });
+    }
+
     // Textures the port republishes: the native pixels, the Xbox ones, and the keyboard legends' regions.
     std::vector<Texture> textures;
-    const auto texture = [&](std::string name, const Image& xbox, std::vector<Region> regions) {
+    const auto texture = [&](std::string name, const Image& xbox, std::vector<Region> regions, bool bc3) {
         const auto payload = Payload(wad, defs, name);
         const auto dds = std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()).find("DDS ");
-        if (dds == std::string_view::npos || std::memcmp(payload.data() + dds + 84, "DXT1", 4)) Fail(std::format("{}: expected BC1", name));
-        Texture t{std::move(name), payload.subspan(dds + 128), {}, Get<u32>(payload, dds + 16), Get<u32>(payload, dds + 12), Get<u32>(payload, dds + 28), std::move(regions)};
-        t.xbox = Bc1(xbox, t.mips);
-        if (t.xbox.size() != t.native.size()) Fail(std::format("{}: {} BC1 bytes, the native texture has {}", t.name, t.xbox.size(), t.native.size()));
-        textures.push_back(std::move(t));
+        const char* fourcc = bc3 ? "DXT5" : "DXT1";
+        if (dds == std::string_view::npos || payload.size() - dds < 128 || std::memcmp(payload.data() + dds + 84, fourcc, 4))
+            Fail(std::format("{}: expected {}", name, fourcc));
+        const u32 width = Get<u32>(payload, dds + 16), height = Get<u32>(payload, dds + 12);
+        const u32 mips = std::max(1u, Get<u32>(payload, dds + 28));
+        if (width != u32(xbox.w) || height != u32(xbox.h) || !mips || mips > u32(std::bit_width(std::max(width, height))))
+            Fail(std::format("{}: incompatible prompt atlas", name));
+        Bytes native = bc3 ? PadBc3Mips(payload.subspan(dds + 128), width, height, mips)
+                           : Bytes(payload.data() + dds + 128, payload.data() + payload.size());
+        Bytes xbox_bytes = EncodeBlocks(xbox, mips, bc3);
+        const u32 expected = ExpectedBlockBytes(width, height, mips, bc3);
+        if (native.size() != expected || xbox_bytes.size() != expected)
+            Fail(std::format("{}: unexpected {} pixel byte count", name, fourcc));
+        textures.push_back({std::move(name), std::move(native), std::move(xbox_bytes), width, height, mips, bc3 ? kTextureMenu : 0u,
+                            std::move(regions)});
     };
-    texture("TX0FFF3CCB.E7CE8D75.dds", ShoulderAtlas(glyphs, "RB", "RT"), {{"r1", 64, 128, 192, 256, 0}, {"r2", 64, 0, 192, 128, 1}});
-    texture("TXFB91136E.B22AD3A4.dds", ShoulderAtlas(glyphs, "LB", "LT"), {{"l1", 64, 128, 192, 256, 0}, {"l2", 64, 0, 192, 128, 1}});
+    texture("TX0FFF3CCB.E7CE8D75.dds", ShoulderAtlas(glyphs, "RB", "RT"), {{"r1", 64, 128, 192, 256, 0}, {"r2", 64, 0, 192, 128, 1}}, false);
+    texture("TXFB91136E.B22AD3A4.dds", ShoulderAtlas(glyphs, "LB", "LT"), {{"l1", 64, 128, 192, 256, 0}, {"l2", 64, 0, 192, 128, 1}}, false);
     const std::tuple<char, const char*, const char*, std::array<float, 3>> face_textures[]{  // the inks are the controller's (sRGB)
         {'Y', "TXE8889579.E5F96F15.dds", "triangle", {247, 215, 3}}, {'X', "TX1F5FC983.E279E7A6.dds", "square", {0, 160, 241}},
         {'A', "TX7FF61BF7.CC842B4F.dds", "cross", {113, 222, 61}}, {'B', "TX9D590CC8.27D5BB88.dds", "circle", {240, 51, 44}}};
-    for (const auto& [letter, name, binding, ink] : face_textures) texture(name, FaceTexture(letter, ink), {{binding, 0, 0, 128, 128, 0}});
+    for (const auto& [letter, name, binding, ink] : face_textures)
+        texture(name, FaceTexture(letter, ink), {{binding, 0, 0, 128, 128, 0}}, false);
+    std::set<std::string_view> added_menu;
+    for (const MenuButton& b : menu_buttons) {
+        if (!added_menu.insert(b.texture).second) continue;
+        const auto payload = Payload(wad, defs, b.texture);
+        const auto dds = std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()).find("DDS ");
+        if (dds == std::string_view::npos || payload.size() - dds < 128) Fail(std::format("{}: missing DDS header", b.texture));
+        const int w = int(Get<u32>(payload, dds + 16)), h = int(Get<u32>(payload, dds + 12));
+        if (b.tile >= 0) {
+            const u16 hw = u16(w / 2), hh = u16(h / 2), fw = u16(w), fh = u16(h);
+            texture(b.texture, MenuDpadImage(glyphs, w, h),
+                    {{"pad_up", 0, 0, hw, hh, 0}, {"pad_down", hw, 0, fw, hh, 0},
+                     {"pad_left", 0, hh, hw, fh, 0}, {"pad_right", hw, hh, fw, fh, 0}}, true);
+        } else {
+            Image xbox = b.face ? MenuFaceImage(b.face, b.ink, w, h) : MenuKeyImage(glyphs, b.xbox_label, w, h, true);
+            texture(b.texture, xbox, {{b.binding, 0, 0, u16(w), u16(h), 0}}, true);
+        }
+    }
+    {   // Power Up Menu header L1/R1 tab buttons inside the 1024x1024 DXT1 PUM sheet (only cells (4,4) and (5,4) change).
+        std::string name = "TX717943C8.BB70650A.dds";
+        const auto payload = Payload(wad, defs, name);
+        const auto dds = std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()).find("DDS ");
+        if (dds == std::string_view::npos || payload.size() - dds < 128 || std::memcmp(payload.data() + dds + 84, "DXT1", 4))
+            Fail(std::format("{}: expected DXT1", name));
+        const u32 width = Get<u32>(payload, dds + 16), height = Get<u32>(payload, dds + 12), mips = std::max(1u, Get<u32>(payload, dds + 28));
+        Bytes native(payload.data() + dds + 128, payload.data() + payload.size());
+        constexpr std::array<int, 4> cells[]{{732, 684, 876, 828}, {876, 684, 1020, 828}};
+        const auto bases = CleanPumCells(native, width, height, cells);
+        if (bases.size() != 2) Fail(std::format("{}: incompatible PUM atlas", name));
+        const Bytes lb = PaintPumBadge(bases[0], GlyphCoverage(glyphs, "LB", 144, 144, 0.52f, 0.65f, true, 0.39f), 144, 144);
+        const Bytes rb = PaintPumBadge(bases[1], GlyphCoverage(glyphs, "RB", 144, 144, 0.52f, 0.65f, true, 0.39f), 144, 144);
+        const AtlasPatch patches[]{{732, 684, 876, 828, lb}, {876, 684, 1020, 828, rb}};
+        Bytes xbox_bytes = PatchBc1Atlas(native, width, height, mips, patches);
+        if (xbox_bytes.empty()) Fail(std::format("{}: incompatible PUM atlas", name));
+        textures.push_back({std::move(name), std::move(native), std::move(xbox_bytes), width, height, mips, kTexturePartial,
+                            {{"l1", 732, 684, 876, 828, 0}, {"r1", 876, 684, 1020, 828, 0}}});
+    }
 
     constexpr Text texts[]{{"SCP_L3Text", "LS", "l3"}, {"SCP_RL3Text", "RS", "r3"}};
     Bytes out(wad.begin(), wad.end());
@@ -1090,8 +1850,8 @@ bool BuildWad(const std::filesystem::path& ui_wad, const std::filesystem::path& 
 #endif
     try {
         const Bytes wad = ReadFile(ui_wad);
-        if (wad.size() != kUiWadSize || XXH3_64bits(wad.data(), wad.size()) != kUiHash) Fail("unsupported R_UI.WAD revision");
         const Bytes out = Build(wad, PromptAlphabet(ui_wad.parent_path() / "R_LANG_EN.WAD"));
+        if (out.size() > kUiWadLimit) Fail("prompt variants exceed the R_UI.WAD memory budget");
         std::filesystem::create_directories(output.parent_path());
         {
             std::ofstream file(temporary, std::ios::binary | std::ios::trunc);

@@ -129,10 +129,9 @@ State GameController::ReportLocked() const {
     State report = m_state;
     if (m_touch_linger.until && !report.touchpad[0].state && Libraries::Kernel::sceKernelGetProcessTime() < m_touch_linger.until)
         report.touchpad[0] = m_touch_linger.touch;
-    if (m_dodge.enabled) {
-        const bool dodging = m_dodge.held || report.time < m_dodge.until;
-        report.axes[std::to_underlying(Axis::RightX)] = dodging ? m_dodge.x : 128;
-        report.axes[std::to_underlying(Axis::RightY)] = dodging ? m_dodge.y : 128;
+    if (m_dodge.enabled && (m_dodge.held || report.time < m_dodge.until)) {
+        report.axes[std::to_underlying(Axis::RightX)] = m_dodge.x;
+        report.axes[std::to_underlying(Axis::RightY)] = m_dodge.y;
     }
     return report;
 }

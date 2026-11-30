@@ -1,17 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <span>
+#include <string_view>
+#include <vector>
 
 // R_UI.PROMPTS.WAD from the game's own R_UI.WAD and R_LANG_EN.WAD (prompt_wad.cpp; the art comes from tools/prompt-models).
 namespace Gow3::PromptModels {
 // The G3_PROMPTS record's version: raise it whenever the generated meshes or textures change, so older files are made again.
-inline constexpr std::uint32_t kFormat = 2;
-inline constexpr std::uint32_t kUiWadSize = 0x1a812d0;
-inline constexpr std::uint32_t kVariantCount = 19;
+inline constexpr std::uint32_t kFormat = 5;
+inline constexpr std::uint32_t kUiWadLimit = 40 * 1024 * 1024;
+inline constexpr std::uint32_t kVariantCount = 51;  // 19 3D world prompts + 32 2D menu/tutorial/PUM prompt variants
+inline constexpr std::uint32_t kTextureMenu = 1;    // BC3/DXT5 unlit menu key texture (vs BC1 3D world atlas)
+inline constexpr std::uint32_t kTexturePartial = 2; // BC1 atlas where only listed regions are patched (preserving unrelated icons)
 
-// Writes `output`; false (logged) when `ui_wad` is not the supported CUSA01715 R_UI.WAD or a source is unreadable.
+struct AtlasPatch {
+    std::uint16_t x0, y0, x1, y1;
+    std::span<const std::uint8_t> rgb;  // (x1 - x0) * (y1 - y0) * 3 bytes
+};
+
+// Writes `output` from the local WADs. Logs unavailable or incompatible prompt assets.
 bool BuildWad(const std::filesystem::path& ui_wad, const std::filesystem::path& output);
 void EncodeBc1Block(const std::uint8_t (&texels)[16][3], std::uint8_t* out);
+void EncodeBc3Block(const std::uint8_t (&texels)[16][4], std::uint8_t* out);
+std::vector<std::uint8_t> PatchBc1Atlas(std::span<const std::uint8_t> base, std::uint32_t w, std::uint32_t h, std::uint32_t mips,
+                                        std::span<const AtlasPatch> patches);
+void PaintKeycap(std::span<const std::uint8_t> legend, std::uint8_t* rgba, int stride, int w, int h,
+                 std::array<std::uint8_t, 3> ink = {250, 245, 229});
+std::vector<std::uint8_t> KeyLegend(std::string_view label, int w, int h, float max_height = 0.85f, float max_width = 0.84f,
+                                    bool aspect_correct = false);
+std::vector<std::vector<std::uint8_t>> CleanPumCells(std::span<const std::uint8_t> native_bc1, std::uint32_t w, std::uint32_t h,
+                                                     std::span<const std::array<int, 4>> cells);
+std::vector<std::uint8_t> GameGlyphCoverage(const std::filesystem::path& lang_wad, std::string_view label, int w, int h,
+                                            float cap_frac = 0.39f, float max_w = 0.65f, float max_h = 0.52f);
+std::vector<std::uint8_t> PaintPumBadge(std::span<const std::uint8_t> base_rgb, std::span<const std::uint8_t> cov, int w, int h);
 }

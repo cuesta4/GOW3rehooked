@@ -82,10 +82,6 @@ constexpr int photo_action = int(std::ranges::find_if(actions, [](const Action& 
 // Dodge and the photo mode take an input without taking it from the action that has it (most gamepads lack spare buttons).
 bool SharesInput(int index) { return index == dodge_action || index == photo_action; }
 
-bool IsRightStickAction(int index) {
-    return std::string_view(actions[index].output).starts_with("axis_right_");
-}
-
 // The controller inputs a binding can take, by their name in the input config, and the key ImGui reports them as. Xbox and
 // PlayStation controllers both arrive as these PlayStation buttons.
 struct PadInput { std::string_view token; Glyph glyph; ImGuiKey key; };
@@ -403,7 +399,7 @@ void Screen::Bind(int index, std::string_view token) {
 void Screen::BindKey(int index, const std::string& token) {
     const std::string previous = keys[index].empty() ? std::string{} : keys[index].front();
     for (int k = 1; k < action_count && !SharesInput(index); ++k) {
-        if (SharesInput(k) || (single_dodge && !ControlVisible(k))) continue; // keep the directional binds for when the mode is off
+        if (SharesInput(k)) continue;
         const auto at = std::ranges::find(keys[k], token);
         if (k == index || at == keys[k].end()) continue;
         if (previous.empty() || std::ranges::find(keys[k], previous) != keys[k].end()) keys[k].erase(at);
@@ -425,8 +421,7 @@ void Screen::Reset(int index) {
 }
 
 bool Screen::ControlVisible(int index) const {
-    if (index == dodge_action) return single_dodge;
-    return !single_dodge || !IsRightStickAction(index);
+    return index != dodge_action || single_dodge;
 }
 
 void Screen::SetDodgeMode(bool enabled) {
@@ -1056,7 +1051,7 @@ void Screen::Draw() {
             const auto effective = [&](int k) { return bound[k].empty() ? std::string(actions[k].fallback) : bound[k]; };
             const std::string previous = effective(capturing);
             for (int k = 1; k < action_count && !SharesInput(capturing); ++k) {
-                if (k == capturing || SharesInput(k) || (single_dodge && !ControlVisible(k)) || effective(k) != input.token) continue;
+                if (k == capturing || SharesInput(k) || effective(k) != input.token) continue;
                 if (!previous.empty()) Bind(k, previous);
             }
             Bind(capturing, input.token);

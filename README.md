@@ -91,6 +91,7 @@ The game stores its settings, saves and diagnostics in `_rehooked_`:
 | `settings/config.cfg` | Your Rehooked settings. See [Tools](#tools) for the in-game reset. |
 | `saves/` | Your saves |
 | `shader_cache/` | Translated shaders, and the shader recipes from the ZIP, which grow as you play |
+| `textures/R_UI.PROMPTS.WAD` | Cache for the [3D interaction prompts](#3d-interaction-prompts) |
 | `gow3.log` | A log, which grows with every launch |
 | `GOW3-debug-<date>_<time>.zip` | Diagnostics of one session run with the debug launcher (F9 frame dumps, automatically collected glitches), split into `.part1.zip`, `.part2.zip` and so on past 24 MB, see [Reporting bugs](#reporting-bugs) |
 | `GOW3-crash-<date>_<time>.dmp` | Written when the game crashes, see [Reporting bugs](#reporting-bugs) |
@@ -118,7 +119,7 @@ Performance is the main goal of the project. Both screenshots show the same scen
 
 The game can render at resolutions from 480p up to 5120x2880, with 1080p as the PS4 original. The higher, the heavier. The frame rate can be 30, 40, 60, 120, 240 or 480 FPS, with deltatime.
 
-Besides the original 16:9, the game can fill 16:10, 21:9 and 32:9 ultrawide, 4:3 and 5:4 displays. The camera shows more of the scene to the sides, and the HUD, menus and loading screens keep their place near the edges of the screen.
+The game supports 16:9, 16:10, 21:9, 32:9, 4:3 and 5:4. Wider screens show more of the scene. On ultrawide, menus and HUD elements such as the combo rating and the Photo Mode HUD stay near the screen edges.
 
 ### Image quality
 
@@ -133,6 +134,8 @@ When the game's resolution and your monitor's differ, the image needs to be resi
 A shader is a small program the graphics card runs to draw a surface or an effect. The game's shaders were written for the PS4's GPU, so each one has to be translated before your graphics card can run it. Emulators usually translate a shader the first time the game needs it, in the middle of gameplay, and that pause is the familiar shader stutter.
 
 GOW3rehooked translates the game's shaders before gameplay instead, behind a progress screen at startup. This mode is called AOT (ahead of time) and is the default. The work is spread over up to four launches, so the first one isn't a long wait, and the results are saved for the next launches. The ZIP brings recipes for every shader variant met in a complete playthrough, and the first launch prepares all of them before the rest. On the experimental fallbacks for older GPUs, the same screen also prepares the graphics pipelines, a longer step on weak GPUs.
+
+After some updates, you'll see the preparation screen again while the game rebuilds its shader cache.
 
 JIT (just in time) translates a shader when the game first needs it. With AOT it stays active as a safety net for any shader the preparation didn't catch, so nothing goes missing. It can also be used alone, with no preparation screen. Holding Esc, Circle (PlayStation controllers) or B (other gamepads) on the preparation screen skips it, and the game then restarts once with JIT alone.
 
@@ -151,15 +154,17 @@ You can play with a gamepad or with keyboard and mouse. Open **Controls and Extr
 - **Cheats & Patches** holds the controller's vibration strength, cheats and visual patches. They apply as soon as you change them and stay as you left them for the next launch.
 - **Help** explains each Rehooked setting.
 
-On the keyboard, press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page Up** and **Page Down** to switch tabs, **Enter** or **Space** to activate the selected option, and **Esc** to go back.
+You can also bind the Xbox Guide button or the PlayStation PS button.
+
+Press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page Up** and **Page Down** to switch tabs, **Enter** or **Space** to confirm, and **Esc** to go back. You can also use the D-pad to move through the Controls and save lists.
 
 The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or DualSense, and Xbox-style buttons for other gamepads.
 
 | Option | What it does |
 | --- | --- |
 | Vibration | Strength of the controller's vibration, from 0% (off) to **100%** (the game's own). |
-| Motion Blur | Blurs the image when the camera or an object moves quickly. On by default. |
-| Depth of Field | Blurs the background in cutscenes and close-ups. On by default. |
+| Motion Blur | Adds blur during fast movement. |
+| Depth of Field | Blurs the background in cutscenes and close-ups. |
 | Infinite Health | Kratos's health stays full. |
 | Infinite Magic | The magic meter stays full. |
 | Infinite Item Meter | The item meter stays full: the Bow of Apollo, the Head of Helios and the Boots of Hermes never run dry. |
@@ -169,7 +174,7 @@ The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or Dua
 | Unlock Chaos Difficulty | Chaos can be chosen in New Game without finishing the game first. |
 | Automatic QTE | Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations. |
 
-Every cheat is off by default.
+Motion blur and depth of field are on when you first launch the game. You can turn them off here. Cheats are off by default.
 
 Thanks to the people involved in developing, researching and porting these cheats and patches: **SpartanPort** and **Celogamez**.
 
@@ -185,6 +190,12 @@ Thanks to the people involved in developing, researching and porting these cheat
     <td align="center">Help</td>
   </tr>
 </table>
+
+#### 3D interaction prompts
+
+The prompts switch as you play. Xbox-style controllers show colored A, B, X and Y buttons. Keyboard and mouse show the key or mouse button you assigned. PlayStation controllers show the original buttons.
+
+Rehooked builds the new prompts from your game files on first launch.
 
 #### Tools
 
@@ -293,6 +304,8 @@ Report problems on the [Issues](../../issues) page, after checking that yours is
    - where in the game it happens (a save from `_rehooked_/saves` made just before the problem helps);
    - your settings;
    - your CPU, GPU, driver version and operating system version.
+
+In debug mode, press **F2** to freeze the game. Press **→** once per frame you want to advance, then press **F2** again to resume.
 
 If you are asked for a more detailed capture, add `--debug=2` to the debug launcher. It is slower than the default debug mode.
 

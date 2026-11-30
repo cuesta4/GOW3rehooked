@@ -734,11 +734,11 @@ void ParseInputConfig(const std::string& game_id) {
         ProcessLine();
     }
     config_stream.close();
-    std::erase_if(connections, [dodge_enabled](const BindingConnection& binding) {
-        const auto& out = *binding.output;
-        return dodge_enabled ? (out.axis == SDL_GAMEPAD_AXIS_RIGHTX || out.axis == SDL_GAMEPAD_AXIS_RIGHTY)
-                             : out.button == DODGE_BUTTON;
-    });
+    if (!dodge_enabled) {
+        std::erase_if(connections, [](const BindingConnection& binding) {
+            return binding.output->button == DODGE_BUTTON;
+        });
+    }
     if (dodge_enabled != SingleButtonDodge()) {
         for (int i = 0; i < 4; ++i) ControllerOutput::controllers[i]->SetSingleButtonDodge(dodge_enabled);
         single_button_dodge.store(dodge_enabled, std::memory_order_relaxed);

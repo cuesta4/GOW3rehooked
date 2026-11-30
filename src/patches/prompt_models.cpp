@@ -27,8 +27,8 @@ enum Mode : int { PlayStation, Xbox, Keyboard };
 struct Region { std::string binding; u16 x0, y0, x1, y1; bool flipped; };
 struct Texture {
     std::string name;
-    u32 width, height, mips;
-    std::vector<u8> native, xbox;  // linear BC1 mip chains
+    u32 width, height, mips, flags;
+    std::vector<u8> native, xbox;  // linear BC1/BC3 mip chains
     std::vector<Region> regions;   // the keyboard keys' legends
     std::vector<u64> objects;      // the resident textures of the name (011C8750's 128-byte objects); R_PERM has a circle
     int shown = -1;                // the mode its pixels show
@@ -59,14 +59,17 @@ struct Text {
 };
 
 std::mutex lock;
-std::filesystem::path wad_path;
+std::filesystem::path wad_path, lang_wad_path;
 bool loaded = false;
+bool start_token_ready = false;
 u32 key_face = 0, key_ink = 0;
 std::vector<Texture> textures;
 std::vector<Text> texts;
 std::unordered_map<std::string, u64> early;  // textures created before R_UI opened (R_PERM's circle), by name
 std::unordered_map<std::string, Site> sites;  // by the native mesh's name (MG_...)
 std::atomic<u32> captures{0};
+std::atomic<bool> active{false}, pending_text_rebuild{false};
+std::atomic<int> current_mode{PlayStation};
 
 template <class T> T Read(const u8* p) { T v; std::memcpy(&v, p, sizeof(v)); return v; }
 
@@ -95,16 +98,16 @@ template <class F> bool ForEachPart(u8* mesh, F&& f) {
 }
 
 // The metadata record follows the original WAD, and the mesh records extend to EOF.
-bool Load(const std::filesystem::path& path) {
+bool Load(const std::filesystem::path& path, u64 ui_size) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     const auto file_size = in.tellg();
     u8 header[64];
-    if (file_size < std::streamoff(kUiWadSize + sizeof(header)) || file_size > 40 * 1024 * 1024 ||
-        !in.seekg(kUiWadSize) || !in.read(reinterpret_cast<char*>(header), sizeof(header)) || Read<u32>(header) != 0x16 ||
+    if (file_size < std::streamoff(ui_size + sizeof(header)) || file_size > kUiWadLimit ||
+        !in.seekg(ui_size) || !in.read(reinterpret_cast<char*>(header), sizeof(header)) || Read<u32>(header) != 0x16 ||
         std::memcmp(header + 8, "G3_PROMPTS", sizeof("G3_PROMPTS")))
         return false;
     const u32 size = Read<u32>(header + 4);
-    if (size < 24 || kUiWadSize + sizeof(header) + size > u64(file_size)) return false;
+    if (size < 24 || ui_size + sizeof(header) + size > u64(file_size)) return false;
     std::vector<u8> data(size);
     if (!in.read(reinterpret_cast<char*>(data.data()), data.size()) || std::memcmp(data.data(), "G3PM", 4) ||
         Read<u32>(data.data() + 4) != kFormat)
@@ -112,7 +115,7 @@ bool Load(const std::filesystem::path& path) {
     const u8* p = data.data() + 8;
     const auto end = data.data() + data.size();
     const u32 count = Read<u32>(p + 8), text_count = Read<u32>(p + 12);
-    if (count != 6 || text_count != 2) return false;
+    if (count != 20 || text_count != 2) return false;
     p += 16;
     decltype(textures) cached_textures;
     decltype(texts) cached_texts;
@@ -122,20 +125,22 @@ bool Load(const std::filesystem::path& path) {
                                                            : std::vector<u8>{};
     };
     for (u32 i = 0; i < count; ++i) {
-        if (end - p < 60) return false;
+        if (end - p < 64) return false;
         Texture t{std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), 32))};
         t.width = Read<u32>(p + 32), t.height = Read<u32>(p + 36), t.mips = Read<u32>(p + 40);
         const u32 size = Read<u32>(p + 44);
-        if (!t.width || !t.height || t.width > 256 || t.height > 256 ||
+        t.flags = Read<u32>(p + 60);
+        if (!t.width || !t.height || t.width > 1024 || t.height > 1024 ||
             !t.mips || t.mips > u32(std::bit_width(std::max(t.width, t.height))))
             return false;
-        u32 bc1_size = 0;
+        const u32 block_bytes = (t.flags & kTextureMenu) ? 16u : 8u;
+        u32 block_size = 0;
         for (u32 level = 0; level < t.mips; ++level)
-            bc1_size += 8 * std::max(1u, ((t.width >> level) + 3) / 4) * std::max(1u, ((t.height >> level) + 3) / 4);
-        if (size != bc1_size) return false;
+            block_size += block_bytes * std::max(1u, ((t.width >> level) + 3) / 4) * std::max(1u, ((t.height >> level) + 3) / 4);
+        if (size != block_size) return false;
         t.native = blob(Read<u32>(p + 48), size), t.xbox = blob(Read<u32>(p + 52), size);
         const u32 regions = Read<u32>(p + 56);
-        p += 60;
+        p += 64;
         if (t.native.empty() || t.xbox.empty() || regions > (end - p) / 28) return false;
         for (u32 r = 0; r < regions; ++r, p += 28) {
             Region region{std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), 16)),
@@ -148,7 +153,7 @@ bool Load(const std::filesystem::path& path) {
     const auto field = [](const u8* at, size_t size) { return std::string(reinterpret_cast<const char*>(at), strnlen(reinterpret_cast<const char*>(at), size)); };
     if (text_count > (end - p) / 64) return false;
     for (u32 i = 0; i < text_count; ++i, p += 64) cached_texts.push_back({field(p, 32), field(p + 32, 16), field(p + 48, 16)});
-    u64 at = kUiWadSize + sizeof(header) + ((data.size() + 15) & ~15ull);
+    u64 at = ui_size + sizeof(header) + ((data.size() + 15) & ~15ull);
     for (u32 i = 0; i < kVariantCount; ++i) {
         if (at + sizeof(header) > u64(file_size) || !in.seekg(at) || !in.read(reinterpret_cast<char*>(header), sizeof(header))) return false;
         const auto* name_bytes = reinterpret_cast<const char*>(header + 8);
@@ -165,6 +170,7 @@ bool Load(const std::filesystem::path& path) {
     for (auto& t : textures)
         if (const auto e = early.find(t.name); e != early.end()) t.objects.push_back(e->second), t.shown = PlayStation;
     loaded = true;
+    active.store(true, std::memory_order_release);
     Log(std::format("Prompt models: {} textures, {} meshes with Xbox or keyboard versions, {} texts", textures.size(), sites.size(),
                     texts.size()));
     return true;
@@ -215,30 +221,35 @@ float LineWidth(stbtt_fontinfo* font, std::string_view text, float scale) {
 }
 
 // Coverage (0..255) of the label centered in a w x h key face; two lines when one would be too small.
-std::vector<u8> Legend(std::string_view label, int w, int h) {
+} // namespace
+
+std::vector<u8> KeyLegend(std::string_view label, int w, int h, float max_height, float max_width, bool aspect_correct) {
     std::vector<u8> coverage(size_t(w) * h);
     auto* font = Font();
     if (!font || label.empty()) return coverage;
     int ascent, descent, gap;
     stbtt_GetFontVMetrics(font, &ascent, &descent, &gap);
+    const float aspect_x = aspect_correct ? float(w) / float(h) : 1.f;
     std::vector<std::string_view> lines{label};
-    float scale = stbtt_ScaleForPixelHeight(font, h * 0.85f);
-    scale *= std::min(1.f, w * 0.84f / LineWidth(font, label, scale));
-    if (const auto space = label.rfind(' '); space != label.npos && scale < stbtt_ScaleForPixelHeight(font, h * 0.45f)) {
+    float scale_y = stbtt_ScaleForPixelHeight(font, h * max_height);
+    scale_y *= std::min(1.f, w * max_width / std::max(1.f, LineWidth(font, label, scale_y * aspect_x)));
+    if (const auto space = label.rfind(' '); space != label.npos && scale_y < stbtt_ScaleForPixelHeight(font, h * (max_height * 0.53f))) {
         lines = {label.substr(0, space), label.substr(space + 1)};
-        scale = stbtt_ScaleForPixelHeight(font, h * 0.5f);
-        scale *= std::min(1.f, w * 0.84f / std::max(LineWidth(font, lines[0], scale), LineWidth(font, lines[1], scale)));
+        scale_y = stbtt_ScaleForPixelHeight(font, h * (max_height * 0.58f));
+        scale_y *= std::min(1.f, w * max_width / std::max(1.f, std::max(LineWidth(font, lines[0], scale_y * aspect_x),
+                                                                       LineWidth(font, lines[1], scale_y * aspect_x))));
     }
-    const float cap = ascent * scale * 0.72f, pitch = cap * 1.45f;  // Cinzel is all capitals
+    const float scale_x = scale_y * aspect_x;
+    const float cap = ascent * scale_y * 0.72f, pitch = cap * 1.45f;  // Cinzel is all capitals
     float baseline = (h + cap) * 0.5f - pitch * (lines.size() - 1) * 0.5f;
     for (const auto line : lines) {
-        float x = (w - LineWidth(font, line, scale)) * 0.5f;
+        float x = (w - LineWidth(font, line, scale_x)) * 0.5f;
         for (size_t i = 0; i < line.size(); ++i) {
             const int c = u8(line[i]);
             int advance, bearing, gw, gh, gx, gy;
             stbtt_GetCodepointHMetrics(font, c, &advance, &bearing);
             const float shift = x - std::floor(x);
-            if (u8* glyph = stbtt_GetCodepointBitmapSubpixel(font, scale, scale, shift, 0, c, &gw, &gh, &gx, &gy)) {
+            if (u8* glyph = stbtt_GetCodepointBitmapSubpixel(font, scale_x, scale_y, shift, 0, c, &gw, &gh, &gx, &gy)) {
                 for (int y = 0; y < gh; ++y)
                     for (int col = 0; col < gw; ++col) {
                         const int px = int(std::floor(x)) + gx + col, py = int(baseline) + gy + y;
@@ -247,53 +258,99 @@ std::vector<u8> Legend(std::string_view label, int w, int h) {
                     }
                 stbtt_FreeBitmap(glyph, nullptr);
             }
-            x += advance * scale + (i + 1 < line.size() ? stbtt_GetCodepointKernAdvance(font, c, u8(line[i + 1])) * scale : 0);
+            x += advance * scale_x + (i + 1 < line.size() ? stbtt_GetCodepointKernAdvance(font, c, u8(line[i + 1])) * scale_x : 0);
         }
         baseline += pitch;
     }
     return coverage;
 }
 
+namespace {
 std::vector<u8> KeyboardPixels(const Texture& t) {
+    if (t.flags & kTexturePartial) {
+        std::vector<std::array<int, 4>> cells;
+        std::vector<std::string> labels;
+        cells.reserve(t.regions.size()), labels.reserve(t.regions.size());
+        for (const auto& r : t.regions) {
+            if (r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 > t.width || r.y1 > t.height) continue;
+            const auto keys = Input::KeyboardBindings(r.binding);
+            labels.push_back(keys.empty() ? std::string{} : ControlsUi::KeyLabel(keys.front()));
+            cells.push_back({int(r.x0), int(r.y0), int(r.x1), int(r.y1)});
+        }
+        const auto bases = CleanPumCells(t.native, t.width, t.height, cells);
+        std::vector<std::vector<u8>> rgbs;
+        std::vector<AtlasPatch> patches;
+        rgbs.reserve(bases.size()), patches.reserve(bases.size());
+        for (size_t i = 0; i < bases.size(); ++i) {
+            const int rw = cells[i][2] - cells[i][0], rh = cells[i][3] - cells[i][1];
+            const auto cov = GameGlyphCoverage(lang_wad_path, labels[i], rw, rh);
+            rgbs.push_back(PaintPumBadge(bases[i], cov, rw, rh));
+            patches.push_back({u16(cells[i][0]), u16(cells[i][1]), u16(cells[i][2]), u16(cells[i][3]), rgbs.back()});
+        }
+        return PatchBc1Atlas(t.native, t.width, t.height, t.mips, patches);
+    }
+    const bool menu = (t.flags & kTextureMenu) != 0;
+    const int ch = menu ? 4 : 3;
     const u32 w = t.width, h = t.height;
-    std::vector<u8> rgb(size_t(w) * h * 3);
-    const u8 face[3]{u8(key_face), u8(key_face >> 8), u8(key_face >> 16)}, ink[3]{u8(key_ink), u8(key_ink >> 8), u8(key_ink >> 16)};
-    for (size_t i = 0; i < size_t(w) * h; ++i) std::memcpy(&rgb[i * 3], face, 3);
+    std::vector<u8> px(size_t(w) * h * ch);
+    const u8 face[3]{u8(key_face), u8(key_face >> 8), u8(key_face >> 16)};
+    const u8 ink[3]{u8(key_ink), u8(key_ink >> 8), u8(key_ink >> 16)};
+    if (menu) {
+        for (size_t i = 0; i < size_t(w) * h; ++i) px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = 16;
+    } else {
+        for (size_t i = 0; i < size_t(w) * h; ++i) std::memcpy(&px[i * 3], face, 3);
+    }
     for (const auto& r : t.regions) {
         const auto keys = Input::KeyboardBindings(r.binding);
         const std::string label = keys.empty() ? std::string{} : ControlsUi::KeyLabel(keys.front());
         const int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
         if (rw <= 0 || rh <= 0 || r.x1 > w || r.y1 > h) continue;
-        const auto coverage = Legend(label, rw, rh);
+        if (menu) {
+            const auto coverage = KeyLegend(label, rw, rh, 0.44f, 0.72f, true);
+            PaintKeycap(coverage, &px[(size_t(r.y0) * w + r.x0) * 4], int(w) * 4, rw, rh);
+            continue;
+        }
+        const auto coverage = KeyLegend(label, rw, rh);
         for (int y = 0; y < rh; ++y)
             for (int x = 0; x < rw; ++x) {
                 const u8 a = coverage[size_t(r.flipped ? rh - 1 - y : y) * rw + (r.flipped ? rw - 1 - x : x)];
-                u8* texel = &rgb[(size_t(r.y0 + y) * w + r.x0 + x) * 3];
+                u8* texel = &px[(size_t(r.y0 + y) * w + r.x0 + x) * 3];
                 for (int k = 0; k < 3; ++k) texel[k] = u8((face[k] * (255 - a) + ink[k] * a + 127) / 255);
             }
     }
     std::vector<u8> out;
     out.reserve(t.native.size());
+    const size_t block_bytes = menu ? 16 : 8;
     for (u32 level = 0, lw = w, lh = h; level < t.mips; ++level) {
         for (u32 by = 0; by < std::max(1u, (lh + 3) / 4); ++by)
             for (u32 bx = 0; bx < std::max(1u, (lw + 3) / 4); ++bx) {
-                u8 texels[16][3];
-                for (u32 i = 0; i < 16; ++i) {
-                    const u32 x = std::min(bx * 4 + i % 4, lw - 1), y = std::min(by * 4 + i / 4, lh - 1);
-                    std::memcpy(texels[i], &rgb[(size_t(y) * lw + x) * 3], 3);
+                out.resize(out.size() + block_bytes);
+                u8* dst = out.data() + out.size() - block_bytes;
+                if (menu) {
+                    u8 texels[16][4];
+                    for (u32 i = 0; i < 16; ++i) {
+                        const u32 x = std::min(bx * 4 + i % 4, lw - 1), y = std::min(by * 4 + i / 4, lh - 1);
+                        std::memcpy(texels[i], &px[(size_t(y) * lw + x) * 4], 4);
+                    }
+                    EncodeBc3Block(texels, dst);
+                } else {
+                    u8 texels[16][3];
+                    for (u32 i = 0; i < 16; ++i) {
+                        const u32 x = std::min(bx * 4 + i % 4, lw - 1), y = std::min(by * 4 + i / 4, lh - 1);
+                        std::memcpy(texels[i], &px[(size_t(y) * lw + x) * 3], 3);
+                    }
+                    EncodeBc1Block(texels, dst);
                 }
-                out.resize(out.size() + 8);
-                EncodeBc1Block(texels, out.data() + out.size() - 8);
             }
         const u32 nw = std::max(1u, lw / 2), nh = std::max(1u, lh / 2);
-        std::vector<u8> next(size_t(nw) * nh * 3);
+        std::vector<u8> next(size_t(nw) * nh * ch);
         for (u32 y = 0; y < nh; ++y)
             for (u32 x = 0; x < nw; ++x)
-                for (int k = 0; k < 3; ++k) {
-                    const auto at = [&](u32 sx, u32 sy) { return rgb[(size_t(std::min(sy, lh - 1)) * lw + std::min(sx, lw - 1)) * 3 + k]; };
-                    next[(size_t(y) * nw + x) * 3 + k] = u8((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1) + 2) / 4);
+                for (int k = 0; k < ch; ++k) {
+                    const auto at = [&](u32 sx, u32 sy) { return px[(size_t(std::min(sy, lh - 1)) * lw + std::min(sx, lw - 1)) * ch + k]; };
+                    next[(size_t(y) * nw + x) * ch + k] = u8((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1) + 2) / 4);
                 }
-        rgb = std::move(next), lw = nw, lh = nh;
+        px = std::move(next), lw = nw, lh = nh;
     }
     return out;
 }
@@ -314,8 +371,12 @@ void Publish(Texture& t, int mode, u32 generation) {
     }
     for (const u64 object : t.objects) {
         const auto* o = reinterpret_cast<const u8*>(object);
-        if (Read<u16>(o + 0x1c) == t.width && Read<u16>(o + 0x1e) == t.height && Read<u16>(o + 0x22) == t.mips)
+        if (Read<u16>(o + 0x1c) == t.width && Read<u16>(o + 0x1e) == t.height && Read<u16>(o + 0x22) == t.mips) {
+            if (const u64 holder = Read<u64>(o + 0x78))
+                if (const u64 dest = Read<u64>(reinterpret_cast<const u8*>(holder) + 0x20))
+                    Core::Memory::Instance()->InvalidateMemory(dest, std::max<u64>(4096, pixels->size()));
             Hooks::Guest<void(PS4_SYSV_ABI*)(u64, const u8*)>(0x1c7540)(object, pixels->data());
+        }
     }
     t.shown = mode, t.legends = generation;
 }
@@ -350,9 +411,13 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
     std::scoped_lock guard(lock);
     if (wad_path.empty()) {
         wad_path = game / PortDir::Root / "textures" / WadName;
-        if (!Load(wad_path)) {
-            const bool built = BuildWad(game / relative_path, wad_path);
-            if (!Load(wad_path) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
+        const auto ui_wad = game / relative_path;
+        lang_wad_path = ui_wad.parent_path() / "R_LANG_EN.WAD";
+        std::error_code error;
+        const auto ui_size = std::filesystem::file_size(ui_wad, error);
+        if (!error && ui_size > 0 && ui_size < kUiWadLimit && !Load(wad_path, ui_size)) {
+            const bool built = BuildWad(ui_wad, wad_path);
+            if (!Load(wad_path, ui_size) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
         }
         early = {};
     }
@@ -433,12 +498,43 @@ void Update() {
     const u32 capture = captures.load(std::memory_order_acquire), generation = mode == Keyboard ? Input::ConfigGeneration() : 0;
     if (mode == shown && capture == seen_captures && generation == seen_generation) return;
     std::scoped_lock guard(lock);
+    current_mode.store(mode, std::memory_order_release);
+    if (loaded && start_token_ready) {
+        const char token = mode == PlayStation ? 'S' : '!';
+        if (*Hooks::Guest<const char*>(0x350ff5) != token)
+            Core::Memory::Instance()->TryWriteBacking(Hooks::Guest<void*>(0x350ff5), &token, 1);
+    }
     for (auto& [_, site] : sites)
         for (auto& part : site.parts) Show(part, mode);
     for (auto& t : textures) Publish(t, mode, generation);
     for (const auto& t : texts)
         if (t.object) Retext(t, mode);
+    if (loaded) pending_text_rebuild.store(true, std::memory_order_release);
     shown = mode, seen_captures = capture, seen_generation = generation;
+}
+
+void OnTextTick() {
+    if (active.load(std::memory_order_acquire) && pending_text_rebuild.exchange(false, std::memory_order_acq_rel))
+        *Hooks::Guest<u32*>(0x44ea80) = 1;
+}
+
+float IconAdvanceScale(const u8* go) {
+    if (!active.load(std::memory_order_acquire) || !go) return 1.f;
+    const int mode = current_mode.load(std::memory_order_acquire);
+    if (mode == PlayStation) return 1.f;
+    const char* name = reinterpret_cast<const char*>(go + 0x10);
+    struct Entry { const char* name; float xbox, keyboard; };
+    static constexpr Entry entries[]{
+        {"gocirclebutton", 1.0f, 1.10f},   {"gosquarebutton", 1.0f, 1.10f}, {"goxbutton", 1.0f, 1.10f},
+        {"gotrianglebutton", 1.0f, 1.10f}, {"goupbutton", 1.0f, 1.10f},     {"godownbutton", 1.0f, 1.10f},
+        {"goleftbutton", 1.0f, 1.10f},     {"gorightbutton", 1.0f, 1.10f},  {"gol3", 1.0f, 1.0f},
+        {"gor3", 1.0f, 1.0f},              {"gol1button", 1.0f, 1.0f},      {"gol2button", 1.0f, 1.0f},
+        {"gor1button", 1.0f, 1.0f},        {"gor2button", 1.0f, 1.0f},      {"gostartbutton", 1.15f, 1.43f},
+        {"goselectbutton", 1.15f, 1.43f},
+    };
+    for (const Entry& e : entries)
+        if (!Hooks::CompareCaseInsensitive(name, e.name)) return mode == Keyboard ? e.keyboard : e.xbox;
+    return 1.f;
 }
 } // namespace Gow3::PromptModels
 
@@ -462,6 +558,21 @@ void PS4_SYSV_ABI CreateText(u8* object, const u8* script, u64 a, u64 b, u64 c, 
     original_text(object, script, a, b, c, d);
     PromptModels::TextCreated(object, *reinterpret_cast<const u64*>(script + 0x98) + *reinterpret_cast<const u32*>(script + 0xa4));
 }
+
+// 010F3B80 clears the text-rebuild flag (DAT_0144EA80) before scripts and text layout run.
+using TextTickFn = void(PS4_SYSV_ABI*)();
+TextTickFn original_text_tick = nullptr;
+void PS4_SYSV_ABI TextTick() {
+    original_text_tick();
+    PromptModels::OnTextTick();
+}
+
+// 010FE9D0 places an inline prompt icon in a text layout and returns its horizontal cursor advance.
+using PlaceIconFn = float(PS4_SYSV_ABI*)(float, float, u8*, const u8*);
+PlaceIconFn original_place_icon = nullptr;
+float PS4_SYSV_ABI PlaceIcon(float x, float y, u8* text, const u8* go) {
+    return original_place_icon(x, y, text, go) * PromptModels::IconAdvanceScale(go);
+}
 } // namespace
 
 void AddPromptHooks(Detours& detours) {
@@ -472,5 +583,15 @@ void AddPromptHooks(Detours& detours) {
     if (std::memcmp(Guest<const u8*>(0xf9c00), text, sizeof(text)) != 0) return;
     original_text = reinterpret_cast<TextFn>(PrepareTrampoline(0xf9c00, text));
     detours.emplace_back(0xf9c00, reinterpret_cast<const void*>(CreateText));
+    constexpr u8 text_tick[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x38};
+    constexpr u8 place_icon[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58};
+    if (std::memcmp(Guest<const u8*>(0xf3b80), text_tick, sizeof(text_tick)) == 0 &&
+        std::memcmp(Guest<const u8*>(0xfe9d0), place_icon, sizeof(place_icon)) == 0) {
+        original_text_tick = reinterpret_cast<TextTickFn>(PrepareTrampoline(0xf3b80, text_tick));
+        original_place_icon = reinterpret_cast<PlaceIconFn>(PrepareTrampoline(0xfe9d0, place_icon));
+        detours.emplace_back(0xf3b80, reinterpret_cast<const void*>(TextTick));
+        detours.emplace_back(0xfe9d0, reinterpret_cast<const void*>(PlaceIcon));
+    }
+    PromptModels::start_token_ready = std::memcmp(Guest<const char*>(0x350ff5), "StartButton", 12) == 0;
 }
 } // namespace Gow3::Hooks
