@@ -240,10 +240,12 @@ fs::path ConfiguredPath(const fs::path& config, Source source) {
     std::string json(static_cast<size_t>(size), '\0');
     if (!file.read(json.data(), json.size())) return {};
 #ifdef _WIN32
-    using winrt::Windows::Data::Json::JsonObject;
+    using namespace winrt::Windows::Data::Json;
     JsonObject object{nullptr};
     try {
-        if (!JsonObject::TryParse(winrt::to_hstring(json), object)) return {};
+        // Keep the factory scoped to the current COM apartment.
+        const auto factory = winrt::try_get_activation_factory<JsonObject, IJsonObjectStatics>();
+        if (!factory || !factory.TryParse(winrt::to_hstring(json), object)) return {};
         if (source == Source::ShadPS4) object = object.GetNamedObject(L"General", nullptr);
         if (!object) return {};
         const auto value = object.GetNamedString(source == Source::ShadPS4 ? L"home_dir" : L"user_dir", L"");

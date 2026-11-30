@@ -358,10 +358,12 @@ struct Release {
 std::optional<Release> LatestRelease() {
     using namespace winrt::Windows::Data::Json;
     const auto body = Fetch(std::format(L"https://api.github.com/repos/{}/releases/latest", Repository), 1 << 20, 3000, 3000);
+    const auto factory = winrt::try_get_activation_factory<JsonObject, IJsonObjectStatics>();
     JsonObject root{nullptr};
-    if (!JsonObject::TryParse(winrt::to_hstring(std::string_view(reinterpret_cast<const char*>(body.data()), body.size())), root))
+    if (!factory || !factory.TryParse(winrt::to_hstring(std::string_view(reinterpret_cast<const char*>(body.data()), body.size())), root))
         return {};
-    const auto assets = root.GetNamedArray(L"assets", JsonArray());
+    const auto assets = root.GetNamedArray(L"assets", nullptr);
+    if (!assets) return {};
     for (uint32_t i = 0; i < assets.Size(); ++i) {
         if (assets.GetAt(i).ValueType() != JsonValueType::Object) continue;
         const auto asset = assets.GetObjectAt(i);
