@@ -1,13 +1,15 @@
 """Static side: Ghidra exports indexed by module and function, plus the EBOOT symbol table.
 
 Functions are found by module VA, exact name or a unique name substring. symbols.tsv (VA, name, note) supplies
-names for the EBOOT.
+names for the EBOOT; structs.tsv (struct, offset, field, type, note) names fields relative to an object.
 """
 import bisect, json, os, pathlib, re
 
 HERE = pathlib.Path(__file__).resolve().parent
 CACHE = HERE.parent / 'local' / 'gowscope'
 SYMBOLS = HERE / 'symbols.tsv'
+STRUCTS = HERE / 'structs.tsv'
+SIZES = {'u8': 1, 'i8': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'f32': 4, 'u64': 8, 'i64': 8, 'f64': 8, 'ptr': 8, 'vec3': 12, 'vec4': 16}
 MODULES = ('gow3', 'libc', 'libSceFios2')
 _HEADER = re.compile(rb'^/\* =+\r?\n \* Function: (\S+)\r?\n \* Entry: ([0-9a-fA-F]+)', re.M)
 _SYM_ADDR_RE = re.compile(r'^([A-Za-z_]\w*)(?:\+(0x[0-9a-fA-F]+|\d+))?$')
@@ -105,6 +107,31 @@ def save_symbols(syms):
     lines = ['# EBOOT VA\tname\tnote (gowscope sym add/rm; used by every gowscope output)']
     lines += [f'{va:08x}\t{name}\t{note}' for va, (name, note) in sorted(syms.items())]
     SYMBOLS.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def type_size(t): return 8 if t.endswith('*') else SIZES.get(t)  # None for an embedded struct
+
+
+def load_structs() -> dict[str, dict]:
+    """{struct: {'base': (JS, note) | None, 'fields': {offset: (field, type, note)}}}; a `base` row holds the JS that finds
+    the usual instance."""
+    structs = {}
+    if STRUCTS.exists():
+        for line in STRUCTS.read_text(encoding='utf-8').splitlines():
+            if line.strip() and not line.startswith('#'):
+                name, off, field, typ, note = (line.split('\t') + [''] * 4)[:5]
+                s = structs.setdefault(name, {'base': None, 'fields': {}})
+                if off == 'base': s['base'] = (field, note)
+                else: s['fields'][int(off, 16)] = (field, typ, note)
+    return structs
+
+
+def save_structs(structs):
+    lines = ['# struct\toffset\tfield\ttype\tnote (gowscope struct add/rm; Struct.field works wherever an address does)']
+    for name, s in sorted(structs.items()):
+        if s['base']: lines.append(f'{name}\tbase\t{s["base"][0]}\t\t{s["base"][1]}')
+        lines += [f'{name}\t{off:#x}\t{f}\t{t}\t{note}' for off, (f, t, note) in sorted(s['fields'].items())]
+    STRUCTS.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
 def where(va, decomp=None, syms=None):

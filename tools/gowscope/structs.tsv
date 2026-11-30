@@ -1,0 +1,10 @@
+# struct	offset	field	type	note (gowscope struct add/rm; Struct.field works wherever an address does)
+Actor	base	G.mainActor()		Kratos: [[0144C098]+0x18]
+Actor	0xa0	position	vec3	world position (RebaseActor writes it)
+Actor	0x1c7	flags1c7	u8	bit 0x10: controller at +0x238 is valid
+Actor	0x1cc	hp	f32	current HP, clamped to [0, maxHp] by SubtractActorHealth
+Actor	0x1d0	maxHp	f32	
+Actor	0x238	controller	ptr	valid when flags1c7 & 0x10 (ActorController)
+Actor	0x3f08	move	MoveRecord*	active move record
+Actor	0x50f8	moveFrames	u32	frames since the move started
+MoveRecord	0xc	nameHash	u32	move name hash (names from R_HERO00.WAD)

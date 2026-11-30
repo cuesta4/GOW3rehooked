@@ -178,6 +178,19 @@ const T = {  // reclass-style tools, used by the CLI
         }
         return out;
     },
+    fields(addr, list) {  // [[off, type]] from structs.tsv -> values; pointers come with what they point to
+        const p = A(addr), read = { u8: 'readU8', i8: 'readS8', u16: 'readU16', i16: 'readS16', u32: 'readU32', i32: 'readS32',
+            u64: 'readU64', i64: 'readS64', f32: 'readFloat', f64: 'readDouble' };
+        if (p.isNull()) throw new Error('struct base is null');
+        return list.map(([o, t]) => { try {
+            const q = p.add(o);
+            if (t === 'vec3' || t === 'vec4') return [0, 4, 8, 12].slice(0, t === 'vec3' ? 3 : 4).map(i => +q.add(i).readFloat().toPrecision(7));
+            if (t === 'ptr' || t.endsWith('*')) { const v = q.readPointer(), d = describe(v); return d ? `${v} ${d}` : v.toString(); }
+            if (!read[t]) return `@${q}`;  // embedded struct: inspect Struct.field
+            const v = q[read[t]]();
+            return t[0] === 'f' ? +v.toPrecision(7) : typeof v === 'number' ? v : v.toString();
+        } catch (e) { return `?? ${e.message}`; } });
+    },
     watch(addr, size, cond, seconds, max) { return watch(addr, size, cond, seconds, max); },
     // step: when the game is frozen, release that many frames once the traps are armed (it freezes again after them),
     // so writers are seen without thawing.

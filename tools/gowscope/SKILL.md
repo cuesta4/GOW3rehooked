@@ -7,7 +7,7 @@ description: One CLI for investigating the God of War III port (gow3.exe) instea
 
 `gowscope` is on PATH (`py -3.14 -m pip install -e tools/gowscope`; Frida needs a GIL Python, `find` uses 3.14t). Live commands go through
 a background daemon that keeps one Frida session open (~0.3 s per command; it starts itself and restarts when its
-code changes). Output: JSON lines (text for `fn`, `xref`, `grep`, `disasm`); errors are JSON on stderr. Exit codes:
+code changes). Output: JSON lines (text for `fn`, `xref`, `grep`, `disasm`, `struct`, `inspect`); errors are JSON on stderr. Exit codes:
 **0** ok, **1** error, **2** gow3.exe not running.
 
 ## Addresses
@@ -16,6 +16,9 @@ code changes). Output: JSON lines (text for `fn`, `xref`, `grep`, `disasm`); err
   is applied for you. Symbol names from `symbols.tsv` or `gow3.c` (with optional `+0xoff`, e.g. `BuildCameraProjection+0x14`)
   also resolve in `read`, `disasm`, `trace` (and `--caller`), `probe`, `watch`, and `snap`. Any other number is a live address.
   Anything else is JS evaluated in the game: `'G.mainActor().add(0x3f08)'`, `'va(0x0144c098).readPointer()'`.
+- **Struct paths** from `structs.tsv` resolve in the same commands: `Actor.moveFrames` is the usual instance (the struct's
+  `base` row, e.g. Kratos) plus the field offset; `Actor.move.nameHash` follows a `MoveRecord*` field; `Actor.hp@ADDR`
+  uses another instance. `read` and `watch` default to the field's size.
 - Pass `--pid PID` on any command (or set `GOWSCOPE_PID`) to target a specific `gow3.exe`; the daemon switches sessions
   automatically and fails with exit code 2 if that PID is not running.
 - Names come from `symbols.tsv` first (`gowscope sym VA NAME NOTE` adds one; commit it with the fix), then from the
@@ -28,6 +31,8 @@ gowscope fn 0x0112bf25            # decompiled C of the function containing a VA
 gowscope xref ChargedPressUpdate  # functions mentioning it: callers, installers, users of a DAT_ (VA, FUN_, DAT_, symbol)
 gowscope grep 'SCR_\w+Press' --max 20
 gowscope sym                      # list; `sym VA` shows; `sym VA NAME note...` sets; `sym VA --rm`
+gowscope struct                   # list; `struct Actor` shows its fields; `struct Actor 0x50f8 moveFrames u32 note...` sets;
+                                  # `struct Actor 0x50f8 --rm`; `struct Actor base 'G.mainActor()'` sets the usual instance
 ```
 
 `research/gow3.c` is the EBOOT export. The scope falls back to `research/all_decompiled.c` for older checkouts.
@@ -40,6 +45,8 @@ gowscope state                                   # frame, dt, delta, Kratos acto
 gowscope eval 'G.dt() * 60'                      # expression... (Promises/await supported; --timeout S)
 gowscope eval 'const a = G.mainActor(); return {pos: G.position(a), x: (G.buttons(a) >> 6) & 1}'   # ...or body
 gowscope read 'G.mainActor()' 0x100              # per qword: hex, u32 x2, f32 x2, pointer + what it points to
+gowscope inspect Actor                           # every structs.tsv field with its live value (Actor.move, Actor@ADDR)
+gowscope watch Actor.moveFrames                  # who writes that field (size from its type)
 gowscope disasm 0x0112bf1c 20                    # live code; call/jmp targets and rip-relative operands named
 gowscope trace BuildCameraProjection --let 'cam=args[0]' --enter 'fov=cam.add(0x10).readFloat()' --max 20
 gowscope trace SCR_RepeatPress --state --when 'G.buttons(actor) !== 0' --max 10   # event-triggered state capture
@@ -116,7 +123,9 @@ touched is zero and is not read, so the scan does not grow the game's memory). ~
 3. Two `gow3.exe` running at once is refused; close one or set `GOWSCOPE_PID`.
 4. `find --all` and huge `read`s are fine; scanning inside the game (`Memory.scanSync` over all ranges) is not: it
    reads untouched pages and inflates the game's working set by gigabytes.
-5. When an investigation names a function or field, add it to `symbols.tsv` (`gowscope sym`) so later output is readable.
+5. When an investigation names a function or global, add it to `symbols.tsv` (`gowscope sym`); a field inside an object goes
+   to `structs.tsv` (`gowscope struct`). Types: `u8`..`u64`, `i8`..`i64`, `f32`, `f64`, `ptr`, `vec3`, `vec4`, `Name*`
+   (pointer to a struct, followed by the next `.field`) or an embedded struct's name.
 
 ## Library (in eval, trace fields and scripts)
 
@@ -132,7 +141,7 @@ touched is zero and is not read, so the scan does not grow the game's memory). ~
 | `hookx(va, {onEnter(c), onLeave(c)}, {caller})` | full-context hook (what `trace` uses); `c.setArg/setF`, `c.ret=`, `c.retf=` change the call |
 | `emit(stream, row)`, `log(...)` | `run` scripts: CSV rows and console lines |
 | `probe(va, r => …, {dry})`, `bp(va, r => …, slot)` | mid-function registers (inline / debug-register trap) |
-| `T.read`, `T.disasm`, `T.watch`, `T.patches`, `T.patch` | what the CLI commands call |
+| `T.read`, `T.disasm`, `T.fields`, `T.watch`, `T.patches`, `T.patch` | what the CLI commands call |
 
 ## External reads (Python 3.14t)
 

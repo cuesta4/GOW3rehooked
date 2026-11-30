@@ -5,10 +5,13 @@ Static (no game needed; --module gow3|libc|libSceFios2 on fn/xref/grep)
   xref NAME|VA                 textual search in decompiled C for callers/users of a FUN_/DAT_/symbol/VA
   grep REGEX [--max N]         matching decompiled lines, with their function
   sym [VA [NAME [NOTE]]] [--rm] list / show / name a VA (symbols.tsv, used by every output)
+  struct [S [OFF|base [FIELD TYPE [NOTE]]]] [--rm]
+                               list / show / set struct fields (structs.tsv); base = JS for the usual instance
 Live (gow3.exe running; one persistent Frida session in a background daemon; pass --pid PID or GOWSCOPE_PID)
   state                        pid, frame, dt, delta, Kratos, position, move, buttons
   eval JS [--timeout S]        expression or body with `return` (awaits Promises/await up to --timeout), result as JSON
   read ADDR [LEN]              hex + u32/f32 per qword, pointers annotated (code/data symbol or range)
+  inspect S[.FIELD...][@ADDR]  live value of every structs.tsv field of that struct instance
   disasm ADDR [N]              live code (aligns to instruction start in known functions), targets & rip-refs named
   trace VA [--caller VA] [--let K=JS] [--when JS] [--state] [--enter K=JS] [--leave K=JS]
            [--do-enter JS] [--do-leave JS] [--seconds N] [--max N]
@@ -36,10 +39,11 @@ Live (gow3.exe running; one persistent Frida session in a background daemon; pas
   daemon stop|status
 
 ADDR/VA: a number in 0x01000000..0x02B48000 is an EBOOT (Ghidra) VA; symbol names from symbols.tsv or gow3.c (with
-optional +0xoff, e.g. BuildCameraProjection+0x14) resolve to VAs; any other number is a live address; anything else is
-JS evaluated in the game (e.g. 'G.mainActor().add(0x3f08)'). Pass --pid PID before or after any subcommand to target a
-specific gow3.exe (overrides GOWSCOPE_PID). Output is JSON lines (text for fn/xref/grep/disasm); errors are JSON on
-stderr. Exit codes: 0 ok, 1 error, 2 gow3.exe/target PID not running.
+optional +0xoff, e.g. BuildCameraProjection+0x14) resolve to VAs; Struct.field[.field][@ADDR] paths from structs.tsv
+resolve to the field (read/watch default to its size); any other number is a live address; anything else is JS
+evaluated in the game (e.g. 'G.mainActor().add(0x3f08)'). Pass --pid PID before or after any subcommand to target a
+specific gow3.exe (overrides GOWSCOPE_PID). Output is JSON lines (text for fn/xref/grep/disasm/struct/inspect); errors
+are JSON on stderr. Exit codes: 0 ok, 1 error, 2 gow3.exe/target PID not running.
 """
 import argparse, csv, datetime, json, os, pathlib, re, socket, socketserver, subprocess, sys, threading, time
 
@@ -64,12 +68,42 @@ def version():  # the daemon restarts when its code changes
 
 
 def js_addr(text, decomp=None):
-    """ADDR argument as JS: VAs and symbol names (with optional +off) resolve to numbers; the rest is a JS expression."""
+    """ADDR argument as JS: VAs and symbol names (with optional +off) resolve to numbers, Struct.field paths to pointers;
+    the rest is a JS expression."""
+    if s := struct_addr(text, decomp): return s[0]
     try:
         va = static.resolve_symbol_va(text, decomp=decomp)
     except LookupError as e:
         raise Fail(str(e))
     return str(va) if va is not None else f'({text})'
+
+
+def struct_addr(text, decomp=None):
+    """Struct[.field...][@ADDR] -> (JS pointer, type, size); None when Struct is not in structs.tsv. A `Name*` field is
+    followed by the next .field, an embedded struct is entered; @ADDR replaces the struct's base row."""
+    m = re.fullmatch(r'([A-Za-z_]\w*)((?:\.\w+)*)(?:@(.+))?', text.strip(), re.S)
+    structs = static.load_structs() if m else {}
+    if not m or m[1] not in structs: return None
+    base = js_addr(m[3], decomp) if m[3] else structs[m[1]]['base'] and f'({structs[m[1]]["base"][0]})'
+    if not base: raise Fail(f'{m[1]} has no base row: use {text}@ADDR or `gowscope struct {m[1]} base JS`')
+    expr, cur, typ, size = f'A({base})', m[1], m[1], None
+    for name in m[2].split('.')[1:]:
+        if typ.endswith('*'): cur, expr = typ[:-1], expr + '.readPointer()'
+        elif typ in structs: cur = typ
+        else: raise Fail(f'.{name}: a {typ} field has no fields (only Struct* and embedded structs do)')
+        fields = structs.get(cur, {}).get('fields', {})
+        hit = ([o for o, f in fields.items() if f[0] == name]
+               or [o for o, f in fields.items() if f[0].lower() == name.lower()])
+        if len(hit) != 1: raise Fail(f'{cur} has no field {name} (gowscope struct {cur})')
+        typ = fields[hit[0]][1]
+        expr, size = f'{expr}.add({hit[0]:#x})', static.type_size(typ)
+    return expr, typ, size
+
+
+def addr_arg(text, decomp=None):
+    """(JS address, field size or None) for an ADDR argument."""
+    s = struct_addr(text, decomp)
+    return (s[0], s[2]) if s else (js_addr(text, decomp), None)
 
 
 def resolve_va_int(text, decomp=None):
@@ -249,7 +283,8 @@ def body_of(expr): return expr if re.search(r'\breturn\b', expr) else f'return (
 def cmd_state(a, io, live): io.json(live.call('return G.snapshot();'))
 def cmd_eval(a, io, live): io.json(live.call(body_of(a.js), timeout=a.timeout))
 def cmd_read(a, io, live):
-    for row in live.call(f'return T.read({js_addr(a.addr, live.get_decomp())}, {int(a.len, 0)});'): io.json(row)
+    addr, size = addr_arg(a.addr, live.get_decomp())
+    for row in live.call(f'return T.read({addr}, {int(a.len, 0) if a.len else size or 0x40});'): io.json(row)
 def cmd_disasm(a, io, live):
     for r in live.call(f'return T.disasm({js_addr(a.addr, live.get_decomp())}, {a.count});'):
         where_str = r.get('where', '')
@@ -269,7 +304,9 @@ def cmd_find(a, io, live):
     for line in p.stderr.splitlines(): io.err(line)
     if p.returncode: raise Fail(f'memory.py find failed ({p.returncode})', p.returncode)
 def cmd_watch(a, io, live):
-    io.json(live.call(f'return T.watch({js_addr(a.addr, live.get_decomp())}, {a.size}, {json.dumps("rw" if a.rw else "w")}, {a.seconds}, {a.max});'))
+    addr, size = addr_arg(a.addr, live.get_decomp())
+    size = a.size or next(n for n in (8, 4, 2, 1) if n <= (size or 4))  # a field's size, capped by the debug registers
+    io.json(live.call(f'return T.watch({addr}, {size}, {json.dumps("rw" if a.rw else "w")}, {a.seconds}, {a.max});'))
 
 
 def cmd_snap(a, io, live):
@@ -494,6 +531,61 @@ def cmd_sym(a, io, live):
     io.out(f'{v:08x}  {a.name}  {" ".join(a.note)}')
 
 
+def field_line(off, f, t, note, value=None):
+    return (f'  +{off:#06x}  {f:<20} {t:<12}' + ('' if value is None else f' {value}') + (f'   ; {note}' if note else '')).rstrip()
+
+
+def cmd_struct(a, io, live):
+    structs = static.load_structs()
+    if not a.struct:
+        for n, s in sorted(structs.items()):
+            io.out(f'{n}  {len(s["fields"])} fields' + (f'  base {s["base"][0]}' if s['base'] else ''))
+        return
+    if not re.fullmatch(r'[A-Za-z_]\w*', a.struct) or a.struct in static._JS_GLOBALS:
+        raise Fail(f'{a.struct!r}: struct names are identifiers other than the agent globals ({", ".join(sorted(static._JS_GLOBALS))})')
+    s = structs.get(a.struct) or {'base': None, 'fields': {}}
+    if not a.off:
+        if a.rm: structs.pop(a.struct, None); static.save_structs(structs); return
+        if a.struct not in structs: raise Fail(f'no struct {a.struct} (gowscope struct lists them)')
+        if s['base']: io.out(f'{a.struct}  base {s["base"][0]}' + (f'   ; {s["base"][1]}' if s['base'][1] else ''))
+        for off, f in sorted(s['fields'].items()): io.out(field_line(off, *f))
+        return
+    if a.off == 'base':
+        if a.rm: s['base'] = None
+        elif not a.field: io.json({'struct': a.struct, 'base': s['base']}); return
+        else: s['base'] = (a.field, ' '.join(filter(None, (a.type, *a.note))))
+    else:
+        off = int(a.off, 16)
+        if a.rm: s['fields'].pop(off, None)
+        elif not a.field: io.json({'struct': a.struct, 'off': hex(off), 'field': s['fields'].get(off)}); return
+        else:
+            if not re.fullmatch(r'[A-Za-z_]\w*', a.field): raise Fail(f'{a.field!r}: field names are identifiers')
+            if not a.type or not (a.type in static.SIZES or re.fullmatch(r'[A-Za-z_]\w*\*', a.type) or a.type in structs):
+                raise Fail(f'type {a.type!r}: one of {", ".join(static.SIZES)}, Name* (pointer to a struct) or an existing struct')
+            if (dup := next((o for o, f in s['fields'].items() if f[0] == a.field and o != off), None)) is not None:
+                raise Fail(f'{a.struct}.{a.field} already names +{dup:#x}')
+            s['fields'][off] = (a.field, a.type, ' '.join(a.note))
+    structs[a.struct] = s
+    if not s['base'] and not s['fields']: structs.pop(a.struct)
+    static.save_structs(structs)
+    if a.off == 'base': io.out(f'{a.struct}  base {s["base"][0] if s["base"] else "(removed)"}')
+    else: io.out(field_line(off, *s['fields'][off]) if off in s['fields'] else f'  +{off:#06x}  (removed)')
+
+
+def cmd_inspect(a, io, live):
+    s = struct_addr(a.target, live.get_decomp())
+    if not s: raise Fail(f'{a.target}: not a struct path (gowscope struct lists them)')
+    expr, typ, _ = s
+    if typ.endswith('*'): expr, typ = expr + '.readPointer()', typ[:-1]
+    structs = static.load_structs()
+    if typ not in structs: raise Fail(f'{a.target} is a {typ}, not a struct: use read')
+    fields = sorted(structs[typ]['fields'].items())
+    r = live.call(f'const p = {expr}; return {{addr: p.toString(), values: T.fields(p, {json.dumps([[o, f[1]] for o, f in fields])})}};')
+    io.out(f'{typ} @ {r["addr"]}')
+    for (off, f), v in zip(fields, r['values']):
+        io.out(field_line(off, *f, f'{v} ({v:#x})' if f[1][0] in 'ui' and isinstance(v, int) and v > 9 else v))
+
+
 # ------------------------------------------------------------------------------------------------------ run mode
 
 def cmd_run(a, io, live):
@@ -694,9 +786,15 @@ def parser():
     cmd('grep', cmd_grep, 'regex over the decompiled code', (['regex'], {}), (['--max'], {'type': int, 'default': 50}), module_arg)
     cmd('sym', cmd_sym, 'list / show / set / remove symbols', (['va'], {'nargs': '?'}), (['name'], {'nargs': '?'}),
         (['note'], {'nargs': '*'}), (['--rm'], {'action': 'store_true'}))
+    cmd('struct', cmd_struct, 'list / show / set / remove struct fields (structs.tsv)', (['struct'], {'nargs': '?'}),
+        (['off'], {'nargs': '?', 'help': 'hex offset, or base (JS that finds the usual instance)'}),
+        (['field'], {'nargs': '?'}), (['type'], {'nargs': '?', 'help': f'{"/".join(static.SIZES)}, Name*, or a struct'}),
+        (['note'], {'nargs': '*'}), (['--rm'], {'action': 'store_true'}))
+    cmd('inspect', cmd_inspect, 'live values of a struct\'s fields (Actor, Actor.move, Actor@ADDR)', (['target'], {}))
     cmd('state', cmd_state, 'engine snapshot')
     cmd('eval', cmd_eval, 'evaluate JS in the game', (['js'], {}), (['--timeout'], {'type': float, 'default': 15.0, 'help': 'async Promise timeout in seconds'}))
-    cmd('read', cmd_read, 'annotated memory dump', (['addr'], {}), (['len'], {'nargs': '?', 'default': '0x40'}))
+    cmd('read', cmd_read, 'annotated memory dump', (['addr'], {}),
+        (['len'], {'nargs': '?', 'help': 'default: the struct field\'s size, else 0x40'}))
     cmd('disasm', cmd_disasm, 'disassemble live code', (['addr'], {}), (['count'], {'nargs': '?', 'type': int, 'default': 24}))
     cmd('trace', cmd_trace, 'hook a VA or symbol, one JSON line per call', (['va'], {}), (['--caller'], {}),
         (['--let'], {'action': 'append', 'default': [], 'metavar': 'K=JS', 'help': 'compute once per hit, shared by --when/--enter/--leave/--do-*'}),
@@ -805,7 +903,8 @@ def parser():
          (['--replace'], {'dest': 'append', 'action': 'store_false', 'help': 'replace ignore reason mask instead of adding'}),
          (['--reset'], {'action': 'store_true', 'help': 'clear all ignore filters first'}))
     cmd('watch', cmd_watch, 'hardware watchpoint: who writes/touches ADDR', (['addr'], {}),
-        (['size'], {'nargs': '?', 'type': int, 'default': 4, 'choices': [1, 2, 4, 8]}), (['--rw'], {'action': 'store_true'}),
+        (['size'], {'nargs': '?', 'type': int, 'choices': [1, 2, 4, 8], 'help': 'default: the struct field\'s size, else 4'}),
+        (['--rw'], {'action': 'store_true'}),
         (['--seconds'], {'type': float, 'default': 10}), (['--max'], {'type': int, 'default': 2000}))
     cmd('find', cmd_find, 'scan memory for a value', (['kind'], {'choices': ['u32', 'u64', 'f32', 'str', 'bytes']}),
         (['value'], {}), (['--all'], {'action': 'store_true'}), (['--max'], {'type': int, 'default': 50}))
@@ -819,7 +918,7 @@ def parser():
     return ap
 
 
-LOCAL_COMMANDS = {'fn', 'xref', 'grep', 'sym', 'diff', 'find', 'run', '-h', '--help'}
+LOCAL_COMMANDS = {'fn', 'xref', 'grep', 'sym', 'struct', 'diff', 'find', 'run', '-h', '--help'}
 LOCAL_ACTIONS = {('boom', 'report')}  # a user's attached report: no game needed
 
 
