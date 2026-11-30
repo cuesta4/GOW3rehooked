@@ -198,7 +198,7 @@ Thanks to the people involved in developing, researching and porting these cheat
 
 #### 3D interaction prompts
 
-The prompts switch as you play. Xbox-style controllers show colored A, B, X and Y buttons. Keyboard and mouse show the key or mouse button you assigned. PlayStation controllers show the original buttons.
+In **Controls and Extras → Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
 
 Rehooked builds the new prompts from your game files on first launch.
 

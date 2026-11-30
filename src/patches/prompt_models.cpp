@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/prompt_models.h"
 #include "input/input_handler.h"
+#include "main/config.h"
 #include "main/host.h"
 #include "orbis/core/memory.h"
 #include "patches/hooks_internal.h"
@@ -494,7 +495,8 @@ void TextCreated(u8* object, u64 block) {
 void Update() {
     static int shown = -1;
     static u32 seen_captures = ~0u, seen_generation = ~0u;
-    const int mode = !ImGui::Core::GamepadPrompts() ? Keyboard : ImGui::Core::PlayStationPrompts() ? PlayStation : Xbox;
+    const auto style = ImGui::Core::EffectivePromptStyle();
+    const int mode = style == PromptStyle::PC ? Keyboard : style == PromptStyle::PlayStation ? PlayStation : Xbox;
     const u32 capture = captures.load(std::memory_order_acquire), generation = mode == Keyboard ? Input::ConfigGeneration() : 0;
     if (mode == shown && capture == seen_captures && generation == seen_generation) return;
     std::scoped_lock guard(lock);

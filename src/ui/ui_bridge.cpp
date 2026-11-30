@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <memory>
+#include "main/config.h"
 #include "main/host.h"
 #include "cinzel_font_data.h"
 #include "gow3_ui_theme.h"
@@ -220,6 +221,7 @@ void SetMouseCursorHidden(bool hidden) {
 // gamepad until the game closes: a pad mapped to the mouse, or both used at once, would make every prompt flicker.
 static std::atomic<bool> gamepad_prompts;
 static std::atomic<bool> playstation_prompts;
+static std::atomic<Gow3::PromptStyle> controller_prompts{Gow3::PromptStyle::Auto};
 static void TrackPromptDevice(const SDL_Event& e) {
     static bool pinned = false, used = false;
     static SDL_JoystickID last_gamepad{};
@@ -266,9 +268,23 @@ static void TrackPromptDevice(const SDL_Event& e) {
     next = (next + 1) % std::size(changes);
     if (gamepad && oldest && now - oldest <= 3000) pinned = true, gamepad_prompts.store(true, std::memory_order_relaxed);
 }
-bool GamepadPrompts() { return gamepad_prompts.load(std::memory_order_relaxed); }
+Gow3::PromptStyle ControllerPrompts() { return controller_prompts.load(std::memory_order_relaxed); }
+void SetControllerPrompts(Gow3::PromptStyle style) { controller_prompts.store(style, std::memory_order_relaxed); }
+Gow3::PromptStyle EffectivePromptStyle() {
+    using Gow3::PromptStyle;
+    const auto style = ControllerPrompts();
+    if (style != PromptStyle::Auto) return style;
+    if (!gamepad_prompts.load(std::memory_order_relaxed)) return PromptStyle::PC;
+    return playstation_prompts.load(std::memory_order_relaxed) ? PromptStyle::PlayStation : PromptStyle::Xbox;
+}
+bool GamepadPrompts() { return EffectivePromptStyle() != Gow3::PromptStyle::PC; }
 std::span<const unsigned char> CinzelBoldFont() { return {Cinzel_Bold_data, Cinzel_Bold_size}; }
-bool PlayStationPrompts() { return playstation_prompts.load(std::memory_order_relaxed); }
+bool PlayStationPrompts() {
+    using Gow3::PromptStyle;
+    const auto style = ControllerPrompts();
+    if (style == PromptStyle::PlayStation || style == PromptStyle::Xbox) return style == PromptStyle::PlayStation;
+    return playstation_prompts.load(std::memory_order_relaxed);
+}
 bool ProcessEvent(const SDL_Event& event) {
     TrackPromptDevice(event);
     // An overlay can take input before ImGui has drawn its first frame. Keep key releases flowing to the game

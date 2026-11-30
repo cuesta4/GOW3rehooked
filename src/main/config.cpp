@@ -37,6 +37,7 @@ constexpr std::array<std::string_view, 3> AntiAliasingModes{"none", "cmaa2", "fa
 constexpr std::array<std::string_view, 2> ScalingFilters{"bilinear", "fsr1"};
 constexpr std::array<std::string_view, 2> ShaderModes{"sync", "async"};
 constexpr std::array<std::string_view, 2> ShaderMechanisms{"jit", "aot"};
+constexpr std::array<std::string_view, 4> PromptStyles{"auto", "playstation", "xbox", "pc"};
 
 template <typename Enum, size_t N>
 bool Choice(std::string_view value, Enum& out, const std::array<std::string_view, N>& choices) {
@@ -133,6 +134,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Choice(value, config.shader_mechanism, ShaderMechanisms);
         } else if (key == "lazy_aot") {
             valid = Boolean(value, config.lazy_aot);
+        } else if (key == "controller_prompts") {
+            valid = Choice(value, config.controller_prompts, PromptStyles);
         } else if (key == "vibration") {
             unsigned parsed{};
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
@@ -220,6 +223,7 @@ void WriteConfigValues(const std::filesystem::path& path,
 auto ExtrasValues(const Config& config) {
     const auto flag = [](bool value) { return value ? "true" : "false"; };
     return std::to_array<std::pair<std::string_view, std::string>>({
+        {"controller_prompts", std::string(PromptStyles[size_t(config.controller_prompts)])},
         {"vibration", std::to_string(config.vibration)},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
@@ -245,6 +249,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         unsigned(config.scaling_filter) >= ScalingFilters.size() || unsigned(config.anti_aliasing) >= AntiAliasingModes.size() ||
         unsigned(config.shader_recompilation) >= ShaderModes.size() ||
         unsigned(config.shader_mechanism) >= ShaderMechanisms.size() ||
+        unsigned(config.controller_prompts) >= PromptStyles.size() ||
         config.vibration > 100)
         throw std::runtime_error("Invalid menu configuration");
     const auto flag = [](bool value) { return value ? "true" : "false"; };
@@ -267,7 +272,8 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
 }
 
 void SaveExtrasConfig(const std::filesystem::path& path, const Config& config) {
-    if (config.vibration > 100) throw std::runtime_error("Invalid extras configuration");
+    if (config.vibration > 100 || unsigned(config.controller_prompts) >= PromptStyles.size())
+        throw std::runtime_error("Invalid extras configuration");
     const auto values = ExtrasValues(config);
     WriteConfigValues(path, values);
 }

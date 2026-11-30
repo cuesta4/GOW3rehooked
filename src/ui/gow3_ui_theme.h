@@ -565,8 +565,8 @@ struct SelectorHits {
     ImVec2 right_min, right_max;
 };
 
-inline SelectorHits DrawToggleSelector(ImDrawList* draw, ImVec2 box_min, ImVec2 box_max, float S, float focus_t,
-                                       bool on, bool available, ImFont* font) {
+inline SelectorHits DrawChoiceSelector(ImDrawList* draw, ImVec2 box_min, ImVec2 box_max, float S, float focus_t,
+                                       const char* label, bool highlighted, bool available, ImFont* font) {
     const float mid_y = (box_min.y + box_max.y) * 0.5f;
     const float pad = 10.0f * S, gap = 8.0f * S, tri_w = 9.0f * S, tri_hh = 6.0f * S;
     const float lx0 = box_min.x + pad, lx1 = lx0 + tri_w;
@@ -577,20 +577,24 @@ inline SelectorHits DrawToggleSelector(ImDrawList* draw, ImVec2 box_min, ImVec2 
     draw->AddTriangleFilled({lx0, mid_y}, {lx1, mid_y - tri_hh}, {lx1, mid_y + tri_hh}, arrow_col);
     draw->AddTriangleFilled({rx1, mid_y}, {rx0, mid_y + tri_hh}, {rx0, mid_y - tri_hh}, arrow_col);
 
-    const char* label = Tr(on ? "On" : "Off");
     const float text_size = 16.0f * S;
     const ImVec2 ext = font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, label);
     const ImVec2 center{(lx1 + rx0) * 0.5f, mid_y};
-    if (on && available) {
+    if (highlighted && available) {
         DrawSoftGlow(draw, center, 26.0f * S, Theme::GoldBronze & ~IM_COL32_A_MASK, 20.0f);
     }
-    const ImU32 text_col = !available ? Fade(Theme::TextMuted, 0.38f) : on ? Theme::GoldLight : Theme::TextMuted;
+    const ImU32 text_col = !available ? Fade(Theme::TextMuted, 0.38f) : highlighted ? Theme::GoldLight : Theme::TextMuted;
     draw->AddText(font, text_size, {center.x - ext.x * 0.5f, center.y - ext.y * 0.5f}, text_col, label);
 
     return {
         {box_min.x, box_min.y}, {lx1 + gap, box_max.y},
         {rx0 - gap, box_min.y}, {box_max.x, box_max.y},
     };
+}
+
+inline SelectorHits DrawToggleSelector(ImDrawList* draw, ImVec2 box_min, ImVec2 box_max, float S, float focus_t,
+                                       bool on, bool available, ImFont* font) {
+    return DrawChoiceSelector(draw, box_min, box_max, S, focus_t, Tr(on ? "On" : "Off"), on, available, font);
 }
 
 } // namespace Gow3::UI

@@ -14,6 +14,7 @@ enum class AntiAliasing { None, Cmaa2, Faaa };
 enum class ScalingFilter { Bilinear, Fsr1 };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
+enum class PromptStyle { Auto, PlayStation, Xbox, PC };
 // Base video arena in the stock eboot is 0x50000000 (1280 MiB), high byte 0x50.
 // The arena size is encoded in units of 16 MiB.
 // Extra DMEM is aligned strictly 1:1 with the additional video memory requested over base.
@@ -108,6 +109,7 @@ struct Config {
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;
     bool lazy_aot = true;                   // AOT builds a fixed quarter of all WAD variants per eligible launch
+    PromptStyle controller_prompts = PromptStyle::Auto;
     unsigned vibration = 100;               // 0..100 controller vibration strength percentage
     bool cheat_infinite_health = false;
     bool cheat_infinite_magic = false;

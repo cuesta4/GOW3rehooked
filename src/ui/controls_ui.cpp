@@ -41,9 +41,11 @@ constexpr ImU32 RestText = IM_COL32(190, 181, 163, 255);
 // it by default (empty for the analog directions, which the stick itself drives). The keyboard keys of an output are its
 // lines of the config.
 struct Action { const char* name; const char* output; const char* fallback; Glyph glyph; const char* section = nullptr; };
-constexpr int dodge_toggle = 0;
+constexpr int prompt_selector = 0, dodge_toggle = 1, first_binding = 2;
+constexpr const char* prompt_names[]{"AUTO", "PLAYSTATION", "XBOX", "PC"};
 constexpr Action actions[]{
-    {"SINGLE BUTTON DODGE", "", "", {}, "Controls"},
+    {"Controller Prompts", "", "", {}},
+    {"SINGLE BUTTON DODGE", "", "", {}},
     {"Light Attack", "square", "square", Glyph::Square, "Combat"},
     {"Heavy Attack", "triangle", "triangle", Glyph::Triangle},
     {"Jump", "cross", "cross", Glyph::Cross},
@@ -314,7 +316,7 @@ public:
 
 private:
     enum Tab { ToolsTab, ControlsTab, CheatsTab, HelpTab, TabCount };
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, ToggleDodge, ToggleExtra, AdjustExtra, ResetExtras, Compile, Import, ResetSettings };
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleExtra, AdjustExtra, ResetExtras, Compile, Import, ResetSettings };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
@@ -328,7 +330,7 @@ private:
     void MoveListFocus();
     void DrawHeader(const Layout& L, ImDrawList* list, ImFont* font);
     Act DrawTools(const Layout& L, ImDrawList* list, ImFont* font);
-    void DrawControls(const Layout& L, ImDrawList* list, ImFont* font);
+    Act DrawControls(const Layout& L, ImDrawList* list, ImFont* font);
     void DrawCheats(const Layout& L, ImDrawList* list, ImFont* font);
     void DrawHelp(const Layout& L, ImDrawList* list, ImFont* font);
     void BeginList(const char* id, const Layout& L);
@@ -336,6 +338,7 @@ private:
     float BeginRow(int id, float height, ImRect& bb, bool activate_on_first_click = false);
     void Heading(const char* text, ImFont* font, bool spaced, const char* badge = nullptr);
     void ControlRow(int index, ImFont* font);
+    Act PromptStyleRow(ImFont* font);
     void DodgeToggleRow(ImFont* font);
     void CheatsRow(int index, ImFont* font);
     void HelpRow(int index, ImFont* font);
@@ -346,6 +349,7 @@ private:
     void Bind(int index, std::string_view token);
     void BindKey(int index, const std::string& token);
     void Reset(int index);
+    void SetPromptStyle(PromptStyle style);
     void SetDodgeMode(bool enabled);
     bool ControlVisible(int index) const;
     bool ToolAvailable(Act action) const;
@@ -364,7 +368,7 @@ private:
     std::atomic<bool> shown{}, restart{};
     bool import_available{}; // set before publishing the layer
     // Only the drawing thread from here on.
-    bool closing{}, armed{}, first{}, pin{}, swallow{}, extras_dirty{}, dragging_slider{}; // swallow: the input that ended a capture is still held
+    bool closing{}, armed{}, first{}, pin{}, swallow{}, settings_dirty{}, dragging_slider{}; // swallow: the input that ended a capture is still held
     bool compile_scheduled{};
     bool single_dodge{};
     Act tool_error{Act::None};
@@ -377,12 +381,12 @@ private:
 Screen screen;
 
 void Screen::Start() {
-    closing = false, armed = false, first = true, pin = true, swallow = false, extras_dirty = false, dragging_slider = false;
+    closing = false, armed = false, first = true, pin = true, swallow = false, settings_dirty = false, dragging_slider = false;
     tab = ToolsTab, scroll_to = -1, activated = -1, capturing = -1;
     std::ranges::fill(focus, 0);
     tool_error = Act::None;
     single_dodge = Input::SingleButtonDodge();
-    for (int i = 1; i < action_count; ++i) {
+    for (int i = first_binding; i < action_count; ++i) {
         bound[i] = Input::ControllerBinding(actions[i].output);
         keys[i] = Input::KeyboardBindings(actions[i].output);
     }
@@ -404,7 +408,7 @@ void Screen::Bind(int index, std::string_view token) {
 // Dodge and the photo mode share their keys with the other actions.
 void Screen::BindKey(int index, const std::string& token) {
     const std::string previous = keys[index].empty() ? std::string{} : keys[index].front();
-    for (int k = 1; k < action_count && !SharesInput(index); ++k) {
+    for (int k = first_binding; k < action_count && !SharesInput(index); ++k) {
         if (SharesInput(k)) continue;
         const auto at = std::ranges::find(keys[k], token);
         if (k == index || at == keys[k].end()) continue;
@@ -418,6 +422,7 @@ void Screen::BindKey(int index, const std::string& token) {
 
 // Both columns of the action go back to what a fresh config has.
 void Screen::Reset(int index) {
+    if (index == prompt_selector) return SetPromptStyle(PromptStyle::Auto);
     if (index == dodge_toggle) return SetDodgeMode(false);
     Bind(index, actions[index].fallback);
     auto defaults = Input::DefaultKeyboardBindings(actions[index].output);
@@ -428,6 +433,12 @@ void Screen::Reset(int index) {
 
 bool Screen::ControlVisible(int index) const {
     return index != dodge_action || single_dodge;
+}
+
+void Screen::SetPromptStyle(PromptStyle style) {
+    if (style == ImGui::Core::ControllerPrompts()) return;
+    ImGui::Core::SetControllerPrompts(style);
+    settings_dirty = true;
 }
 
 void Screen::SetDodgeMode(bool enabled) {
@@ -475,7 +486,7 @@ void Screen::BeginList(const char* id, const Layout& L) {
         SetItemCurrentNavFocus(GetID(focus[tab]));
         if (pin) scroll_to = focus[tab];
         pin = false;
-    } else if ((tab == CheatsTab || (tab == ControlsTab && focus[tab] == dodge_toggle)) &&
+    } else if ((tab == CheatsTab || (tab == ControlsTab && focus[tab] < first_binding)) &&
                (IsKeyDown(ImGuiKey_LeftArrow) || IsKeyDown(ImGuiKey_RightArrow) ||
                 IsKeyDown(ImGuiKey_GamepadDpadLeft) || IsKeyDown(ImGuiKey_GamepadDpadRight))) {
         NavMoveRequestCancel();
@@ -625,6 +636,19 @@ ImRect Screen::DrawSelectorBox(ImFont* font, const ImRect& bb, float t, const st
     return {min, max};
 }
 
+Screen::Act Screen::PromptStyleRow(ImFont* font) {
+    ImRect bb;
+    const float t = BeginRow(prompt_selector, (kCard + 12.0f) * S, bb, true);
+    if (t < 0.0f) return Act::None;
+    const ImRect box = DrawSelectorBox(font, bb, t, Tr(actions[prompt_selector].name), true);
+    const auto style = ImGui::Core::ControllerPrompts();
+    const auto hits = UI::DrawChoiceSelector(GetWindowDrawList(), box.Min, box.Max, S, t, Tr(prompt_names[int(style)]),
+                                              style != PromptStyle::Auto, true, font);
+    if (activated == prompt_selector && IsMouseReleased(ImGuiMouseButton_Left) &&
+        ImRect{hits.left_min, hits.left_max}.Contains(GetIO().MousePos)) return Act::PrevPrompt;
+    return Act::None;
+}
+
 void Screen::DodgeToggleRow(ImFont* font) {
     ImRect bb;
     const float t = BeginRow(dodge_toggle, (kCard + 12.0f) * S, bb, true);
@@ -658,12 +682,12 @@ void Screen::CheatsRow(int index, ImFont* font) {
                 focus[tab] = index;
                 const u32 cur = Extras::Vibration();
                 Extras::SetVibration(cur >= 10u ? cur - 10u : 0u);
-                extras_dirty = true;
+                settings_dirty = true;
                 activated = -1;
             } else if (in_rect(hits.right_min, hits.right_max)) {
                 focus[tab] = index;
                 Extras::SetVibration(std::min(100u, Extras::Vibration() + 10u));
-                extras_dirty = true;
+                settings_dirty = true;
                 activated = -1;
             } else if (in_rect({hits.track_min.x - 6.0f * S, hits.track_min.y},
                                {hits.track_max.x + 6.0f * S, hits.track_max.y})) {
@@ -678,7 +702,7 @@ void Screen::CheatsRow(int index, ImFont* font) {
             const u32 val = static_cast<u32>(std::lround(norm * 10.0f)) * 10u;
             if (val != Extras::Vibration()) {
                 Extras::SetVibration(val);
-                extras_dirty = true;
+                settings_dirty = true;
             }
         }
         return;
@@ -689,7 +713,7 @@ void Screen::CheatsRow(int index, ImFont* font) {
     if (clicked && avail && in_rect(box_min, box_max)) {
         focus[tab] = index;
         Extras::SetEnabled(item.toggle, !on);
-        extras_dirty = true;
+        settings_dirty = true;
         activated = -1;
     }
 }
@@ -812,8 +836,11 @@ Screen::Act Screen::DrawTools(const Layout& L, ImDrawList* list, ImFont* font) {
     return pressed && armed ? tool.action : Act::None;
 }
 
-void Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font) {
+Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font) {
     BeginList("##ControlsList", L);
+    Heading(Tr("Controls"), font, false);
+    const auto act = PromptStyleRow(font);
+    DodgeToggleRow(font);
     { // the titles of the two columns, over their boxes
         const ImVec2 pos = GetCurrentWindow()->DC.CursorPos;
         const float width = GetContentRegionAvail().x - 16.0f * S, size = 18.0f * S;
@@ -828,20 +855,21 @@ void Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font) {
                           Theme::GoldBronze, column.name);
         }
     }
-    for (int i = 0; i < action_count; ++i) {
-        if (actions[i].section) Heading(Tr(actions[i].section), font, i != dodge_toggle);
-        if (i == dodge_toggle) DodgeToggleRow(font);
-        else if (ControlVisible(i)) ControlRow(i, font);
+    for (int i = first_binding; i < action_count; ++i) {
+        if (actions[i].section) Heading(Tr(actions[i].section), font, true);
+        if (ControlVisible(i)) ControlRow(i, font);
     }
     EndList();
 
     const float body = std::max(17.0f, 1.24f * L.cqw);
     auto* text_font = UI::g_font_body ? UI::g_font_body : font;
-    const bool toggle = focus[ControlsTab] == dodge_toggle;
-    const float y = DrawPaneTitle(L, list, font, Tr(toggle ? actions[dodge_toggle].name : "Reassign controls"));
-    WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted,
-             Tr(toggle ? "Press Dodge while moving to evade in that direction. At rest, Dodge evades backward."
-                       : "Select an action, then press the controller/keyboard/mouse key you want to map."));
+    const int index = focus[ControlsTab];
+    const float y = DrawPaneTitle(L, list, font, Tr(index < first_binding ? actions[index].name : "Reassign controls"));
+    const char* detail = index == prompt_selector ? "AUTO follows your input. Select a style to keep showing its prompts."
+        : index == dodge_toggle ? "Press Dodge while moving to evade in that direction. At rest, Dodge evades backward."
+        : "Select an action, then press the controller/keyboard/mouse key you want to map.";
+    WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted, Tr(detail));
+    return act;
 }
 
 void Screen::DrawHelp(const Layout& L, ImDrawList* list, ImFont* font) {
@@ -928,7 +956,8 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
     Hint hints[3];
     int count = 0;
     if (tab == ControlsTab) {
-        if (focus[ControlsTab] == dodge_toggle) hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleDodge};
+        if (focus[ControlsTab] == prompt_selector) hints[count++] = {UI::PS4Symbol::Cross, Tr("Adjust"), Act::NextPrompt};
+        else if (focus[ControlsTab] == dodge_toggle) hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleDodge};
         else hints[count++] = {UI::PS4Symbol::Cross, Tr("Reassign"), Act::Reassign};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset to defaults"), Act::Reset};
     } else if (tab == CheatsTab) {
@@ -1021,7 +1050,7 @@ void Screen::Draw() {
         MoveListFocus();
         DrawHeader(L, list, font);
         if (tab == ToolsTab) act = DrawTools(L, list, font);
-        else if (tab == ControlsTab) DrawControls(L, list, font);
+        else if (tab == ControlsTab) act = DrawControls(L, list, font);
         else if (tab == CheatsTab) DrawCheats(L, list, font);
         else DrawHelp(L, list, font);
         if (const Act footer = DrawFooter(L, list, font); footer != Act::None) act = footer;
@@ -1056,7 +1085,7 @@ void Screen::Draw() {
             // Dodge and the photo mode share their input with the other actions.
             const auto effective = [&](int k) { return bound[k].empty() ? std::string(actions[k].fallback) : bound[k]; };
             const std::string previous = effective(capturing);
-            for (int k = 1; k < action_count && !SharesInput(capturing); ++k) {
+            for (int k = first_binding; k < action_count && !SharesInput(capturing); ++k) {
                 if (k == capturing || SharesInput(k) || effective(k) != input.token) continue;
                 if (!previous.empty()) Bind(k, previous);
             }
@@ -1088,12 +1117,15 @@ void Screen::Draw() {
     }
     else if (tab == ControlsTab && (IsKeyPressed(ImGuiKey_GamepadFaceUp, false) || IsKeyPressed(ImGuiKey_Insert, false))) act = Act::Reset;
     else if (tab == ControlsTab && act == Act::None) {
-        if (focus[ControlsTab] == dodge_toggle) {
+        if (focus[ControlsTab] < first_binding) {
             const bool left = IsKeyPressed(ImGuiKey_LeftArrow, false) || IsKeyPressed(ImGuiKey_A, false) ||
                               IsKeyPressed(ImGuiKey_GamepadDpadLeft, false);
             const bool right = IsKeyPressed(ImGuiKey_RightArrow, false) || IsKeyPressed(ImGuiKey_D, false) ||
                                IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
-            if (left != right) {
+            if (focus[ControlsTab] == prompt_selector) {
+                if (left != right) act = left ? Act::PrevPrompt : Act::NextPrompt;
+                else if (activated == prompt_selector || confirm) act = Act::NextPrompt;
+            } else if (left != right) {
                 NavMoveRequestCancel();
                 SetDodgeMode(right);
             } else if (activated >= 0 || confirm) act = Act::ToggleDodge;
@@ -1113,13 +1145,13 @@ void Screen::Draw() {
         if (focused.slider && (step_left || step_right)) {
             const u32 cur = Extras::Vibration();
             Extras::SetVibration(step_left ? (cur >= 10u ? cur - 10u : 0u) : std::min(100u, cur + 10u));
-            extras_dirty = true;
+            settings_dirty = true;
         } else if (!focused.slider && (step_left || step_right)) {
             if (Extras::Available(focused.toggle)) {
                 const bool target = step_right;
                 if (Extras::Enabled(focused.toggle) != target) {
                     Extras::SetEnabled(focused.toggle, target);
-                    extras_dirty = true;
+                    settings_dirty = true;
                 }
             }
         } else if (!focused.slider && (activated >= 0 || confirm)) {
@@ -1130,9 +1162,9 @@ void Screen::Draw() {
 
     switch (act) {
     case Act::Close:
-        if (extras_dirty) {
+        if (settings_dirty) {
             Extras::Save();
-            extras_dirty = false;
+            settings_dirty = false;
         }
         closing = true;
         break;
@@ -1143,12 +1175,17 @@ void Screen::Draw() {
     }
     case Act::Reassign: capturing = focus[ControlsTab]; break;
     case Act::Reset: Reset(focus[ControlsTab]); break;
+    case Act::PrevPrompt: case Act::NextPrompt: {
+        const int count = int(std::size(prompt_names)), step = act == Act::NextPrompt ? 1 : -1;
+        SetPromptStyle(PromptStyle((int(ImGui::Core::ControllerPrompts()) + step + count) % count));
+        break;
+    }
     case Act::ToggleDodge: SetDodgeMode(!single_dodge); break;
     case Act::ToggleExtra: {
         const ExtraItem& item = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
         if (!item.slider && Extras::Available(item.toggle)) {
             Extras::SetEnabled(item.toggle, !Extras::Enabled(item.toggle));
-            extras_dirty = true;
+            settings_dirty = true;
         }
         break;
     }
@@ -1157,13 +1194,13 @@ void Screen::Draw() {
         if (item.slider) {
             const u32 cur = Extras::Vibration();
             Extras::SetVibration(cur >= 100u ? 0u : std::min(100u, cur + 10u));
-            extras_dirty = true;
+            settings_dirty = true;
         }
         break;
     }
     case Act::ResetExtras:
         Extras::ResetAll();
-        extras_dirty = true;
+        settings_dirty = true;
         break;
     case Act::Compile:
         compile_scheduled = ScheduleAotBuild();
@@ -1171,8 +1208,8 @@ void Screen::Draw() {
         break;
     case Act::Import: case Act::ResetSettings:
         if (act == Act::Import ? Window::RequestSaveImport() : Window::RequestResetSettings()) {
-            if (extras_dirty) Extras::Save();
-            extras_dirty = false;
+            if (settings_dirty) Extras::Save();
+            settings_dirty = false;
             closing = true;
         } else {
             tool_error = act;

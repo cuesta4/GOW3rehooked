@@ -7,6 +7,7 @@ union SDL_Event;
 struct VkCommandBuffer_T;
 struct VkQueue_T;
 struct ImGui_ImplVulkan_PipelineInfo;
+namespace Gow3 { enum class PromptStyle; }
 namespace ImGui::Core {
 // `aspect`: the game's (width / height); the UI is laid out in that shape, letterboxed in the window like the game.
 void Initialize(SDL_Window* window, float aspect);
@@ -20,10 +21,11 @@ void UseSdrPipeline(const ImGui_ImplVulkan_PipelineInfo& info);
 void AcquireGamepadInputCapture();
 void ReleaseGamepadInputCapture();
 bool IsGamepadInputCaptured();
-// Whether the prompts show the gamepad's buttons (else the keyboard's keys): the last device used, or the gamepad for the
-// rest of the run once the two alternate quickly (a pad mapped to the mouse).
+Gow3::PromptStyle ControllerPrompts();
+void SetControllerPrompts(Gow3::PromptStyle style);
+Gow3::PromptStyle EffectivePromptStyle();
 bool GamepadPrompts();
-bool PlayStationPrompts();  // the last gamepad is a DualShock 3, DualShock 4 or DualSense (else Xbox-style prompts)
+bool PlayStationPrompts();  // gamepad glyph style, including the gamepad bindings column
 std::span<const unsigned char> CinzelBoldFont();  // the TTF bytes of the UI's Cinzel Bold
 void DrawLayers();
 bool MustKeepDrawing();

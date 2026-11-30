@@ -15,6 +15,7 @@
 #include "orbis/core/memory.h"
 #include "orbis/internals/error_codes.h"
 #include "patches/memory_patcher.h"
+#include "ui/imgui_core.h"
 
 namespace Gow3::Extras {
 namespace {
@@ -395,6 +396,7 @@ constexpr ToggleBinding kBindings[]{
 
 void LoadFromConfig(const Config& config) {
     SetVibration(config.vibration);
+    ImGui::Core::SetControllerPrompts(config.controller_prompts);
     for (const auto& b : kBindings) {
         g_flags[size_t(b.toggle)].store(config.*(b.member) ? 1 : 0, std::memory_order_relaxed);
     }
@@ -402,6 +404,7 @@ void LoadFromConfig(const Config& config) {
 
 void WriteToConfig(Config& config) {
     config.vibration = Vibration();
+    config.controller_prompts = ImGui::Core::ControllerPrompts();
     for (const auto& b : kBindings) {
         config.*(b.member) = Enabled(b.toggle);
     }
@@ -434,7 +437,7 @@ bool Available(Toggle toggle) {
 }
 
 void ResetAll() {
-    LoadFromConfig(Config{});
+    LoadFromConfig(Config{.controller_prompts = ImGui::Core::ControllerPrompts()});
 }
 
 void Save() {
