@@ -847,7 +847,7 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
         const Columns c = ColumnsOf(heading);
         const float size = heading.GetHeight();
         auto* draw = GetWindowDrawList();
-        const struct { const char* name; float min, max; } columns[]{{Tr("Gamepad"), c.pad_min, c.pad_max}, {Tr("Mouse & keys"), c.key_min, c.key_max}};
+        const struct { const char* name; float min, max; } columns[]{{Tr("Gamepad"), c.pad_min, c.pad_max}, {Tr("Mouse/Keyboard"), c.key_min, c.key_max}};
         for (const auto& column : columns) {
             const float text_width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, column.name).x;
             const float fit = std::min(1.0f, (column.max - column.min - 4.0f * S) / text_width);
