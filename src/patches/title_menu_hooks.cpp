@@ -42,10 +42,13 @@ enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow,
 constexpr const char* kMainLabels[kMainRows] = {
     "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "[msg_A[4012]]",
 };
-constexpr struct { const char* label; ControlsUi::Tab tab; u32 row; } kOptionsShortcuts[]{
-    {"Remap Controls", ControlsUi::Tab::Controls, 1},
-    {"Cheats and Patches", ControlsUi::Tab::Cheats, 5},
-    {"Help", ControlsUi::Tab::Help, 6},
+// Rehooked screens added as rows of the pause's Options list (after Display) and of its Controls list (after Flight Control).
+enum class ShortcutMenu { Options, Controls };
+constexpr struct { const char* label; ControlsUi::Tab tab; ShortcutMenu menu; u32 row; } kOptionsShortcuts[]{
+    {"Tools", ControlsUi::Tab::Tools, ShortcutMenu::Options, 4},
+    {"Cheats and Patches", ControlsUi::Tab::Cheats, ShortcutMenu::Options, 5},
+    {"Help", ControlsUi::Tab::Help, ShortcutMenu::Options, 6},
+    {"Remap Controls", ControlsUi::Tab::Controls, ShortcutMenu::Controls, 3},
 };
 constexpr char kSelectClip[] = "menuItem0Select";
 // String pool offsets (from the code base) already in the script.
@@ -517,6 +520,10 @@ bool IsResident(const u8* blob) {
 std::vector<u8> BuildPauseOptions(const u8* blob) {
     constexpr u32 code_base = 0x1de4, symbols = 0x11028;
     constexpr u32 options = 0x1424, controls = 0x1448, game_settings = 0x147c, audio = 0x14b0, display = 0x14e4;
+    // PauseControls: Controller Display, Free Camera and Flight Control; its slot 4 text, the first's Up and the last's Down.
+    constexpr u32 controls_page = 0x1518, controller_display = 0x1534, flight_control = 0x15a8;
+    constexpr u32 controls_slot4 = 0xa555, controller_display_up = 0xa680, flight_control_down = 0xa7b4;
+    constexpr u32 select_back_help = 0xe53e;
     constexpr u32 game_page = 0x1604, tutorials = 0x161c, subtitles = 0x165c, language = 0x169c, movie_volume = 0x17c8;
     constexpr u32 game_enter_tail = 0xaa26, game_label4 = 0xa92b, tutorials_up = tutorials + 4 + 0x28;
     constexpr u32 slider = 0xf181, lr_sound = 0xd62a;
@@ -545,6 +552,7 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         std::memcmp(code + lr_sound, "SND_MM_NAV_LR", sizeof("SND_MM_NAV_LR")) != 0 ||
         std::memcmp(code + 0xa3d9, title_flag, sizeof(title_flag)) != 0 ||
         std::memcmp(code + pause_text, "PauseText", sizeof("PauseText")) != 0 ||
+        std::memcmp(code + select_back_help, "[msg_B[4000]] [msg_D[4000]]", sizeof("[msg_B[4000]] [msg_D[4000]]")) != 0 ||
         std::memcmp(code + select_sound, "SND_MM_SELECT", sizeof("SND_MM_SELECT")) != 0 ||
         std::memcmp(code + fail_safe_message5, message5, sizeof(message5)) != 0 ||
         std::memcmp(code + fail_safe_action5, action5, sizeof(action5)) != 0 ||
@@ -564,8 +572,9 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     out.resize((out.size() + 3) & ~3u);
     const u32 first_shortcut = u32(out.size()) - 4;
     out.resize(out.size() + std::size(kOptionsShortcuts) * row_size);
-    const u32 states[]{controls, first_shortcut, game_settings, audio, display, first_shortcut + row_size,
-                       first_shortcut + 2 * row_size};
+    const auto shortcut_state = [&](u32 i) { return first_shortcut + i * row_size; };
+    // The Options rows: the native four, then the Options shortcuts (the first three).
+    const u32 states[]{controls, game_settings, audio, display, shortcut_state(0), shortcut_state(1), shortcut_state(2)};
 
     const auto replace_literal = [&](u32 at, u32 before, u32 after) {
         if ((Be32(code + at) >> 8) != (0x160000u | before)) return false;
@@ -574,8 +583,7 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         return true;
     };
     constexpr u32 original_text[]{game_settings_text, audio_text, display_text, empty, empty, empty};
-    constexpr u32 new_text[]{label_ref, game_settings_text, audio_text, display_text,
-                             label_ref + kLabelSize, label_ref + 2 * kLabelSize};
+    constexpr u32 new_text[]{game_settings_text, audio_text, display_text, label_ref, label_ref + kLabelSize, label_ref + 2 * kLabelSize};
     for (u32 i = 0; i < std::size(new_text); ++i) {
         const u32 at = 0xa2ea + 7 * i;
         if (Be32(code + at + 3) != (0x09e00043u | (i + 2) << 8) || !replace_literal(at, original_text[i], new_text[i]))
@@ -586,21 +594,18 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         name[sizeof("menuItem") - 1] = u8('0' + i);
         if (std::memcmp(code + select_clip(i), name.data(), name.size()) != 0) return {};
     }
-    // Move the native Game Settings, Audio and Display highlights down one line, including the exit resets.
-    constexpr u32 clips[][3]{
-        {0xa452, 0xa467, 0}, {0xa4a3, 0xa4b8, 0xa39e}, {0xa4f4, 0xa509, 0xa3bc},
-    };
-    for (u32 i = 0; i < std::size(clips); ++i)
-        for (const u32 at : clips[i])
-            if (at && !replace_literal(at, select_clip(i + 1), select_clip(i + 2))) return {};
+    // Controls' slot 4 shows the Controls shortcut (the fourth label).
+    if (Be32(code + controls_slot4 + 3) != 0x09e00443u || !replace_literal(controls_slot4, empty, label_ref + 3 * kLabelSize)) return {};
 
     const auto replace_target = [&](u32 at, u32 before, u32 after) {
         if (code[at] != 0x47 || Be32(code + at + 1) != before) return false;
         PutBe32(out.data() + code_base + at + 1, after);
         return true;
     };
-    for (const auto& [at, before, after] : {std::tuple{0xa428u, display, states[6]}, std::tuple{0xa433u, game_settings, states[1]},
-                                           std::tuple{0xa479u, controls, states[1]}, std::tuple{0xa526u, controls, states[5]}}) {
+    // Options wraps through the shortcuts (Controls' Up, Display's Down); Controls through its new last row.
+    for (const auto& [at, before, after] : {std::tuple{0xa428u, display, states[6]}, std::tuple{0xa526u, controls, states[4]},
+                                           std::tuple{controller_display_up, flight_control, shortcut_state(3)},
+                                           std::tuple{flight_control_down, controller_display, shortcut_state(3)}}) {
         if (!replace_target(at, before, after)) return {};
     }
 
@@ -613,12 +618,13 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     // Submenus reuse PauseText. Audio only overwrites rows occupied by its own settings.
     Code leave_options;
     for (const auto& shortcut : kOptionsShortcuts)
-        leave_options.Str(empty).Raw({0x09, 0xe0, u8(shortcut.row + 1)}).Pop();
+        if (shortcut.menu == ShortcutMenu::Options) leave_options.Str(empty).Raw({0x09, 0xe0, u8(shortcut.row + 1)}).Pop();
     leave_options.Call(here() + u32(leave_options.bytes.size()), options_exit).End();
     PutBe32(out.data() + options + 0x14, 0x02000000 | block(leave_options));
-    const auto focus = [&](u32 row, bool entering) {
+    const auto focus = [&](u32 row, bool entering, bool in_controls) {
         Code c;
         if (entering) c.Native(0x6b).Pop();
+        if (entering && in_controls) c.Str(select_back_help).Raw({0x09, 0xe0, 0x1d}).Pop();
         return block(c.Str(pause_text).Int(entering ? 8 : 9).Str(select_clip(row)).Int(3).Native(0x5a).Pop().End());
     };
     const auto navigate = [&](u32 target) {
@@ -626,17 +632,20 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     };
     for (u32 i = 0; i < std::size(kOptionsShortcuts); ++i) {
         const u32 row = kOptionsShortcuts[i].row;
+        const bool in_options = kOptionsShortcuts[i].menu == ShortcutMenu::Options;
         const u32 target = kOpenTabTarget + i * 2;
         const u32 on_select = block(Code().Str(select_sound).Native(0x5c).Pop()
             .Raw({title_flag[0], title_flag[1], title_flag[2], title_flag[3], 0x17, 0, 6})
             .Goto(target).End().Goto(target + 1).End());
         // The parent reference is enough for Goto to enter an appended row. The reserved target keeps it focused.
-        const u32 record[]{0x04000000 | row_size, options, Be32(blob + display + 0xc),
-                           0x01000000 | focus(row, true), 0x02000000 | focus(row, false),
-                           0x03000000 | navigate(states[row - 1]), 0x800000e0, 0xec,
-                           0x03000000 | navigate(states[(row + 1) % std::size(states)]), 0x800000e4, 0xf0,
+        const u32 up = in_options ? states[row - 1] : flight_control,
+                  down = in_options ? states[(row + 1) % std::size(states)] : controller_display;
+        const u32 record[]{0x04000000 | row_size, in_options ? options : controls_page,
+                           Be32(blob + (in_options ? display : flight_control) + 0xc),
+                           0x01000000 | focus(row, true, !in_options), 0x02000000 | focus(row, false, !in_options),
+                           0x03000000 | navigate(up), 0x800000e0, 0xec, 0x03000000 | navigate(down), 0x800000e4, 0xf0,
                            0x03000000 | on_select, 0xe9};
-        for (u32 j = 0; j < std::size(record); ++j) PutBe32(out.data() + states[row] + 4 + j * 4, record[j]);
+        for (u32 j = 0; j < std::size(record); ++j) PutBe32(out.data() + shortcut_state(i) + 4 + j * 4, record[j]);
     }
 
     // Reuse Audio's fourth slider and row focus. Give Game Settings an exit handler to hide the bar on every exit.
@@ -719,7 +728,7 @@ void PS4_SYSV_ABI Init(u8* script) {
         // All resident instances must use the same blob pointer: the VM keys shared variables by it.
         static const bool ready = [original] {
             patched_options = BuildPauseOptions(original);
-            if (DebugEnabled()) Log(patched_options.empty() ? "Options menu: script not recognized" : "Options menu: Remap Controls, Cheats and Patches, and Help added");
+            if (DebugEnabled()) Log(patched_options.empty() ? "Options menu: script not recognized" : "Options menu: Tools, Cheats and Patches, Help and Remap Controls added");
             return !patched_options.empty();
         }();
         if (ready) replacement = patched_options.data();
