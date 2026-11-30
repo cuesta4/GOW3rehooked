@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <format>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -426,8 +427,8 @@ ImGui_ImplVulkan_PipelineInfo DialogPipeline() {
 
 void CreateOutputPipelines();
 
-// False while the window has no area or its surface changes during creation.
-bool CreateSwapchain() {
+// False while the window has no area or its surface changes during creation. `why`: logged with each attempt (200 at most).
+bool CreateSwapchain(std::string_view why) {
     const auto& vk = Vulkan::Get();
     VkSurfaceCapabilitiesKHR caps{};
     Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.physical, vk.surface, &caps), "Query surface");
@@ -436,7 +437,13 @@ bool CreateSwapchain() {
     const VkExtent2D next_extent = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{
         std::clamp(u32(width), caps.minImageExtent.width, caps.maxImageExtent.width),
         std::clamp(u32(height), caps.minImageExtent.height, caps.maxImageExtent.height)};
-    if (!next_extent.width || !next_extent.height) return false;
+    static u32 attempts = 0;
+    const auto note = [&, n = ++attempts](const std::string& outcome) {
+        if (n <= 200)
+            Log(std::format("Presentation: swapchain #{} ({}): window {}x{}, surface {}x{}, flags {:#x}: {}", n, why, width, height,
+                            caps.currentExtent.width, caps.currentExtent.height, u64(SDL_GetWindowFlags(window)), outcome));
+    };
+    if (!next_extent.width || !next_extent.height) return note("skipped, no area"), false;
     auto next_format = format;
     if (hdr) {
         const auto formats = SurfaceFormats();
@@ -507,7 +514,8 @@ bool CreateSwapchain() {
         info.imageColorSpace = next_format.colorSpace;
         result = create();
     }
-    if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) return note("out of date during creation"), false;
+    if (result < 0) note(std::format("failed ({})", int(result)));
     Check(result, "Create swapchain");
     if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = created;
@@ -535,7 +543,15 @@ bool CreateSwapchain() {
     }
     present_id = 0;
     if (auto* t = timing.load(std::memory_order_acquire)) t->Attach(swapchain);
+    note(std::format("{}x{}, format {} space {}, mode {}, {} images", extent.width, extent.height, int(format.format), int(format.colorSpace),
+                     int(present_mode), count));
     return true;
+}
+
+// Why a swapchain is remade, for its log line.
+std::string RemakeReason(std::string_view where, VkResult result) {
+    return std::format("{} {}", where, result == VK_SUBOPTIMAL_KHR ? "suboptimal" : result == VK_ERROR_OUT_OF_DATE_KHR ? "out of date"
+                                     : result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT ? "lost exclusive full screen" : std::to_string(int(result)));
 }
 
 // The swapchain must be remade: out of date, or its exclusive access taken away (taken again as soon as the window has the focus;
@@ -569,7 +585,7 @@ void HoldExclusive() {
     if (Remake(result) && !exclusive_remade) {
         exclusive_remade = true;
         Log("Presentation: exclusive full screen swapchain out of date; recreating");
-        if (CreateSwapchain()) {
+        if (CreateSwapchain("exclusive full screen out of date")) {
             exclusive_lost = false;
             Redraw();
         }
@@ -637,7 +653,7 @@ VkRect2D CinematicPicture(VkRect2D area, VkExtent2D input) {
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
     bool offscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0 ||
-                     ((!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain());
+                     ((!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain(swapchain ? "HDR display off" : "none yet"));
 #ifdef _WIN32
     offscreen |= exclusive_lost;
 #endif
@@ -663,7 +679,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     if (!offscreen) {
         const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
         if (Remake(acquired)) {
-            const bool remade = CreateSwapchain();
+            const bool remade = CreateSwapchain(RemakeReason("acquire", acquired));
             if (!want_screen) {
                 if (remade && !exclusive_lost && remake_retries < 4) { ++remake_retries; Redraw(); }
                 return;
@@ -838,7 +854,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     }
     GpuThread::RecordPresent(t_start, t_acquired);
     if (presented == VK_SUBOPTIMAL_KHR || Remake(presented)) {
-        if (CreateSwapchain() && !exclusive_lost && remake_retries < 4) { ++remake_retries; Redraw(); }
+        if (CreateSwapchain(RemakeReason("present", presented)) && !exclusive_lost && remake_retries < 4) { ++remake_retries; Redraw(); }
     } else {
         Check(presented, "Present");
         remake_retries = 0;
