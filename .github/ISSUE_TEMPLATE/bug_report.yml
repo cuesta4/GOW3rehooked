@@ -38,7 +38,7 @@ body:
     id: dump
     attributes:
       label: Debug dump
-      description: The session dump of a debug launcher run, `gow3-<date>-<time>.zip` in `_rehooked_`. A large dump is split into `.part1.zip`, `.part2.zip` and so on; attach every part.
+      description: From a debug launcher run, in `_rehooked_`: the `GOW3-F9-<date>_<time>.zip` of each F9 press, the `GOW3-session-<date>_<time>.zip` and any `GOW3-glitch-<date>_<time>.zip`. A large ZIP is split into `.part1.zip`, `.part2.zip` and so on; attach every part.
     validations:
       required: false
   - type: textarea

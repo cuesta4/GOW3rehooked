@@ -93,8 +93,12 @@ The game stores its settings, saves and diagnostics in `_rehooked_`:
 | `shader_cache/` | Translated shaders, and the shader recipes from the ZIP, which grow as you play |
 | `textures/R_UI.PROMPTS.WAD` | Cache for the [3D interaction prompts](#3d-interaction-prompts) |
 | `gow3.log` | A log, which grows with every launch |
-| `GOW3-debug-<date>_<time>.zip` | Diagnostics of one session run with the debug launcher (F9 frame dumps, automatically collected glitches), split into `.part1.zip`, `.part2.zip` and so on past 24 MB, see [Reporting bugs](#reporting-bugs) |
+| `GOW3-F9-<date>_<time>.zip` | One F9 press in a debug launcher run, see [Reporting bugs](#reporting-bugs) |
+| `GOW3-glitch-<date>_<time>.zip` | A glitch the debug launcher collected by itself |
+| `GOW3-session-<date>_<time>.zip` | Diagnostics of a debug launcher run, written when the game closes |
 | `GOW3-crash-<date>_<time>.dmp` | Written when the game crashes, see [Reporting bugs](#reporting-bugs) |
+
+A ZIP larger than 24 MB is split into `.part1.zip`, `.part2.zip` and so on.
 
 To update, extract the new ZIP over the old files and let it replace them. Your settings, saves and translated shaders are not in the ZIP and stay as they are. To uninstall, delete `gow3.exe` and `gow3_debug.cmd` (or the two AppImages) and `licenses`, and `_rehooked_` as well if you don't want to keep your saves.
 
@@ -299,7 +303,7 @@ Report problems on the [Issues](../../issues) page, after checking that yours is
 1. Start the game with `gow3_debug.cmd` (or `gow3.exe --debug`) on Windows or `gow3_debug.AppImage` on Linux. The game runs slower with diagnostics turned on.
 2. Reproduce the problem. If it is visual, press F9 while it is on screen. The game pauses for a moment while it records that frame, and **SAVING DEBUG DUMP** shows in the bottom-left corner. Wait until it says **DEBUG DUMP SAVED** before you close the game, or the dump loses that frame's images.
 3. Quit from the title menu, or close the window.
-4. Open `_rehooked_` and find `gow3.log`, the newest `GOW3-debug-<date>_<time>.zip` (or all its `.part1.zip`, `.part2.zip`… files when it is larger than 24 MB) and, after a crash, the `GOW3-crash-<date>_<time>.dmp` of that moment.
+4. Open `_rehooked_` and find `gow3.log`, the `GOW3-F9-<date>_<time>.zip` of each F9 press, the newest `GOW3-session-<date>_<time>.zip`, any `GOW3-glitch-<date>_<time>.zip` of that run and, after a crash, the `GOW3-crash-<date>_<time>.dmp` of that moment. Attach every `.part1.zip`, `.part2.zip`… of a split ZIP.
 5. Open an issue with those files attached, and describe:
    - what happened and what you expected;
    - where in the game it happens (a save from `_rehooked_/saves` made just before the problem helps);
