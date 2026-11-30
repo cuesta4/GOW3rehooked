@@ -14,6 +14,7 @@
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -69,6 +70,13 @@ std::vector<Text> texts;
 std::unordered_map<std::string, u64> early;  // textures created before R_UI opened (R_PERM's circle), by name
 std::unordered_map<std::string, Site> sites;  // by the native mesh's name (MG_...)
 std::atomic<u32> captures{0};
+// R_PERM's in-world circle prompt: its texture is made at kCoinSize under a name of its own (kCoinTexture, set in the texture
+// and in its one material): the game resolves a texture by name, first loaded first, so R_UI's QTE circle button used to
+// draw R_PERM's copy. It keeps its own 128 copy of kCircleTexture now.
+constexpr std::string_view kCircleTexture = "TX9D590CC8.27D5BB88.dds", kCoinTexture = "TX9D590CC9.27D5BB88.dds";
+constexpr std::string_view kCoinMaterial = "MAT_minicircle_minigamecirclebutton";
+constexpr u32 kCoinSize = 512, kCoinMips = 10;
+std::vector<u8> coin_symbol, coin_header, coin_payload;
 std::atomic<bool> active{false}, pending_text_rebuild{false};
 std::atomic<int> current_mode{PlayStation};
 
@@ -167,6 +175,10 @@ bool Load(const std::filesystem::path& path, u64 ui_size) {
     }
     if (at != u64(file_size)) return false;
     key_face = Read<u32>(data.data() + 8), key_ink = Read<u32>(data.data() + 12);
+    if (!coin_symbol.empty())  // R_PERM's coin texture at its own size: the keyboard legend over the whole face
+        cached_textures.push_back({std::string(kCoinTexture), kCoinSize, kCoinSize, kCoinMips, kTextureCircle, coin_symbol,
+                                   CircleXboxB(kCoinSize, kCoinMips),
+                                   {{"circle", 0, 0, u16(kCoinSize), u16(kCoinSize), false}}});
     textures = std::move(cached_textures), texts = std::move(cached_texts), sites = std::move(cached_sites);
     for (auto& t : textures)
         if (const auto e = early.find(t.name); e != early.end()) t.objects.push_back(e->second), t.shown = PlayStation;
@@ -200,7 +212,8 @@ void Show(Part& part, int mode) {
     Write(part.segment, replaced, 16);
 }
 
-// ---- Keyboard legends: Cinzel Bold over the key's face, then the BC1 mip chain the native uploader takes ----
+// ---- Keyboard legends: the game's GoWIII_en letters on the 3D keys (Cinzel Bold on the menu keys and as a fallback), then the
+// mip chain the native uploader takes ----
 
 stbtt_fontinfo* Font() {
     static stbtt_fontinfo font;
@@ -267,6 +280,22 @@ std::vector<u8> KeyLegend(std::string_view label, int w, int h, float max_height
 }
 
 namespace {
+// A key's name on the 3D prompt keys: one to four characters (ControlsUi::KeyLabel's names abbreviated).
+std::string ShortLabel(std::string_view label) {
+    static constexpr std::pair<std::string_view, std::string_view> kShort[]{
+        {"SPACE", "SPC"}, {"ENTER", "ENT"}, {"BACKSPACE", "BKSP"}, {"DELETE", "DEL"}, {"INSERT", "INS"}, {"PAGE UP", "PGUP"},
+        {"PAGE DOWN", "PGDN"}, {"DOWN", "DN"}, {"LEFT", "LFT"}, {"RIGHT", "RGT"}, {"L SHIFT", "SHFT"}, {"R SHIFT", "SHFT"},
+        {"L CTRL", "CTRL"}, {"R CTRL", "CTRL"}, {"L ALT", "ALT"}, {"R ALT", "ALT"}, {"L WIN", "WIN"}, {"R WIN", "WIN"},
+        {"CAPS LOCK", "CAPS"}, {"PRINT SCR", "PRSC"}, {"SCROLL LOCK", "SCRL"}, {"PAUSE", "PAUS"}, {"NUM ENTER", "NENT"},
+        {"MOUSE 1", "M1"}, {"MOUSE 2", "M2"}, {"MOUSE 3", "M3"}, {"MOUSE 4", "M4"}};
+    if (const auto it = std::ranges::find(kShort, label, &std::pair<std::string_view, std::string_view>::first); it != std::end(kShort))
+        return std::string(it->second);
+    std::string out;
+    for (const char ch : label)
+        if (ch != ' ' && out.size() < 4) out += ch;
+    return out;
+}
+
 std::vector<u8> KeyboardPixels(const Texture& t) {
     if (t.flags & kTexturePartial) {
         std::vector<std::array<int, 4>> cells;
@@ -304,6 +333,10 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
     for (const auto& r : t.regions) {
         const auto keys = Input::KeyboardBindings(r.binding);
         const std::string label = keys.empty() ? std::string{} : ControlsUi::KeyLabel(keys.front());
+        if (t.flags & kTextureCircle) {
+            px = CircleKeyFace(lang_wad_path, ShortLabel(label), w);
+            break;
+        }
         const int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
         if (rw <= 0 || rh <= 0 || r.x1 > w || r.y1 > h) continue;
         if (menu) {
@@ -311,7 +344,7 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
             PaintKeycap(coverage, &px[(size_t(r.y0) * w + r.x0) * 4], int(w) * 4, rw, rh);
             continue;
         }
-        const auto coverage = KeyLegend(label, rw, rh);
+        const auto coverage = GameGlyphCoverage(lang_wad_path, ShortLabel(label), rw, rh, 0.38f, 0.74f, 0.62f);  // the game's own letters
         for (int y = 0; y < rh; ++y)
             for (int x = 0; x < rw; ++x) {
                 const u8 a = coverage[size_t(r.flipped ? rh - 1 - y : y) * rw + (r.flipped ? rw - 1 - x : x)];
@@ -423,6 +456,48 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
         early = {};
     }
     return loaded ? wad_path : std::filesystem::path{};
+}
+
+// The loader is about to create a resource: R_PERM's coin is made round in place, and its texture (the first of its name,
+// before R_UI opens) is handed over at kCoinSize, renamed kCoinTexture like its material's reference. Returns the record
+// header and payload to create it from.
+std::pair<const u8*, const u8*> Substitute(std::string_view name, const u8* header, const u8* payload) {
+    const u32 size = Read<u32>(header + 4);
+    if (name == kCoinMaterial) {
+        std::lock_guard guard(lock);
+        if (wad_path.empty() && !coin_symbol.empty())  // R_PERM's, once its texture took kCoinTexture (it loads first)
+            if (const auto at = std::string_view(reinterpret_cast<const char*>(payload), size).find(kCircleTexture); at != std::string_view::npos)
+                std::memcpy(const_cast<u8*>(payload) + at, kCoinTexture.data(), kCoinTexture.size());
+        return {header, payload};
+    }
+    if (name == "MG_5cef139e_0") {
+        if (!RoundCoin({const_cast<u8*>(payload), size})) Log("Prompt models: unexpected R_PERM circle prompt mesh");
+        return {header, payload};
+    }
+    if (name == "MG_e681102c_0") {
+        if (!ThinBumperFire({const_cast<u8*>(payload), size})) Log("Prompt models: unexpected bumper fire mesh");
+        return {header, payload};
+    }
+    if (name != kCircleTexture) return {header, payload};
+    std::scoped_lock guard(lock);
+    constexpr size_t kDds = 0x4c, kPixels = kDds + 128;  // the record's prefix (its name at +4), then "DDS " and its header
+    if (!wad_path.empty() || !coin_symbol.empty() || size != kPixels + 10928 || std::memcmp(payload + kDds, "DDS ", 4) ||
+        Read<u32>(payload + kDds + 12) != 128 || Read<u32>(payload + kDds + 16) != 128 || std::memcmp(payload + kDds + 84, "DXT1", 4) ||
+        std::memcmp(payload + 4, kCircleTexture.data(), kCircleTexture.size()))
+        return {header, payload};
+    coin_symbol = CircleSymbol(kCoinSize, kCoinMips);
+    coin_payload.assign(payload, payload + kPixels);
+    std::memcpy(coin_payload.data() + 4, kCoinTexture.data(), kCoinTexture.size());
+    for (const auto [at, value] : {std::pair{kDds + 12, kCoinSize}, {kDds + 16, kCoinSize}, {kDds + 28, kCoinMips}})
+        std::memcpy(coin_payload.data() + at, &value, 4);
+    coin_payload.insert(coin_payload.end(), coin_symbol.begin(), coin_symbol.end());
+    // 011E7E70 registers the resource under its own record header's name once it is made: renamed in place too
+    std::memcpy(const_cast<u8*>(header) + 8, kCoinTexture.data(), kCoinTexture.size());
+    coin_header.assign(header, header + 64);
+    const u32 bytes = u32(coin_payload.size());
+    std::memcpy(coin_header.data() + 4, &bytes, 4);
+    Log(std::format("Prompt models: the circle prompt's texture at {0}x{0}", kCoinSize));
+    return {coin_header.data(), coin_payload.data()};
 }
 
 // The loader created a resource: keep the prompt meshes and textures.
@@ -546,6 +621,8 @@ namespace {
 // 0x50 (factory, header, payload). The header's name is at +8.
 using CreateFn = u64(PS4_SYSV_ABI*)(void*, const u8*, const u8*, const u8*);
 u64 PS4_SYSV_ABI CreateResource(const u8* header, const u8* payload) {
+    std::tie(header, payload) = PromptModels::Substitute({reinterpret_cast<const char*>(header + 8), strnlen(reinterpret_cast<const char*>(header + 8), 56)},
+                                                         header, payload);
     auto* factory = Guest<void* const*>(0x15c47e0)[*payload];
     if (!factory) return 0;
     const u64 resource = (*static_cast<CreateFn* const*>(factory))[0x50 / 8](factory, header, payload, header);
