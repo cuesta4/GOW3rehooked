@@ -57,7 +57,6 @@ void Initialize(SDL_Window* window, bool hdr) {
             validate = false;
         }
     }
-    if (validate || temp_fault || DebugAuto("GOW3_TEMP_LABELS")) instance_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);  // labels
     u32 count = 0;
     std::string invalid_shader_path;
     const auto requested_shader_path = Gpu::RequestedShaderPath(&invalid_shader_path);
@@ -69,6 +68,9 @@ void Initialize(SDL_Window* window, bool hdr) {
     vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> instance_available(count);
     vkEnumerateInstanceExtensionProperties(nullptr, &count, instance_available.data());
+    // Debug utils whenever present: the driver's own error reports (below), plus labels and validation in debug runs.
+    const bool debug_utils = has(instance_available, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (debug_utils || validate || temp_fault || DebugAuto("GOW3_TEMP_LABELS")) instance_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     constexpr auto colorspace = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     if (hdr && has(instance_available, colorspace) && std::ranges::none_of(instance_extensions, [](const char* name) {
         return std::strcmp(name, colorspace) == 0;
@@ -88,6 +90,24 @@ void Initialize(SDL_Window* window, bool hdr) {
         VkDebugUtilsMessengerEXT handle{};
         if (create_messenger) create_messenger(context.instance, &info, nullptr, &handle);
     };
+    // The driver's and loader's general warnings and errors, in every run: Mesa reports why it lost a device only here (its
+    // release builds print nothing). Each text is logged up to 4 times, 200 lines at most.
+    if (debug_utils) {
+        add_messenger({.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+            .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+            .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+            .pfnUserCallback = [](VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+                                  const VkDebugUtilsMessengerCallbackDataEXT* data, void*) -> VkBool32 {
+                static std::mutex lock;
+                static std::unordered_map<std::string, u32> seen;
+                static u32 total = 0;
+                const std::string text = std::format("{}: {}", data->pMessageIdName ? data->pMessageIdName : "-", data->pMessage ? data->pMessage : "");
+                std::scoped_lock guard(lock);
+                if (total < 200 && ++seen[text] <= 4)
+                    ++total, Log(std::format("Vulkan driver {}: {}", severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning", text));
+                return VK_FALSE;
+            }});
+    }
     if (validate) {
         add_messenger({.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
             .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
