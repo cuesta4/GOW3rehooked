@@ -342,7 +342,7 @@ jobs:
           retention-days: 14
 
   publish:
-    name: Publish GitHub Release
+    name: Upload release assets
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux]
     runs-on: ubuntu-24.04
@@ -382,8 +382,6 @@ jobs:
           if ($release.isDraft) {
             gh release upload $env:RELEASE_TAG @zips --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Release ZIP upload failed' }
-            gh release edit $env:RELEASE_TAG --draft=false
-            if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
           } else {
             $missing = @($zips | Where-Object { $release.assets.name -notcontains [IO.Path]::GetFileName($_) })
             if ($missing.Count) {
@@ -391,3 +389,69 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw 'Release ZIP upload failed' }
             }
           }
+
+  defender:
+    name: Defender scan
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/defender-scan.yml
+    with:
+      artifacts: true
+
+  release:
+    name: Publish GitHub Release
+    # Runs even when Defender flags something, to put the results in the draft; it publishes only when the scan is clean.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success' }}
+    needs: [publish, defender]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          pattern: defender-*
+          path: defender
+          merge-multiple: true
+      - name: Add the Defender results and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SCAN_CLEAN: ${{ needs.defender.result == 'success' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $release = gh release view $env:RELEASE_TAG --json isDraft,body | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Release lookup failed' }
+          if (-not $release.isDraft) { 'Release is already published'; exit 0 }
+          $reports = @(Get-ChildItem defender -Filter *.json -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { Get-Content $_ -Raw | ConvertFrom-Json })
+          $section = @('### Microsoft Defender scan', '')
+          if ($reports.Count) {
+            $section += "Scanned on $(Get-Date -AsUTC -Format yyyy-MM-dd) with Microsoft Defender, cloud protection on, files marked as downloaded from the internet. SHA-256 lets you check that your download is the official file. [Full log]($env:RUN_URL)", ''
+            $section += '| File | SHA-256 | ' + (($reports | ForEach-Object { "$($_.Os) (definitions $($_.Signatures))" }) -join ' | ') + ' |'
+            $section += '|---|---|' + ('---|' * $reports.Count)
+            foreach ($file in $reports.Rows.File | Select-Object -Unique) {
+              $sha = ($reports.Rows | Where-Object { $_.File -eq $file -and $_.Sha256 } | Select-Object -First 1).Sha256
+              $cells = foreach ($report in $reports) {
+                $r = $report.Rows | Where-Object File -eq $file | Select-Object -First 1
+                if (-not $r) { 'not scanned' } elseif ($r.Result -eq 'clean') { 'clean' } else { "**$($r.Result)** $($r.Threat)".Trim() }
+              }
+              $section += "| ``$file`` | ``$sha`` | $($cells -join ' | ') |"
+            }
+          } else {
+            $section += "The scan did not finish. [Full log]($env:RUN_URL)"
+          }
+          $marker = '<!-- defender-scan -->'
+          $body = ($release.body -split [regex]::Escape($marker))[0].TrimEnd()
+          (@($body, '', $marker) + $section) -join "`n" | Set-Content notes.md
+          gh release edit $env:RELEASE_TAG --notes-file notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'Release notes update failed' }
+          if ($env:SCAN_CLEAN -ne 'true') { throw "Defender flagged the release or the scan failed; the draft stays unpublished with its ZIPs. $env:RUN_URL" }
+          'Publishing in 2 minutes (time to submit the ZIPs to Microsoft from the draft release)'
+          Start-Sleep 120
+          gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

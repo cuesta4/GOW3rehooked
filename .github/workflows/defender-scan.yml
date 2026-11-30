@@ -1,7 +1,13 @@
 name: Defender scan
-# Scans release ZIPs (and optionally a windows.yml run's artifacts) with Microsoft Defender's cloud protection on, the
-# way a user's PC sees a download: Mark of the Web, default cloud settings, real-time protection on.
+# Scans Windows ZIPs with Microsoft Defender's cloud protection on, the way a user's PC sees a download: Mark of the Web,
+# default cloud settings, real-time protection on. Fails when anything is flagged; each runner uploads a JSON report.
 on:
+  workflow_call:
+    inputs:
+      artifacts:
+        description: Scan this run's GOW3rehooked-Windows-*.zip artifacts (release builds)
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       tags:
@@ -34,6 +40,9 @@ jobs:
             -CloudExtendedTimeout 50 -DisableRealtimeMonitoring $false -DisableArchiveScanning $false `
             -DisableBlockAtFirstSeen $false -DisableIOAVProtection $false
           Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
+          # C:\dl is the download staging area; it stays excluded until hashes are taken, then the copy to C:\scan is
+          # what Defender judges.
+          Add-MpPreference -ExclusionPath C:\dl
           & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Out-Host
           (Get-CimInstance Win32_OperatingSystem).Caption
           Get-MpComputerStatus | Format-List AMRunningMode, AMProductVersion, AntivirusSignatureVersion, RealTimeProtectionEnabled, IoavProtectionEnabled, IsTamperProtected
@@ -42,10 +51,17 @@ jobs:
           & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ValidateMapsConnection | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "MAPS connection failed ($LASTEXITCODE): cloud verdicts unavailable" }
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: inputs.artifacts
+        with:
+          pattern: GOW3rehooked-Windows-*.zip
+          path: C:\dl\release
+          merge-multiple: true
+          skip-decompress: true
+
       - name: Fetch samples
         shell: pwsh
         run: |
-          $root = 'C:\scan'; New-Item -ItemType Directory -Force $root | Out-Null
           foreach ($tag in $env:TAGS -split '\s+' | Where-Object { $_ }) {
             gh release download $tag -R $env:GITHUB_REPOSITORY -p 'GOW3rehooked-Windows-x86_64*.zip' -D "C:\dl\$tag"
           }
@@ -57,30 +73,60 @@ jobs:
         run: |
           $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
           $motw = "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`n"
-          $eicar = 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+          $zips = @(Get-ChildItem C:\dl -Recurse -Filter *.zip | Sort-Object FullName)
+          $hashes = @{}; foreach ($zip in $zips) { $hashes[$zip.FullName] = (Get-FileHash $zip.FullName).Hash }
+          Remove-MpPreference -ExclusionPath C:\dl
+          Start-Sleep 5
           New-Item -ItemType Directory -Force C:\scan\eicar | Out-Null
-          Set-Content C:\scan\eicar\eicar.com $eicar -NoNewline -ErrorAction SilentlyContinue
-          $results = @()
-          foreach ($zip in Get-ChildItem C:\dl -Recurse -Filter *.zip) {
-            $name = ($zip.FullName.Substring(6) -replace '[\\/]', '_')
-            $dir = "C:\scan\$name"; New-Item -ItemType Directory -Force $dir | Out-Null
+          Set-Content C:\scan\eicar\eicar.com 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' -NoNewline -ErrorAction SilentlyContinue
+          $rows = [Collections.Generic.List[object]]::new()
+          $row = { param($group, $file, $sha, $path, $result) $rows.Add([pscustomobject]@{ Group = $group; File = $file; Sha256 = $sha; Path = $path; Result = $result; Threat = '' }) }
+          foreach ($zip in $zips) {
+            $group = $zip.Directory.Name
+            $dir = "C:\scan\$group\$($zip.BaseName)"
+            New-Item -ItemType Directory -Force $dir | Out-Null
             # Written to disk the way a browser does (real-time scan on write), then tagged as an internet download.
             try { Copy-Item $zip.FullName "$dir\$($zip.Name)" -ErrorAction Stop }
-            catch { $results += [pscustomobject]@{ File = "$name (blocked on write)"; Exit = 'BLOCKED'; Exists = $false; Sha256 = '' }; continue }
+            catch { & $row $group $zip.Name $hashes[$zip.FullName] $zip.FullName 'blocked'; continue }
             Set-Content "$dir\$($zip.Name)" -Stream Zone.Identifier $motw
             Expand-Archive "$dir\$($zip.Name)" "$dir\x" -Force -ErrorAction SilentlyContinue
             Get-ChildItem "$dir\x" -Recurse -File | ForEach-Object { Set-Content $_.FullName -Stream Zone.Identifier $motw -ErrorAction SilentlyContinue }
             Start-Sleep 20
             foreach ($f in @(Get-Item "$dir\$($zip.Name)" -ErrorAction SilentlyContinue) + @(Get-ChildItem "$dir\x" -Recurse -Include *.exe, *.dll, *.cmd -ErrorAction SilentlyContinue)) {
+              $sha = (Get-FileHash $f.FullName -ErrorAction SilentlyContinue).Hash
               $out = & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation 2>&1 | Out-String
-              $results += [pscustomobject]@{ File = $f.FullName.Substring(8); Exit = $LASTEXITCODE; Exists = (Test-Path $f.FullName); Sha256 = (Get-FileHash $f.FullName -ErrorAction SilentlyContinue).Hash }
+              $result = switch ($LASTEXITCODE) { 0 { 'clean' } 2 { 'detected' } default { "scan error $_" } }
               if ($LASTEXITCODE -ne 0) { $out | Out-Host }
+              $name = if ($f.Name -eq $zip.Name) { $zip.Name } else { "$($zip.Name) > $($f.FullName.Substring("$dir\x\".Length) -replace '\\', '/')" }
+              & $row $group $name $sha $f.FullName $result
             }
           }
           Start-Sleep 20
-          "== Results (Exit 2 = threat found; Exists False = removed by real-time protection)"
-          $results | Format-Table -AutoSize | Out-String -Width 400
-          "== EICAR sanity check (should be detected): exists=$(Test-Path C:\scan\eicar\eicar.com)"
-          "== Detections"
+          foreach ($r in $rows) { if ($r.Result -eq 'clean' -and -not (Test-Path $r.Path)) { $r.Result = 'removed' } }
+          $names = @{}; Get-MpThreat | ForEach-Object { $names[$_.ThreatID] = $_.ThreatName }
+          $detections = @(Get-MpThreatDetection)
+          foreach ($r in $rows | Where-Object Result -ne 'clean') {
+            $hit = $detections | Where-Object { $_.Resources -like "*$($r.Path)*" } | Select-Object -First 1
+            if ($hit) { $r.Threat = $names[$hit.ThreatID] }
+          }
+          $rows | Format-Table Group, File, Result, Threat, Sha256 -AutoSize | Out-String -Width 400
           Get-MpThreatDetection | Format-List InitialDetectionTime, ThreatID, Resources, ActionSuccess, DetectionSourceTypeID
           Get-MpThreat | Format-List ThreatName, ThreatID, SeverityID
+          [pscustomobject]@{
+            Runner = '${{ matrix.os }}'
+            Os = (Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''
+            Signatures = (Get-MpComputerStatus).AntivirusSignatureVersion
+            Rows = @($rows | Select-Object Group, File, Sha256, Result, Threat)
+          } | ConvertTo-Json -Depth 4 | Set-Content defender-${{ matrix.os }}.json
+          if (Test-Path C:\scan\eicar\eicar.com) { throw 'Defender did not catch EICAR: real-time protection is not working' }
+          if (-not $rows.Count) { throw 'Nothing was scanned' }
+          $bad = @($rows | Where-Object Result -ne 'clean')
+          if ($bad.Count) { throw "Defender flagged $($bad.Count) file(s)" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: defender-${{ matrix.os }}
+          path: defender-${{ matrix.os }}.json
+          if-no-files-found: ignore
+          retention-days: 30
