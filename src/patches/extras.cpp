@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -436,11 +437,13 @@ bool Available(Toggle toggle) {
     return g_available[i].load(std::memory_order_relaxed);
 }
 
-void ResetAll() {
-    LoadFromConfig(Config{.controller_prompts = ImGui::Core::ControllerPrompts()});
+void ResetCheats() {
+    for (size_t i = 0; i <= size_t(Toggle::AutoQte); ++i) SetEnabled(Toggle(i), false);
 }
 
 void Save() {
+    static std::mutex mutex;
+    std::scoped_lock lock(mutex);
     Config cfg;
     WriteToConfig(cfg);
     try {

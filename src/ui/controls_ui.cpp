@@ -156,87 +156,52 @@ constexpr Help help[]{
 constexpr int help_count = int(std::size(help));
 
 struct ExtraItem {
-    const char* section;
     const char* name;
-    bool slider;
     Extras::Toggle toggle;
     const char* meta_key;
     const char* meta_val;
     const char* p1;
-    const char* p2;
     const char* note;
 };
 constexpr ExtraItem extras[]{
     {
-        "Controller", "Vibration", true, Extras::Toggle::Count, nullptr, nullptr,
-        "Strength of the controller's vibration. 100% is the game's own.",
-        "0% turns it off.",
-        nullptr,
-    },
-    {
-        "Visual", "Motion Blur", false, Extras::Toggle::MotionBlur, "Research", "SpartanPort",
-        "Blurs the image when the camera or an object moves quickly.",
-        "Turning it off slightly reduces GPU load.",
-        nullptr,
-    },
-    {
-        "Visual", "Depth of Field", false, Extras::Toggle::DepthOfField, "Research", "SpartanPort",
-        "Blurs the background in cutscenes and close-ups.",
-        nullptr,
-        nullptr,
-    },
-    {
-        "Visual", "Bloom", false, Extras::Toggle::Bloom, "Author", "MayankS-Code",
-        "Adds a glow around bright areas.",
-        "Bloom stays on in the game menus to keep text legible.",
-        nullptr,
-    },
-    {
-        "Cheats", "Infinite Health", false, Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
+        "Infinite Health", Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
         "Kratos's health stays full, whatever hits him. Enemies are not affected.",
-        nullptr,
         "Turning it off does not take back health that was already refilled.",
     },
     {
-        "Cheats", "Infinite Magic", false, Extras::Toggle::InfiniteMagic, "Author", "Celogamez",
+        "Infinite Magic", Extras::Toggle::InfiniteMagic, "Author", "Celogamez",
         "The magic meter stays full, so magic attacks can be used back to back.",
         nullptr,
-        nullptr,
     },
     {
-        "Cheats", "Infinite Item Meter", false, Extras::Toggle::InfiniteItem, "Author", "Celogamez",
+        "Infinite Item Meter", Extras::Toggle::InfiniteItem, "Author", "Celogamez",
         "The item meter stays full: the Bow of Apollo, the Head of Helios and the Boots of Hermes never run dry.",
         nullptr,
-        nullptr,
     },
     {
-        "Cheats", "Infinite Rage of Sparta", false, Extras::Toggle::InfiniteRage, "Author", "Celogamez",
+        "Infinite Rage of Sparta", Extras::Toggle::InfiniteRage, "Author", "Celogamez",
         "The Rage of Sparta meter stays full, so the Blade of Olympus can be drawn at any time.",
         nullptr,
-        nullptr,
     },
     {
-        "Cheats", "Max Red Orbs", false, Extras::Toggle::MaxRedOrbs, "Author", "Celogamez",
+        "Max Red Orbs", Extras::Toggle::MaxRedOrbs, "Author", "Celogamez",
         "Red orbs stay at the maximum, so every weapon and magic upgrade can be bought.",
-        nullptr,
         "Turning it off keeps the orbs you have at that moment.",
     },
     {
-        "Cheats", "Infinite Double Jumps", false, Extras::Toggle::InfiniteDoubleJumps, "Author", "SpartanPort",
+        "Infinite Double Jumps", Extras::Toggle::InfiniteDoubleJumps, "Author", "SpartanPort",
         "Kratos can jump again in the air as many times as you like, without landing.",
-        nullptr,
         "Some gaps can be flown over. Turn it off if a scripted jump behaves oddly.",
     },
     {
-        "Cheats", "Unlock Chaos Difficulty", false, Extras::Toggle::UnlockChaos, "Author", "SpartanPort",
+        "Unlock Chaos Difficulty", Extras::Toggle::UnlockChaos, "Author", "SpartanPort",
         "Chaos, the hardest difficulty, can be chosen in New Game without finishing the game first.",
-        nullptr,
         "Turn it on before New Game. It does not change the difficulty of an existing save.",
     },
     {
-        "Cheats", "Automatic QTE", false, Extras::Toggle::AutoQte, "Author", "SpartanPort",
+        "Automatic QTE", Extras::Toggle::AutoQte, "Author", "SpartanPort",
         "Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations.",
-        nullptr,
         nullptr,
     },
 };
@@ -305,8 +270,9 @@ bool AnyInputHeld() {
 
 class Screen final : public ImGui::Layer {
 public:
-    void Open(bool from_title) {
+    void Open(Tab initial_tab, bool from_title) {
         if (shown.exchange(true)) return;
+        opening_tab = initial_tab;
         import_available = from_title;
         ImGui::Core::AcquireGamepadInputCapture(); // the game does not see the pad while this is up
         restart = true;
@@ -315,8 +281,9 @@ public:
     void Draw() override;
 
 private:
-    enum Tab { ToolsTab, ControlsTab, CheatsTab, HelpTab, TabCount };
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleExtra, AdjustExtra, ResetExtras, Compile, Import, ResetSettings };
+    static constexpr int ToolsTab = int(Tab::Tools), ControlsTab = int(Tab::Controls), CheatsTab = int(Tab::Cheats),
+                         HelpTab = int(Tab::Help), TabCount = int(Tab::Count);
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleExtra, ResetExtras, Compile, Import, ResetSettings };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
@@ -324,7 +291,7 @@ private:
         {"Reset settings", "Resets Rehooked settings. Saves are preserved.", "Reset to defaults", Act::ResetSettings},
     };
     struct Layout { float cqw, pad_x, right_edge, pad_y, grid_top, grid_h, left_w, right_x, right_w, footer_y; };
-    struct Hint { UI::PS4Symbol symbol; const char* label; Act act; bool dpad_horiz = false; };
+    struct Hint { UI::PS4Symbol symbol; const char* label; Act act; };
 
     void Start();
     void MoveListFocus();
@@ -339,7 +306,7 @@ private:
     ImRect Heading(const char* text, ImFont* font, bool spaced, const char* badge = nullptr);
     void ControlRow(int index, ImFont* font);
     Act PromptStyleRow(ImFont* font);
-    void DodgeToggleRow(ImFont* font);
+    void ToggleRow(int index, bool enabled, ImFont* font);
     void CheatsRow(int index, ImFont* font);
     void HelpRow(int index, ImFont* font);
     void DrawCard(ImFont* font, const ImRect& bb, float right, float t, const std::string& name, bool disabled = false);
@@ -366,9 +333,10 @@ private:
     }
 
     std::atomic<bool> shown{}, restart{};
+    Tab opening_tab{Tab::Tools};
     bool import_available{}; // set before publishing the layer
     // Only the drawing thread from here on.
-    bool closing{}, armed{}, first{}, pin{}, swallow{}, settings_dirty{}, dragging_slider{}; // swallow: the input that ended a capture is still held
+    bool closing{}, armed{}, first{}, pin{}, swallow{}, settings_dirty{}; // swallow: the input that ended a capture is still held
     bool compile_scheduled{};
     bool single_dodge{};
     Act tool_error{Act::None};
@@ -381,8 +349,8 @@ private:
 Screen screen;
 
 void Screen::Start() {
-    closing = false, armed = false, first = true, pin = true, swallow = false, settings_dirty = false, dragging_slider = false;
-    tab = ToolsTab, scroll_to = -1, activated = -1, capturing = -1;
+    closing = false, armed = false, first = true, pin = true, swallow = false, settings_dirty = false;
+    tab = int(opening_tab), scroll_to = -1, activated = -1, capturing = -1;
     std::ranges::fill(focus, 0);
     tool_error = Act::None;
     single_dodge = Input::SingleButtonDodge();
@@ -458,7 +426,7 @@ void Screen::SetDodgeMode(bool enabled) {
 }
 
 void Screen::MoveListFocus() {
-    if (!armed || capturing >= 0 || swallow || dragging_slider) return;
+    if (!armed || capturing >= 0 || swallow) return;
     const ImGuiIO& io = GetIO();
     if (io.KeyCtrl || io.KeyAlt || io.KeySuper || !IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return;
     const int step = ListNavigationStep();
@@ -513,7 +481,7 @@ float Screen::BeginRow(int id, float height, ImRect& bb, bool activate_on_first_
     if (!ItemAdd(bb, item)) return -1.0f;
 
     bool hovered = false, held = false;
-    const bool pressed = ButtonBehavior(bb, item, &hovered, &held), free = capturing < 0 && !swallow && !dragging_slider, nav_here = ctx.NavId == item;
+    const bool pressed = ButtonBehavior(bb, item, &hovered, &held), free = capturing < 0 && !swallow, nav_here = ctx.NavId == item;
     // The pointer takes the focus only when it moves, and the gamepad's focus follows it, so neither fights the other.
     if (free && hovered && (ctx.IO.MouseDelta.x != 0.0f || ctx.IO.MouseDelta.y != 0.0f)) {
         if (!nav_here) SetFocusID(item, &window);
@@ -650,12 +618,12 @@ Screen::Act Screen::PromptStyleRow(ImFont* font) {
     return Act::None;
 }
 
-void Screen::DodgeToggleRow(ImFont* font) {
+void Screen::ToggleRow(int index, bool enabled, ImFont* font) {
     ImRect bb;
-    const float t = BeginRow(dodge_toggle, (kCard + 12.0f) * S, bb, true);
+    const float t = BeginRow(index, (kCard + 12.0f) * S, bb, true);
     if (t < 0.0f) return;
-    const ImRect box = DrawSelectorBox(font, bb, t, Tr(actions[dodge_toggle].name), true);
-    UI::DrawToggleSelector(GetWindowDrawList(), box.Min, box.Max, S, t, single_dodge, true, font);
+    const ImRect box = DrawSelectorBox(font, bb, t, Tr(actions[index].name), true);
+    UI::DrawToggleSelector(GetWindowDrawList(), box.Min, box.Max, S, t, enabled, true, font);
 }
 
 void Screen::CheatsRow(int index, ImFont* font) {
@@ -664,54 +632,15 @@ void Screen::CheatsRow(int index, ImFont* font) {
     if (t < 0.0f) return;
     auto* draw = GetWindowDrawList();
     const ExtraItem& item = extras[index];
-    const bool avail = item.slider || Extras::Available(item.toggle);
+    const bool avail = Extras::Available(item.toggle);
 
     std::string label = Tr(item.name);
     if (!avail) label += fmt::format(" ({})", Tr("Unavailable"));
     const auto [box_min, box_max] = DrawSelectorBox(font, bb, t, label, avail);
 
-    const ImVec2 mouse = GetIO().MousePos;
-    const bool clicked = armed && IsMouseClicked(ImGuiMouseButton_Left);
-    const auto in_rect = [&](ImVec2 rmin, ImVec2 rmax) {
-        return mouse.x >= rmin.x && mouse.x <= rmax.x && mouse.y >= rmin.y && mouse.y <= rmax.y;
-    };
-
-    if (item.slider) {
-        const UI::SliderHits hits = UI::DrawDiamondSlider(draw, box_min, box_max, S, t, Extras::Vibration(), font);
-        if (clicked) {
-            if (in_rect(hits.left_min, hits.left_max)) {
-                focus[tab] = index;
-                const u32 cur = Extras::Vibration();
-                Extras::SetVibration(cur >= 10u ? cur - 10u : 0u);
-                settings_dirty = true;
-                activated = -1;
-            } else if (in_rect(hits.right_min, hits.right_max)) {
-                focus[tab] = index;
-                Extras::SetVibration(std::min(100u, Extras::Vibration() + 10u));
-                settings_dirty = true;
-                activated = -1;
-            } else if (in_rect({hits.track_min.x - 6.0f * S, hits.track_min.y},
-                               {hits.track_max.x + 6.0f * S, hits.track_max.y})) {
-                focus[tab] = index;
-                dragging_slider = true;
-                activated = -1;
-            }
-        }
-        if (dragging_slider && armed && IsMouseDown(ImGuiMouseButton_Left)) {
-            NavMoveRequestCancel();
-            const float norm = std::clamp((mouse.x - hits.track_min.x) / std::max(1.0f, hits.track_max.x - hits.track_min.x), 0.0f, 1.0f);
-            const u32 val = static_cast<u32>(std::lround(norm * 10.0f)) * 10u;
-            if (val != Extras::Vibration()) {
-                Extras::SetVibration(val);
-                settings_dirty = true;
-            }
-        }
-        return;
-    }
-
     const bool on = avail && Extras::Enabled(item.toggle);
     UI::DrawToggleSelector(draw, box_min, box_max, S, t, on, avail, font);
-    if (clicked && avail && in_rect(box_min, box_max)) {
+    if (armed && avail && IsMouseClicked(ImGuiMouseButton_Left) && ImRect{box_min, box_max}.Contains(GetIO().MousePos)) {
         focus[tab] = index;
         Extras::SetEnabled(item.toggle, !on);
         settings_dirty = true;
@@ -720,28 +649,13 @@ void Screen::CheatsRow(int index, ImFont* font) {
 }
 
 void Screen::DrawCheats(const Layout& L, ImDrawList* list, ImFont* font) {
-    const auto active_in_section = [&](const char* sec) {
-        int n = 0;
-        for (int i = 0; i < extra_count; ++i) {
-            if (!std::strcmp(extras[i].section, sec) && !extras[i].slider &&
-                Extras::Available(extras[i].toggle) && Extras::Enabled(extras[i].toggle)) {
-                ++n;
-            }
-        }
-        return n;
-    };
-
     BeginList("##CheatsList", L);
-    const char* section = nullptr;
-    for (int i = 0; i < extra_count; ++i) {
-        if (!section || std::strcmp(section, extras[i].section)) {
-            const int active = active_in_section(extras[i].section);
-            const std::string badge = active > 0 ? fmt::format(fmt::runtime(Tr("Active: {}")), active) : std::string{};
-            Heading(Tr(extras[i].section), font, section != nullptr, badge.empty() ? nullptr : badge.c_str());
-            section = extras[i].section;
-        }
-        CheatsRow(i, font);
-    }
+    const auto active = std::ranges::count_if(extras, [](const ExtraItem& item) {
+        return Extras::Available(item.toggle) && Extras::Enabled(item.toggle);
+    });
+    const std::string badge = active > 0 ? fmt::format(fmt::runtime(Tr("Active: {}")), active) : std::string{};
+    Heading(Tr("Cheats"), font, false, badge.empty() ? nullptr : badge.c_str());
+    for (int i = 0; i < extra_count; ++i) CheatsRow(i, font);
     EndList();
 
     const ExtraItem& entry = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
@@ -749,9 +663,6 @@ void Screen::DrawCheats(const Layout& L, ImDrawList* list, ImFont* font) {
     const float body = std::max(17.0f, 1.24f * L.cqw);
     auto* text_font = UI::g_font_body ? UI::g_font_body : font;
     y = WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted, Tr(entry.p1));
-    if (entry.p2) {
-        y = WrapText(list, text_font, body, {L.right_x, y + body * 0.55f}, L.right_w, Theme::TextMuted, Tr(entry.p2));
-    }
     if (entry.meta_key && entry.meta_val) {
         y += body * 0.55f;
         const float key_size = std::max(12.0f, 0.8f * L.cqw);
@@ -841,7 +752,7 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     BeginList("##ControlsList", L);
     Heading(Tr("Controls"), font, false);
     const auto act = PromptStyleRow(font);
-    DodgeToggleRow(font);
+    ToggleRow(dodge_toggle, single_dodge, font);
     { // the titles of the two columns, over their boxes
         const ImRect heading = Heading(Tr(actions[first_binding].section), font, true);
         const Columns c = ColumnsOf(heading);
@@ -864,7 +775,7 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     const float body = std::max(17.0f, 1.24f * L.cqw);
     auto* text_font = UI::g_font_body ? UI::g_font_body : font;
     const int index = focus[ControlsTab];
-    const float y = DrawPaneTitle(L, list, font, Tr(index < first_binding ? actions[index].name : "Reassign controls"));
+    const float y = DrawPaneTitle(L, list, font, Tr(index < first_binding ? actions[index].name : "Remap Controls"));
     const char* detail = index == prompt_selector ? "AUTO follows your input. Select a style to keep showing its prompts."
         : index == dodge_toggle ? "Press Dodge while moving to evade in that direction. At rest, Dodge evades backward."
         : "Select an action, then press the controller/keyboard/mouse key you want to map.";
@@ -899,7 +810,7 @@ void Screen::DrawHeader(const Layout& L, ImDrawList* list, ImFont* font) {
     const float size = std::max(22.0f, 2.0f * L.cqw), x = L.pad_x + omega_r * 2.0f + 1.2f * L.cqw;
     const auto* title = Tr("Controls and Extras");
 
-    const char* names[TabCount]{Tr("Tools"), Tr("Controls"), Tr("Cheats & patches"), Tr("Help")};
+    const char* names[TabCount]{Tr("Tools"), Tr("Controls"), Tr("Cheats and Patches"), Tr("Help")};
     const float base_tab_size = std::max(16.0f, 1.5f * L.cqw);
     const float base_glyph_h = base_tab_size * 1.3f, base_cap_h = base_glyph_h * 0.85f;
     // The shoulder buttons that switch the tabs, or Page Up and Page Down.
@@ -961,9 +872,7 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
         else hints[count++] = {UI::PS4Symbol::Cross, Tr("Reassign"), Act::Reassign};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset to defaults"), Act::Reset};
     } else if (tab == CheatsTab) {
-        const bool slider = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)].slider;
-        if (slider) hints[count++] = {UI::PS4Symbol::Cross, Tr("Adjust"), Act::AdjustExtra, true};
-        else hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleExtra};
+        hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleExtra};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset all"), Act::ResetExtras};
     }
     hints[count++] = {UI::PS4Symbol::Circle, Tr("Back"), Act::Close};
@@ -974,12 +883,8 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
         const float height = radius * 1.7f;
         UI::DrawKeyCap(list, {L.pad_x + UI::KeyCapWidth(keys, height, font) * 0.5f, L.footer_y}, height, keys, font);
     }
-    const auto glyph_w = [&](const Hint& h) {
-        if (h.dpad_horiz) return pad ? radius * 2.0f : UI::KeyCapWidth("← / →", radius * 1.7f, font);
-        return UI::HintGlyphWidth(h.symbol, radius, font);
-    };
     const auto hint_w = [&](const Hint& h) {
-        return glyph_w(h) + (h.label && *h.label ? size * 0.55f + font->CalcTextSizeA(size, FLT_MAX, 0.0f, h.label).x : 0.0f);
+        return UI::HintGlyphWidth(h.symbol, radius, font) + (h.label && *h.label ? size * 0.55f + font->CalcTextSizeA(size, FLT_MAX, 0.0f, h.label).x : 0.0f);
     };
 
     ImRect rects[3];
@@ -987,14 +892,7 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
     for (int i = count - 1; i >= 0; --i) {
         const Hint& h = hints[i];
         const float left = right - hint_w(h);
-        if (!h.dpad_horiz) {
-            UI::DrawHint(list, left, L.footer_y, radius, h.symbol, h.label, font, size);
-        } else {
-            const float w = glyph_w(h);
-            if (pad) UI::DrawDpadHorizontalGlyph(list, {left + radius, L.footer_y}, radius * 2.0f);
-            else UI::DrawKeyCap(list, {left + w * 0.5f, L.footer_y}, radius * 1.7f, "← / →", font);
-            if (h.label && *h.label) list->AddText(font, size, {left + w + size * 0.55f, L.footer_y - size * 0.55f}, Theme::GoldLight, h.label);
-        }
+        UI::DrawHint(list, left, L.footer_y, radius, h.symbol, h.label, font, size);
         rects[i] = ImRect{{left, L.footer_y - radius}, {right, L.footer_y + radius}};
         right = left - size * 0.95f;
     }
@@ -1040,7 +938,6 @@ void Screen::Draw() {
     PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
     PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
-    if (!IsMouseDown(ImGuiMouseButton_Left) || tab != CheatsTab) dragging_slider = false;
 
     Act act = Act::None;
     if (Begin("Controls and Extras##HelpControls", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus)) {
@@ -1104,7 +1001,7 @@ void Screen::Draw() {
 
     if (IsMouseClicked(ImGuiMouseButton_Left)) {
         for (int i = 0; i < TabCount; ++i)
-            if (tab_rects[i].Contains(io.MousePos) && tab != i) tab = i, pin = true, dragging_slider = false;
+            if (tab_rects[i].Contains(io.MousePos) && tab != i) tab = i, pin = true;
     }
     const bool confirm = IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || IsKeyPressed(ImGuiKey_Enter, false) ||
                          IsKeyPressed(ImGuiKey_KeypadEnter, false) || IsKeyPressed(ImGuiKey_Space, false);
@@ -1138,15 +1035,11 @@ void Screen::Draw() {
         const bool horiz_held = IsKeyDown(ImGuiKey_LeftArrow) || IsKeyDown(ImGuiKey_RightArrow) ||
                                 IsKeyDown(ImGuiKey_GamepadDpadLeft) || IsKeyDown(ImGuiKey_GamepadDpadRight);
         if (horiz_held) NavMoveRequestCancel();
-        const bool step_left = IsKeyPressed(ImGuiKey_LeftArrow, focused.slider) || IsKeyPressed(ImGuiKey_A, focused.slider) ||
-                               IsKeyPressed(ImGuiKey_GamepadDpadLeft, focused.slider);
-        const bool step_right = IsKeyPressed(ImGuiKey_RightArrow, focused.slider) || IsKeyPressed(ImGuiKey_D, focused.slider) ||
-                                IsKeyPressed(ImGuiKey_GamepadDpadRight, focused.slider);
-        if (focused.slider && (step_left || step_right)) {
-            const u32 cur = Extras::Vibration();
-            Extras::SetVibration(step_left ? (cur >= 10u ? cur - 10u : 0u) : std::min(100u, cur + 10u));
-            settings_dirty = true;
-        } else if (!focused.slider && (step_left || step_right)) {
+        const bool step_left = IsKeyPressed(ImGuiKey_LeftArrow, false) || IsKeyPressed(ImGuiKey_A, false) ||
+                               IsKeyPressed(ImGuiKey_GamepadDpadLeft, false);
+        const bool step_right = IsKeyPressed(ImGuiKey_RightArrow, false) || IsKeyPressed(ImGuiKey_D, false) ||
+                                IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
+        if (step_left || step_right) {
             if (Extras::Available(focused.toggle)) {
                 const bool target = step_right;
                 if (Extras::Enabled(focused.toggle) != target) {
@@ -1154,7 +1047,7 @@ void Screen::Draw() {
                     settings_dirty = true;
                 }
             }
-        } else if (!focused.slider && (activated >= 0 || confirm)) {
+        } else if (activated >= 0 || confirm) {
             act = Act::ToggleExtra;
         }
     }
@@ -1170,7 +1063,7 @@ void Screen::Draw() {
         break;
     case Act::PrevTab: case Act::NextTab: {
         const int next = std::clamp(tab + (act == Act::NextTab ? 1 : -1), 0, TabCount - 1);
-        if (next != tab) tab = next, pin = true, dragging_slider = false;
+        if (next != tab) tab = next, pin = true;
         break;
     }
     case Act::Reassign: capturing = focus[ControlsTab]; break;
@@ -1183,23 +1076,14 @@ void Screen::Draw() {
     case Act::ToggleDodge: SetDodgeMode(!single_dodge); break;
     case Act::ToggleExtra: {
         const ExtraItem& item = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
-        if (!item.slider && Extras::Available(item.toggle)) {
+        if (Extras::Available(item.toggle)) {
             Extras::SetEnabled(item.toggle, !Extras::Enabled(item.toggle));
             settings_dirty = true;
         }
         break;
     }
-    case Act::AdjustExtra: {
-        const ExtraItem& item = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
-        if (item.slider) {
-            const u32 cur = Extras::Vibration();
-            Extras::SetVibration(cur >= 100u ? 0u : std::min(100u, cur + 10u));
-            settings_dirty = true;
-        }
-        break;
-    }
     case Act::ResetExtras:
-        Extras::ResetAll();
+        Extras::ResetCheats();
         settings_dirty = true;
         break;
     case Act::Compile:
@@ -1220,7 +1104,7 @@ void Screen::Draw() {
 }
 } // namespace
 
-void Open(bool from_title) { screen.Open(from_title); }
+void Open(Tab tab, bool from_title) { screen.Open(tab, from_title); }
 
 std::string KeyLabel(std::string_view token) {
     const auto& keys = KeyInputs();

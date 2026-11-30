@@ -2,7 +2,7 @@
 
 <p align="center"><i>“Your pawn has failed you, Gaia. Perhaps you should have chosen the other one!”</i></p>
 
-![Title menu with the added Continue, Rehooked, Controls and Extras, and Quit Game entries](assets/screenshots/title-menu.png)
+![God of War III Rehooked title menu](assets/screenshots/title-menu.png)
 
 GOW3rehooked lets you play God of War III Remastered on Windows and Linux PCs. The same developer who created the original GOW3 build for shadPS4 made it with a lot of love, care and obsession for performance.
 
@@ -131,6 +131,8 @@ The game's default is 2x MSAA and trilinear texture filtering. You can go up to 
 
 From the title menu, open **Rehooked → Graphics → Post Effects** to choose CMAA2 (better) or Fast Adaptive AA (faster).
 
+**Rehooked → Graphics** also lets you toggle **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
+
 When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1/Lanczos 2 (better).
 
 ### Shaders prepared in advance
@@ -151,11 +153,11 @@ Both modes are described under [Settings](#settings).
 
 ### Controls and Extras
 
-You can play with a gamepad or with keyboard and mouse. Open **Controls and Extras** from the title menu or from the game's Options menu during play.
+You can play with a gamepad or with keyboard and mouse. Open **Options** from the title menu or during play. **Remap Controls**, **Cheats and Patches**, and **Help** open the corresponding tabs in the Controls and Extras screen.
 
 - [**Tools**](#tools) schedules shader compilation, imports saves and restores the default Rehooked settings.
 - **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key.
-- **Cheats & Patches** holds the controller's vibration strength, cheats and visual patches. They apply as soon as you change them and stay as you left them for the next launch.
+- **Cheats and Patches** holds cheats. They apply as soon as you change them and stay as you left them for the next launch.
 - **Help** explains each Rehooked setting.
 
 You can also bind the Xbox Guide button or the PlayStation PS button.
@@ -164,12 +166,10 @@ Press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page 
 
 The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or DualSense, and Xbox-style buttons for other gamepads.
 
+Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (the original strength).
+
 | Option | What it does |
 | --- | --- |
-| Vibration | Strength of the controller's vibration, from 0% (off) to **100%** (the game's own). |
-| Motion Blur | Adds blur during fast movement. |
-| Depth of Field | Blurs the background in cutscenes and close-ups. |
-| Bloom | Adds a glow around bright areas. It stays on in the game's menus to keep text legible. |
 | Infinite Health | Kratos's health stays full. |
 | Infinite Magic | The magic meter stays full. |
 | Infinite Item Meter | The item meter stays full: the Bow of Apollo, the Head of Helios and the Boots of Hermes never run dry. |
@@ -179,7 +179,7 @@ The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or Dua
 | Unlock Chaos Difficulty | Chaos can be chosen in New Game without finishing the game first. |
 | Automatic QTE | Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations. |
 
-Motion blur, depth of field and bloom are on when you first launch the game. You can turn them off here. Cheats are off by default.
+Cheats are off by default.
 
 Thanks to the people involved in developing, researching and porting these cheats and patches: **SpartanPort**, **Celogamez** and **MayankS-Code**.
 
@@ -191,14 +191,14 @@ Thanks to the people involved in developing, researching and porting these cheat
   </tr>
   <tr>
     <td align="center">Controls</td>
-    <td align="center">Cheats &amp; Patches</td>
+    <td align="center">Cheats and Patches</td>
     <td align="center">Help</td>
   </tr>
 </table>
 
 #### 3D interaction prompts
 
-In **Controls and Extras → Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
+In **Options → Remap Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
 
 Rehooked builds the new prompts from your game files on first launch.
 
@@ -207,14 +207,14 @@ Rehooked builds the new prompts from your game files on first launch.
 | Option | What it does |
 | --- | --- |
 | Compile shaders | Choose **Schedule compilation** to start an AOT shader preparation pass on the next launch, including when your saved shader mode is JIT. |
-| Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open Controls and Extras from the title menu to use this option. |
+| Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
 | Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
 
 ### Menus and saves
 
 Continue appears above New Game once you have a save and directly loads the latest. The game originally has 32 manual save slots. GOW3rehooked raises that to 64. The save and load screens let you duplicate or delete saves. Open Save Folder opens the selected save in your file manager.
 
-On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, open **Controls and Extras → Tools → Import saves** from the title menu.
+On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, choose **Options → Remap Controls** from the title menu and switch to **Tools → Import saves**.
 
 If the automatic search doesn't find your saves, extract any ZIP you have and choose the `CUSA…` folder, its parent, or a save slot directly inside it. Select the source that made the saves. SpartanPort exports pair each slot with a `<slot>.sce_sys` folder.
 
@@ -293,7 +293,7 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 - “YOUR GAME IS COMPRESSED” means the folder holds a packaged game. Extract it first.
 - “YOUR GAME IS NOT VERSION 1.02” means the game needs its 1.02 update, or is not the European (CUSA01715) or American (CUSA01623) release.
 - If the game crashed before reaching the title menu, the next launch offers to reset your settings. Answer Yes if the crashes began after you changed one.
-- To restore defaults, open **Controls and Extras → Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
+- To restore defaults, open **Options → Remap Controls** and switch to **Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
 - Windows Security reporting `gow3.exe` as `Trojan:Win32/Wacatac.B!ml` is a false positive that hit the small launchers of v0.1.5 to v0.2.1. Install the latest release, which no longer has them.
 
 ## Reporting bugs
