@@ -33,8 +33,8 @@ inline std::uint32_t BoomParamLimit() {
 // motionblur.fx technique 7: this program consumes the game's clamped, encoded velocity.
 inline std::uint64_t MotionBlurCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x7110443d8f45cc4dull : 0xb452868e19ed3cceull; }
 inline std::uint64_t MotionVectorResolveCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbbdcabca8b72215full : 0xa372e8396eff9499ull; }
-// Embedded compute program whose 32-bit carry lowering trips NVIDIA 610.88 (#131).
-inline std::uint64_t SplitCarryCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1e8cfa1c6154c69full : 0xa3f5f229ca4e470full; }
+// Embedded compute program where NVIDIA 610.88 fails to legalize G_UMULO (#131).
+inline std::uint64_t SplitMulHiCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1e8cfa1c6154c69full : 0xa3f5f229ca4e470full; }
 // R_FX depth-fog composite: decodes the scene (WhiteBuffer, sampler FORCE_UNNORMALIZED) and fogs it by depth (normalized
 // sampler), both at its one interpolant.
 inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xad42431c3ee677e5ull : 0xbf5405573f1a0f3dull; }

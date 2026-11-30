@@ -34,7 +34,7 @@ struct Gen : Ops {
     const bool ps = in.stage == Stage::Pixel;
     const u32 res = a.const_dwords;  // the slots' place in the draw table
     const bool motion_blur = ps && ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes()) == MotionBlurCodeHash();
-    const bool split_carry = in.stage == Stage::Compute && ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes()) == SplitCarryCodeHash();
+    const bool split_mul_hi = in.stage == Stage::Compute && ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes()) == SplitMulHiCodeHash();
 
 
     // Registers: variables of main, created on first use.
@@ -1155,21 +1155,7 @@ void Gen::Valu(const Inst& i) {
     case 293: case 294: case 295: case 296: case 297: case 298: {
         const Id a = u(0), b2 = u(1), c = op >= 296 ? SelU(LaneMask(i.src[2], i.lit), CU(1), CU(0)) : CU(0);
         Id r, carry;
-        if (split_carry && op <= 295) {
-            // Keep the carry/borrow as an integer between the two halves (#131).
-            const Id x = op == 295 ? b2 : a, y = op == 295 ? a : b2;
-            Id lo, hi;
-            if (op == 293) {
-                lo = Add(And(x, 0xFFFFu), And(y, 0xFFFFu));
-                hi = Add(Add(Shr(x, 16u), Shr(y, 16u)), Shr(lo, 16u));
-                carry = Bool(spv::OpINotEqual, Shr(hi, 16u), CU(0));
-            } else {
-                lo = Sub(And(x, 0xFFFFu), And(y, 0xFFFFu));
-                hi = Sub(Sub(Shr(x, 16u), Shr(y, 16u)), Shr(lo, 31u));
-                carry = Bool(spv::OpINotEqual, Shr(hi, 31u), CU(0));
-            }
-            r = Or(Shl(hi, 16u), And(lo, 0xFFFFu));
-        } else switch (op - 293) {
+        switch (op - 293) {
         case 0: r = Add(a, b2), carry = Bool(spv::OpULessThan, r, a); break;
         case 1: r = Sub(a, b2), carry = Bool(spv::OpUGreaterThan, b2, a); break;
         case 2: r = Sub(b2, a), carry = Bool(spv::OpUGreaterThan, a, b2); break;
@@ -1220,7 +1206,15 @@ void Gen::Valu(const Inst& i) {
     }
     case 349: { const Id x = u(0), y = u(1); return Uw(Add(SelU(Bool(spv::OpUGreaterThan, x, y), Sub(x, y), Sub(y, x)), u(2))); }
     case 361: case 363: return Uw(Mul(u(0), u(1)));
-    case 362: return Uw(Hi(R(spv::OpIMul, tU64, W64(u(0)), W64(u(1)))));
+    case 362: {
+        if (!split_mul_hi) return Uw(Hi(R(spv::OpIMul, tU64, W64(u(0)), W64(u(1)))));
+        // G_UMULO legalization can trap when the shader uses both halves of a widened product (#131).
+        const Id x = u(0), y = u(1);
+        const Id x_lo = And(x, 0xFFFFu), x_hi = Shr(x, 16u), y_lo = And(y, 0xFFFFu), y_hi = Shr(y, 16u);
+        const Id cross = Add(Mul(x_hi, y_lo), Shr(Mul(x_lo, y_lo), 16u));
+        const Id upper = Add(Mul(x_lo, y_hi), And(cross, 0xFFFFu));
+        return Uw(Add(Add(Mul(x_hi, y_hi), Shr(cross, 16u)), Shr(upper, 16u)));
+    }
     case 364: return Uw(Lo(R(spv::OpShiftRightArithmetic, tI64, R(spv::OpIMul, tI64, R(spv::OpSConvert, tI64, si(0)), R(spv::OpSConvert, tI64, si(1))), CU(32))));
     case 384: return;
     case 385: return Uw(u(0));
