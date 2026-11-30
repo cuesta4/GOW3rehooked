@@ -15,7 +15,6 @@
 #include <unordered_set>
 #include <vector>
 #ifndef _WIN32
-#include <SDL3/SDL.h>
 #include <ctime>
 #endif
 #include "debug/dump_archive.h"
@@ -28,7 +27,7 @@
 
 namespace Gow3::FrameDump {
 namespace {
-bool f9_down = false, every_nth = false;  // every_nth: this frame's trace is a GOW3_TEMP_TRACE_EVERY one (no images)
+bool every_nth = false;  // this frame's trace is a GOW3_TEMP_TRACE_EVERY one (no images)
 u64 frame = 0;
 u32 every_pending = 0, f9_left = 0;  // f9_left: frames of the F9 dump still to trace
 std::mutex encoding;  // the PNG threads, one at a time (stb's compression level is global)
@@ -46,20 +45,11 @@ void AddPng(std::string_view name, const Gpu::Image& img) {
 }
 }
 
-void Begin(Gpu::Stats& stats) {
-    // Live frame dump: F9 traces the next 3 frames (what changes between them); draw lines and render targets go to dumps\trace.
-#ifdef _WIN32
-    const bool f9 = GetAsyncKeyState(VK_F9) & 0x8000;
-#else
-    int num_keys = 0;
-    const bool* keys = SDL_GetKeyboardState(&num_keys);
-    const bool f9 = keys && num_keys > SDL_SCANCODE_F9 && keys[SDL_SCANCODE_F9];
-#endif
-    if (f9 && !f9_down) {
+void Begin(Gpu::Stats& stats, bool dump_requested) {
+    if (dump_requested) {
         if (!f9_left) DumpToast::Begin();  // the traced frames, until the last one's End
         f9_left = 3;
     }
-    f9_down = f9;
     // GOW3_TEMP_TRACE_EVERY=N traces every Nth frame into dumps\trace\draws-<frame>.txt (no images).
     static const u64 every = [] { const char* e = DebugOption("GOW3_TEMP_TRACE_EVERY"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
     every_nth = every && ++frame % every == 0 && !f9_left;

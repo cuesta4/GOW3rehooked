@@ -275,7 +275,7 @@ void End(Gpu::Renderer& r, Gpu::Stats& stats) {
     cv.notify_all();
 }
 
-void Hold(u64 submit_id, const std::function<void()>& render) {
+bool Hold(u64 submit_id, const std::function<void()>& render) {
     std::unique_lock lock(mtx);
     if (const u32 ms = auto_freeze_ms.exchange(0, std::memory_order_acq_rel); ms != 0 && !shutting_down) {
         want_freeze = true;
@@ -283,10 +283,12 @@ void Hold(u64 submit_id, const std::function<void()>& render) {
         freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         SetActiveBit(kToolFrozen, true);
     }
-    if (shutting_down || (!want_freeze && !Wanted(kManualFrozen))) return;
+    if (shutting_down) return false;
+    const auto take_dump = [] { return (active.fetch_and(~u32(kDumpRequested), std::memory_order_relaxed) & kDumpRequested) != 0; };
+    if (!want_freeze && !Wanted(kManualFrozen)) return take_dump();
     if (steps_left > 0) {
         --steps_left;
-        return;
+        return take_dump();
     }
     held = true;
     info.held_frame.store(submit_id, std::memory_order_release);
@@ -312,6 +314,7 @@ void Hold(u64 submit_id, const std::function<void()>& render) {
     if (steps_left > 0) --steps_left;
     held = false;
     UpdateStateLocked();
+    return take_dump();
 }
 
 void ToggleManualPause() {
@@ -326,6 +329,17 @@ bool AdvanceManualFrame() {
     std::scoped_lock lock(mtx);
     if (!Wanted(kManualFrozen)) return false;
     ++steps_left;
+    cv.notify_all();
+    return true;
+}
+
+bool RequestDump() {
+    std::scoped_lock lock(mtx);
+    if (shutting_down) return false;
+    SetActiveBit(kDumpRequested, true);
+    if (!Wanted(kManualFrozen)) return false;
+    SetActiveBit(kManualFrozen, false);
+    if (!want_freeze) steps_left = 0;
     cv.notify_all();
     return true;
 }

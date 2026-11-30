@@ -546,6 +546,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                 if (!event.key.repeat) LiveFrame::ToggleManualPause();
                 continue;
             }
+            if (event.key.scancode == SDL_SCANCODE_F9 && !event.key.repeat && LiveFrame::RequestDump()) continue;
             if (event.key.scancode == SDL_SCANCODE_RIGHT) {
                 if (!event.key.repeat) step_key_down = LiveFrame::AdvanceManualFrame();
                 if (step_key_down) continue;

@@ -16,7 +16,7 @@ namespace Gow3::Hdr { struct Output; }
 // probe rectangle), stop it after draw N, and write render targets, bound textures and the swapchain image as PNG files.
 // Outside a request every hook below costs one relaxed load.
 namespace Gow3::LiveFrame {
-enum : u32 { kCapture = 1, kToolFrozen = 2, kScreen = 4, kManualFrozen = 8, kFrozen = kToolFrozen | kManualFrozen };
+enum : u32 { kCapture = 1, kToolFrozen = 2, kScreen = 4, kManualFrozen = 8, kDumpRequested = 16, kFrozen = kToolFrozen | kManualFrozen };
 inline std::atomic<u32> active{0};
 inline bool Wanted(u32 what) { return active.load(std::memory_order_relaxed) & what; }
 
@@ -25,10 +25,12 @@ void Begin(Gpu::Stats& stats);
 void End(Gpu::Renderer& r, Gpu::Stats& stats);
 // Game thread, in GpuThread::Submit before the frame is queued, while kFrozen: holds the frame and runs `render` (the held
 // frame drawn again, nothing executed for the guest) for each capture, until thawed, stepped or the freeze expires.
-void Hold(u64 submit_id, const std::function<void()>& render);
-// Debug keyboard controls on the window thread. A step is queued only during a manual pause.
+// Returns true if F9 requested a normal dump starting with this submit.
+bool Hold(u64 submit_id, const std::function<void()>& render);
+// Debug keyboard controls on the window thread. F2 toggles the manual pause and the arrow steps it.
 void ToggleManualPause();
 bool AdvanceManualFrame();
+bool RequestDump();  // Queues F9 and returns true if it released the manual pause.
 // Wakes any blocked Hold when the GPU thread shuts down.
 void Shutdown();
 // Lock-free freeze trigger callable from any thread (including vectored exception handlers).

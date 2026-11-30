@@ -309,7 +309,8 @@ FrameMemory CaptureFrameMemory() {
 }
 
 // Draws the frame and waits for it, so the fences and labels Process writes next follow the GPU's work.
-void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buffers, const FrameMemory& mem, Recorder::Frame& rec, u64 n, bool replay = false) {
+void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buffers, const FrameMemory& mem, Recorder::Frame& rec, u64 n,
+            bool replay, bool dump_requested = false) {
     if (!replay && mem.video_serial) VideoTrace::Add(VideoTrace::Rendered, {Clock(), mem.video_base, VideoVersions::Serial(mem.video_base), mem.video_serial, 2, 0, 0, 0});
     static std::vector<GuestMemory::Range> regions;
     const auto temp_t0 = DiagNow();
@@ -333,7 +334,7 @@ void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buf
     }
     auto& stats = r.GetStats();
     stats.replay = replay;
-    if (!replay) GOW3_DIAG FrameDump::Begin(stats);
+    if (!replay) GOW3_DIAG FrameDump::Begin(stats, dump_requested);
     const bool live_cap = replay || LiveFrame::Wanted(LiveFrame::kCapture);
     if (live_cap) LiveFrame::Begin(stats);
     r.SetQueries(mem.rays, mem.rays ? mem.rays + 0x2000 : 0);
@@ -471,29 +472,29 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     const u64 hold_id = submitted.load(std::memory_order_relaxed) + 1;
     if (LiveBoom::Wanted(LiveBoom::kEnabled))
         LiveBoom::BeforeSubmit(hold_id, copy, mem.guard_arenas, mem.resting_arenas, mem.other_half_arenas, mem.regions);
-    if (LiveFrame::Wanted(LiveFrame::kFrozen)) {
-        LiveFrame::Hold(hold_id, [&] {
-            if (gpu_stopped.load(std::memory_order_acquire)) return;
+    bool dump_requested = false;
+    if (LiveFrame::Wanted(LiveFrame::kFrozen | LiveFrame::kDumpRequested)) {
+        dump_requested = LiveFrame::Hold(hold_id, [&] {
             std::mutex dm;
             std::condition_variable dcv;
             bool done = false;
             {
                 std::scoped_lock lock(queue_mutex);
+                if (gpu_stopped.load(std::memory_order_acquire)) return;
                 submits.emplace_back([&] {
                     if (auto* r = Renderer()) {
                         Recorder::Frame dummy{};
                         Render(*r, copy, mem, dummy, hold_id, true);
                     }
-                    {
-                        std::scoped_lock lk(dm);
-                        done = true;
-                    }
+                    std::scoped_lock lk(dm);
+                    done = true;
+                    // The waiter can destroy dcv as soon as it reacquires dm and sees done.
                     dcv.notify_one();
                 });
             }
             queue_cv.notify_one();
             std::unique_lock lk(dm);
-            dcv.wait(lk, [&] { return done || gpu_stopped.load(std::memory_order_acquire); });
+            dcv.wait(lk, [&] { return done; });
         });
     }
     const u64 reflex_frame = Presenter::EndSimulation();
@@ -501,7 +502,7 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     const Recorder::GameThread game = DebugEnabled() ? Recorder::SampleGameThread() : Recorder::GameThread{};
     const u64 t_captured = DebugEnabled() ? Clock() : 0;
     { std::scoped_lock lock(queue_mutex);
-      submits.emplace_back([copy = std::move(copy), mem = std::move(mem), n, t_submit, t_captured, game, reflex_frame] {
+      submits.emplace_back([copy = std::move(copy), mem = std::move(mem), n, t_submit, t_captured, game, reflex_frame, dump_requested] {
           const auto t0 = DiagNow();
           static Recorder::Frame unrecorded;  // the frame recorder's record, outside a debug run: written only in one
           Recorder::Frame& rec = DebugEnabled() ? Recorder::frames.Next() : unrecorded;
@@ -512,7 +513,7 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
           Presenter::BeginRender(reflex_frame);
           const std::vector<const u32*>* effects = nullptr;  // the renderer's walk collected the packets Process executes
           if (auto* r = Renderer()) {
-              Render(*r, copy, mem, rec, n);
+              Render(*r, copy, mem, rec, n, false, dump_requested);
               effects = S4::enabled ? nullptr : r->Effects();
               GOW3_DIAG {
                   const auto& s = r->GetStats();
