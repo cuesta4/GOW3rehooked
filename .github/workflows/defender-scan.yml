@@ -13,7 +13,12 @@ on:
 
 jobs:
   scan:
-    runs-on: windows-2025
+    # Server 2025 (x64) and Windows 11 client (Arm64): the cloud may treat client and Server SKUs differently.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       actions: read
@@ -30,6 +35,7 @@ jobs:
             -DisableBlockAtFirstSeen $false -DisableIOAVProtection $false
           Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
           & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Out-Host
+          (Get-CimInstance Win32_OperatingSystem).Caption
           Get-MpComputerStatus | Format-List AMRunningMode, AMProductVersion, AntivirusSignatureVersion, RealTimeProtectionEnabled, IoavProtectionEnabled, IsTamperProtected
           Get-MpPreference | Format-List MAPSReporting, SubmitSamplesConsent, CloudBlockLevel, DisableBlockAtFirstSeen, ExclusionPath
           # Cloud (!ml) verdicts need a working MAPS connection; fail loudly when the runner cannot reach it.
