@@ -789,7 +789,7 @@ def parser():
          (['--max'], {'type': int, 'default': 1}),
          (['--writers'], {'type': float, 'default': 1.0,
                           'help': 'post-write: seconds of hardware watch on the changed bytes, first incident of each range (0: off)'}))
-    bcmd('report', 'diagnose the incidents of a user\'s debug report (GOW3-debug-*.zip, any .partN.zip of a set)',
+    bcmd('report', 'diagnose the incidents of a user\'s debug report (GOW3-glitch-*.zip or older GOW3-debug-*.zip, any .partN.zip of a set)',
          (['paths'], {'nargs': '+'}), (['--out'], {'help': 'extract screen/draws here (default tools/local/gowscope/reports)'}))
     bcmd('explain', 'diagnose a recorded incident: what changed, guard state, readers, writers, verdict and fix',
          (['seq'], {'type': int}),

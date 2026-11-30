@@ -291,7 +291,7 @@ TAIL_VERDICT = ('false positive: the GPU buffer is declared past the end of its 
 
 
 # ---- a user's debug report -------------------------------------------------------------------------------------------
-# GOW3-debug-<stamp>.zip (or its .partN.zip set) holds a Zstandard-compressed TAR (flushes appended); the automatic
+# GOW3-glitch-<stamp>.zip (or its .partN.zip set; older reports: GOW3-debug-<stamp>.zip) holds a Zstandard-compressed TAR; the automatic
 # collector (live_boom.cpp Collect) stores boom/<seq>-<reason>/incident.json with screen.png and draws.txt beside it,
 # and boom/summary.txt. Incidents come back decoded like boomRead's, writers named, files extracted under --out.
 
