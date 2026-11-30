@@ -8,7 +8,8 @@ description: One CLI for investigating the God of War III port (gow3.exe) instea
 `gowscope` is on PATH (`py -3.14 -m pip install -e tools/gowscope`; Frida needs a GIL Python, `find` uses 3.14t). Live commands go through
 a background daemon that keeps one Frida session open (~0.3 s per command; it starts itself and restarts when its
 code changes). Output: JSON lines (text for `fn`, `xref`, `grep`, `disasm`, `struct`, `inspect`); errors are JSON on stderr. Exit codes:
-**0** ok, **1** error, **2** gow3.exe not running.
+**0** ok, **1** error, **2** CLI usage error or gow3.exe not running. Run `gowscope` for the command list, the SDL window ID,
+and the debug launch instructions. Restart with `gow3.exe --debug` (or `gow3_debug.cmd`) to use the live diagnostics.
 
 ## Addresses
 
@@ -56,7 +57,9 @@ gowscope probe 0x0117b71b --field 'x0=r.f(0)' --field 'rax=r.rax.toInt32()' --fi
 gowscope probe 0x0117b71b --do 'r.setF(0, 2.0)' --max 50   # ...and change them (inline probe only)
 gowscope probe 0x0117b71b --hw --field 'x0=r.f(0)'        # same reading without touching code (debug-register trap)
 gowscope probe 0x0117b71b --dry                  # what the inline probe would move and write, changing nothing
-gowscope pad down down cross                    # press as player 1 (held --hold 2 frames, released --gap 6); r1+square, lx=0 (stick), none
+gowscope window                                 # PID and SDL window ID
+gowscope key S Space R                          # SDL keyboard input to the game window
+gowscope pad down down cross                    # virtual SDL gamepad for player 1 and ImGui; r1+square, lx=0 (stick), none
 gowscope watch 0x02a780a4 4 --seconds 2          # hardware watchpoint: instructions that write it (--rw: also read)
 gowscope patch list --kind detour                # the port's applied patches, with their live state
 gowscope patch off '#13'; gowscope patch on '#13'   # A/B a port fix live (writes the game's / the port's bytes)
@@ -75,6 +78,8 @@ gowscope diff before after --as f32              # offsets that changed, with bo
 gowscope run tools\gowscope\scripts\kick.js      # long capture, reloads on save, rows -> tools\local\gowscope\out\*.csv
 gowscope daemon status|stop
 ```
+
+`key` and `pad` hold each step for `--hold-ms 60` and release for `--gap-ms 100` by default. `none` waits for one step.
 
 **trace** hooks a function's entry and exit with a generated thunk that captures the full SysV state, xmm included.
 Field expressions see: `args[i]` (rdi, rsi, rdx, rcx, r8, r9 as pointers; `.toInt32()`, `.readFloat()`...),
@@ -142,6 +147,7 @@ touched is zero and is not read, so the scan does not grow the game's memory). ~
 | `emit(stream, row)`, `log(...)` | `run` scripts: CSV rows and console lines |
 | `probe(va, r => …, {dry})`, `bp(va, r => …, slot)` | mid-function registers (inline / debug-register trap) |
 | `T.read`, `T.disasm`, `T.fields`, `T.watch`, `T.patches`, `T.patch` | what the CLI commands call |
+| `T.input.windowId()`, `await T.input.keys(['Down', 'Space'])`, `await T.input.pad(['down', 'cross'])` | SDL window lookup and input sequences |
 
 ## External reads (Python 3.14t)
 

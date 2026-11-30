@@ -2,6 +2,7 @@
 #include "ui/imgui_layer.h"
 #include "ui/imgui_texture.h"
 #include "ui/imgui_core.h"
+#include "debug/live_input.h"
 #include <SDL3/SDL.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_vulkan.h>
@@ -294,6 +295,8 @@ bool ProcessEvent(const SDL_Event& event) {
     if (!active && event.type != SDL_EVENT_GAMEPAD_ADDED && event.type != SDL_EVENT_GAMEPAD_REMOVED &&
         event.type != SDL_EVENT_MOUSE_BUTTON_UP) return key_captured;
     std::scoped_lock lock(ui_mutex);
+    if (event.type == SDL_EVENT_GAMEPAD_ADDED && event.gdevice.which == Gow3::LiveInput::Gamepad())
+        ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     ImGui_ImplSDL3_ProcessEvent(&event);
     if (!active) { GetIO().ClearInputKeys(); GetIO().ClearEventsQueue(); }
     return key_captured || (ui_capture && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_TEXT_INPUT ||

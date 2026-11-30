@@ -35,6 +35,7 @@
 #include "debug/debug.h"
 #include "debug/dump_archive.h"
 #include "debug/live_frame.h"
+#include "debug/live_input.h"
 #include "debug/render_probe.h"
 #include "debug/s4_trace.h"
 #include "patches/hooks.h"
@@ -458,6 +459,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     bool step_key_down = false;
     int exit_code = 0;
     Splash::Priority priority;  // the hold-to-skip input and the splash's frames keep up with the shader build
+    LiveInput::SetWindow(SDL_GetWindowID(window));
     for (SDL_Event event;;) {
         priority.Update();
         if (SaveImportUi::Update()) {
@@ -593,6 +595,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         }
         break;
     }
+    LiveInput::SetWindow(0);
     // Guest threads cannot be unwound; the process ends with the window.
     SaveImportUi::WaitForCopy();
     Libraries::SaveData::Backup::StopThread();

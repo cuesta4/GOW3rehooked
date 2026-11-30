@@ -16,6 +16,7 @@
 #include "orbis/internals/system/userservice.h"
 #include "orbis/internals/save_data/user.h"
 #include "input/controller.h"
+#include "debug/live_input.h"
 #include "patches/extras.h"
 
 namespace Input {
@@ -319,6 +320,8 @@ void GameControllers::TryOpenSDLControllers() {
     using namespace Libraries::UserService;
     int controller_count;
     SDL_JoystickID* new_joysticks = SDL_GetGamepads(&controller_count);
+    if (const auto id = Gow3::LiveInput::Gamepad(); id && new_joysticks)
+        controller_count = int(std::remove(new_joysticks, new_joysticks + controller_count, id) - new_joysticks);
     LOG_INFO(Input, "{} controllers are currently connected", controller_count);
 
     std::unordered_set<SDL_JoystickID> assigned_ids;
@@ -399,6 +402,7 @@ void GameControllers::TryOpenSDLControllers() {
     SDL_free(new_joysticks);
 }
 u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
+    if (id && id == Gow3::LiveInput::Gamepad()) return 0;
     auto g = SDL_GetGamepadFromID(id);
     ASSERT(g != nullptr);
     for (int i = 0; i < 5; i++) {

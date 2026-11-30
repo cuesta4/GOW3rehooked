@@ -1,5 +1,8 @@
 """gowscope: one CLI for investigating the running GOW3 port — decompiled code, symbols, live memory, hooks.
 
+Debug: start or restart gow3.exe --debug (Windows: gow3_debug.cmd) for frame capture, probes, traps and boom.
+Static commands, memory reads and SDL input work without debug. Use gowscope COMMAND --help for usage.
+
 Static (no game needed; --module gow3|libc|libSceFios2 on fn/xref/grep)
   fn FUNC                      decompiled C of a function (VA inside it, FUN_ name, symbol or unique substring)
   xref NAME|VA                 textual search in decompiled C for callers/users of a FUN_/DAT_/symbol/VA
@@ -20,6 +23,9 @@ Live (gow3.exe running; one persistent Frida session in a background daemon; pas
                                JS sees args[i], f(i) (xmm float), ret, retf, actor, c (c.setArg/setF, c.ret =, c.retf =)
   probe ADDR [--let K=JS] [--when JS] [--state] [--field K=JS] [--do JS] [--hw] [--dry] [--seconds N] [--max N]
                                registers at any instruction: r.rax.., r.f(i), r.zf.., writable (r.setF, r.rax =)
+  window                       SDL window ID for the running port
+  key KEY...                   SDL keyboard events (e.g. key S Space R in the native menus)
+  pad STEP...                  SDL gamepad events (e.g. pad down cross, pad r1+square lx=0)
   watch ADDR [SIZE] [--rw] [--seconds N] [--max N]
                                hardware watchpoint: which instructions write (or touch) it, with values
   find u32|u64|f32|str|bytes VALUE [--all] [--max N]
@@ -43,7 +49,7 @@ optional +0xoff, e.g. BuildCameraProjection+0x14) resolve to VAs; Struct.field[.
 resolve to the field (read/watch default to its size); any other number is a live address; anything else is JS
 evaluated in the game (e.g. 'G.mainActor().add(0x3f08)'). Pass --pid PID before or after any subcommand to target a
 specific gow3.exe (overrides GOWSCOPE_PID). Output is JSON lines (text for fn/xref/grep/disasm/struct/inspect); errors
-are JSON on stderr. Exit codes: 0 ok, 1 error, 2 gow3.exe/target PID not running.
+are JSON on stderr. Exit codes: 0 ok, 1 error, 2 usage error or gow3.exe/target PID not running.
 """
 import argparse, csv, datetime, json, os, pathlib, re, socket, socketserver, subprocess, sys, threading, time
 
@@ -55,12 +61,22 @@ import names as wad_names
 import static
 
 LIBRARY = HERE / 'agent' / 'gow.js'
+SDL_INPUT = HERE / 'agent' / 'input.js'
 LOCAL = HERE.parent / 'local' / 'gowscope'
 DAEMON = LOCAL / 'daemon.json'
 
 
 class Fail(Exception):
     def __init__(self, message, code=1): super().__init__(message); self.code = code
+
+
+class UsageError(Exception):
+    pass
+
+
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(message)
 
 
 def version():  # the daemon restarts when its code changes
@@ -120,8 +136,10 @@ def resolve_va_int(text, decomp=None):
 
 class Live:
     """One Frida session to gow3.exe, reattached when the game restarts or the requested PID changes."""
-    def __init__(self):
+    def __init__(self, *, quiet=False):
         self.lock, self.session, self.pid, self.decomp, self.modules = threading.Lock(), None, None, None, None
+        self.input_lock = threading.Lock()
+        self.quiet = quiet
 
     def get_decomp(self):
         if self.decomp is None:
@@ -168,9 +186,12 @@ class Live:
             except (frida.TransportError, frida.ServerNotRunningError, frida.ProcessNotRespondingError, frida.PermissionDeniedError) as e:
                 raise Fail(f'cannot attach to {pid}: {e}', 2)
             self.pid = pid
-            self.session.on('detached', lambda reason, crash, p=pid: print(
-                f'{datetime.datetime.now():%H:%M:%S} detached from {p}: {reason}' + (f'\n{crash.report}' if crash else ''), flush=True))
-            print(f'{datetime.datetime.now():%H:%M:%S} attached to {pid}', flush=True)
+            if not self.quiet:
+                def detached(reason, crash):
+                    print(f'{datetime.datetime.now():%H:%M:%S} detached from {pid}: {reason}'
+                          + (f'\n{crash.report}' if crash else ''), flush=True)
+                self.session.on('detached', detached)
+                print(f'{datetime.datetime.now():%H:%M:%S} attached to {pid}', flush=True)
             return self.session
 
     def close(self):
@@ -192,7 +213,7 @@ class Live:
                 f'ENTRIES = {json.dumps(self.decomp.entries)}; ENAMES = {json.dumps([f[1] for f in self.decomp.funcs])}; '
                 f'MODFUNCS = {json.dumps(self.modules)};')
 
-    def load(self, code, on_message, name='gowscope', target_pid=None):
+    def load(self, code, on_message, name='gowscope', target_pid=None, *, host_only=False):
         import frida
         errors = []
         def handler(message, data):
@@ -200,7 +221,8 @@ class Live:
             else: on_message(message['payload'])
         session = self.attach(target_pid)
         try:
-            script = session.create_script(prefix(self.tables()) + code, name=name)
+            source = prefix(host_only=True) if host_only else prefix(self.tables())
+            script = session.create_script(source + code, name=name)
             script.on('message', handler)
             script.load()
         except (frida.TransportError, frida.ProcessNotFoundError, frida.ServerNotRunningError) as e:
@@ -216,7 +238,7 @@ class Live:
             raise Fail(errors[0])
         return script, errors
 
-    def call(self, body, target_pid=None, timeout=15.0):
+    def call(self, body, target_pid=None, timeout=15.0, *, host_only=False):
         """Runs a JS body (`return` value) once names and symbols are set; awaits Promises with timeout."""
         import frida
         async_body = bool(re.search(r'\bawait\b', body))
@@ -227,10 +249,10 @@ class Live:
             f"if (res && typeof res.then === 'function') {{ "
             f"let tid; const timer = new Promise((_, rej) => {{ tid = setTimeout(() => rej(new Error('eval: async operation timed out after {timeout:g}s')), {timeout_ms}); }}); "
             f"try {{ res = await Promise.race([res, timer]); }} finally {{ clearTimeout(tid); }} }} "
-            f"return {{value: plain(res)}}; }} "
+            f"return {{value: {'res' if host_only else 'plain(res)'}}}; }} "
             f"catch (e) {{ return {{error: String(e && e.stack ? e.stack : e)}}; }} }};"
         )
-        script, _ = self.load(code, lambda p: None, target_pid=target_pid)
+        script, _ = self.load(code, lambda p: None, target_pid=target_pid, host_only=host_only)
         try:
             r = script.exports_sync.run()
         except (frida.TransportError, frida.ProcessNotFoundError, frida.ServerNotRunningError) as e:
@@ -253,10 +275,13 @@ class LiveRequest:
         self._live, self.target_pid, self.cwd = live, target_pid, cwd or os.getcwd()
     @property
     def pid(self): return self._live.pid
+    @property
+    def input_lock(self): return self._live.input_lock
     def get_decomp(self): return self._live.get_decomp()
     def attach(self): return self._live.attach(self.target_pid)
     def load(self, code, on_message, name='gowscope'): return self._live.load(code, on_message, name, self.target_pid)
-    def call(self, body, timeout=15.0): return self._live.call(body, self.target_pid, timeout=timeout)
+    def call(self, body, timeout=15.0, *, host_only=False):
+        return self._live.call(body, self.target_pid, timeout=timeout, host_only=host_only)
 
 
 def unload(script):
@@ -266,8 +291,9 @@ def unload(script):
     except Exception: pass
 
 
-def prefix(tables=''):  # library, then the tables line, then the caller's code
-    return LIBRARY.read_text(encoding='utf-8') + '\n' + tables + '\n'
+def prefix(tables='', *, host_only=False):
+    host = SDL_INPUT.read_text(encoding='utf-8') + '\n'
+    return host if host_only else host + LIBRARY.read_text(encoding='utf-8') + '\n' + tables + '\n'
 
 
 def user_lines(text):  # lines of the caller's code, without Frida's runtime frames
@@ -396,39 +422,22 @@ log(JSON.stringify(plain(info)));
     io.err(json.dumps({'pid': live.pid, 'hits': hits}))
 
 
-PAD_SITE = 0x120c3bc  # PadRead, right after scePadReadState filled the ScePadData at [rbp-0x98] (buttons u32, sticks u8 x4)
-PAD_BITS = {'l3': 0x2, 'r3': 0x4, 'options': 0x8, 'start': 0x8, 'up': 0x10, 'right': 0x20, 'down': 0x40, 'left': 0x80,
-            'l2': 0x100, 'r2': 0x200, 'l1': 0x400, 'r1': 0x800, 'triangle': 0x1000, 'circle': 0x2000, 'cross': 0x4000,
-            'x': 0x4000, 'square': 0x8000, 'touchpad': 0x100000}
-PAD_STICKS = {'lx': 0, 'ly': 1, 'rx': 2, 'ry': 3}
+def cmd_window(a, io, live):
+    io.json(live.call('return {pid: Process.id, sdl_window_id: SDL.windowId() || null};', host_only=True))
 
 
-def cmd_pad(a, io, live):
-    """Each step is held for --hold frames, then released for --gap frames (so the game sees a new press)."""
-    steps = []
-    for step in a.steps:
-        mask, sticks = 0, [-1] * 4
-        for part in step.lower().split('+'):
-            name, _, value = part.partition('=')
-            if name in PAD_STICKS and value: sticks[PAD_STICKS[name]] = max(0, min(255, int(value, 0)))
-            elif name in PAD_BITS and not value: mask |= PAD_BITS[name]
-            elif name == 'none' and not value: pass
-            else: raise Fail(f'pad step {step!r}: buttons {"/".join(PAD_BITS)} or none, sticks lx/ly/rx/ry=0..255 (128 = centre), joined by +')
-        steps.append([mask, sticks, step])
-    per_step = a.hold + a.gap
-    code = f"""
-const steps = {json.dumps(steps)}, hold = {a.hold}, per = {per_step};
-let hit = 0;
-probe({PAD_SITE}, r => {{
-    const i = Math.floor(hit / per), k = hit % per; if (i >= steps.length) return; hit++;
-    const [mask, sticks, name] = steps[i], p = r.rbp.sub(0x98);
-    if (k < hold) {{ p.writeU32(p.readU32() | mask); sticks.forEach((v, j) => {{ if (v >= 0) p.add(4 + j).writeU8(v); }}); }}
-    if (k === per - 1) emit('pad', {{pid: Process.id, frame: G.frame(), step: name}});
-}});
-"""
-    a.max, a.seconds = len(steps), a.timeout
-    done = stream_rows(live, code, io, a, 'pad')
-    if done < len(steps): raise Fail(f'{done}/{len(steps)} steps ran before --timeout (PadRead not called: game paused, unfocused or no pad?)')
+def cmd_input(a, io, live):
+    # The old pad counts remain accepted as 60 Hz durations. SDL input also works while guest frames are stopped.
+    hold, gap = a.hold_ms, a.gap_ms
+    if hold is None: hold = 60 if a.hold is None else round(a.hold * 1000 / 60)
+    if gap is None: gap = 100 if a.gap is None else round(a.gap * 1000 / 60)
+    if hold <= 0 or gap < 0 or not (0 < a.timeout < float('inf')):
+        raise Fail('input requires a positive hold and timeout and a nonnegative gap')
+    action = 'keys' if a.cmd == 'key' else 'pad'
+    with live.input_lock:
+        rows = live.call(f'return await SDL.{action}({json.dumps(a.steps)}, {hold}, {gap}, {a.timeout * 1000});',
+                         timeout=a.timeout + 1, host_only=True)
+    for row in rows: io.json(row)
 
 
 def cmd_trace(a, io, live):
@@ -657,6 +666,9 @@ class StdIO(IO):
 def execute(argv, io, live, cwd=None, env_pid=None):
     try:
         a = parser().parse_args(argv)
+    except UsageError as e:
+        io.err(json.dumps({'error': str(e)}))
+        return 2
     except SystemExit as e:
         return int(e.code or 0)
     target_pid = getattr(a, 'pid', None)
@@ -726,21 +738,22 @@ def connect():
         return None, None
 
 
-def request(s, argv, env_pid=None, cwd=None):
+def request(s, argv, env_pid=None, cwd=None, io=None):
+    if io is None: io = StdIO()
     payload = {'argv': argv, 'cwd': cwd or os.getcwd(), 'env_pid': env_pid if env_pid is not None else os.environ.get('GOWSCOPE_PID')}
     code, got_exit = 1, False
     try:
         s.sendall((json.dumps(payload) + '\n').encode())
         for line in s.makefile('r', encoding='utf-8'):
             m = json.loads(line)
-            if 'o' in m: print(m['o'], flush=True)
-            elif 'e' in m: print(m['e'], file=sys.stderr, flush=True)
+            if 'o' in m: io.out(m['o'])
+            elif 'e' in m: io.err(m['e'])
             if 'exit' in m: code, got_exit = m['exit'], True; break
     except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError) as e:
         if argv == ['_stop']:
             return 0
         if not got_exit:
-            print(json.dumps({'error': f'daemon connection closed: {e}'}), file=sys.stderr, flush=True)
+            io.err(json.dumps({'error': f'daemon connection closed: {e}'}))
             return 1
     finally:
         try: s.close()
@@ -771,12 +784,18 @@ def daemon_client(argv):
     return request(s, argv)
 
 
+HELP_FLAGS = ('-h', '--help', '-help')
+
+
 def parser():
     pid_parent = argparse.ArgumentParser(add_help=False)
     pid_parent.add_argument('--pid', type=int, default=argparse.SUPPRESS, help='target gow3.exe PID (overrides GOWSCOPE_PID)')
-    ap = argparse.ArgumentParser(prog='gowscope', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sections = {'frame': [], 'boom': []}
+    ap = CommandParser(prog='gowscope', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                       add_help=False)
+    ap.add_argument(*HELP_FLAGS, action='help', help='show this help message and exit')
     ap.add_argument('--pid', type=int, default=None, help='target gow3.exe PID (overrides GOWSCOPE_PID)')
-    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub = ap.add_subparsers(dest='cmd')
     def cmd(name, fn, help, *args):
         p = sub.add_parser(name, help=help, parents=[pid_parent]); p.set_defaults(fn=fn)
         for names, kw in args: p.add_argument(*names, **kw)
@@ -813,17 +832,25 @@ def parser():
         (['--do'], {'action': 'append', 'default': [], 'metavar': 'JS'}), (['--hw'], {'action': 'store_true'}),
         (['--dry'], {'action': 'store_true', 'help': 'show the stub and the bytes it would write, change nothing'}),
         (['--seconds'], {'type': float, 'default': 10}), (['--max'], {'type': int, 'default': 200}))
-    cmd('pad', cmd_pad, 'press buttons / tilt sticks as player 1 (in-game and engine menus; port overlays read the host pad)',
-        (['steps'], {'nargs': '+', 'metavar': 'STEP', 'help': 'e.g. down down cross, r1+square, lx=0 (stick held left), none (a pause)'}),
-        (['--hold'], {'type': int, 'default': 2, 'help': 'frames each step is held'}),
-        (['--gap'], {'type': int, 'default': 6, 'help': 'frames released after each step'}),
-        (['--timeout'], {'type': float, 'default': 30.0}))
+    cmd('window', cmd_window, 'print the active game SDL window ID')
+    input_args = (
+        (['--hold-ms'], {'type': int, 'help': 'milliseconds held per step (default: 60)'}),
+        (['--gap-ms'], {'type': int, 'help': 'milliseconds released after each step (default: 100)'}),
+        (['--hold'], {'type': int, 'help': 'legacy hold duration in 60 Hz ticks'}),
+        (['--gap'], {'type': int, 'help': 'legacy gap duration in 60 Hz ticks'}),
+        (['--timeout'], {'type': float, 'default': 30, 'help': 'sequence timeout in seconds'}),
+    )
+    cmd('key', cmd_input, 'send SDL keys to the game or ImGui (e.g. key S Space R)',
+        (['steps'], {'nargs': '+', 'metavar': 'KEY', 'help': 'SDL key names or none to wait'}), *input_args)
+    cmd('pad', cmd_input, 'use a virtual SDL gamepad in the game or ImGui (e.g. pad down cross)',
+        (['steps'], {'nargs': '+', 'metavar': 'STEP', 'help': 'e.g. down cross, r1+square, lx=0 (left), select (Back), none'}), *input_args)
     cmd('patch', cmd_patch,"the port's applied patches: list, or switch one off/on live", (['action'], {'choices': ['list', 'on', 'off']}),
         (['key'], {'nargs': '?', 'help': '#INDEX or VA'}), (['--source'], {'choices': ['hooks', 'game', 'extras']}),
         (['--kind'], {'choices': ['detour', 'bytes']}))
     fp = sub.add_parser('frame', help='freeze frames, capture swapchain/RT/texture PNGs, and cross-reference a screen rect', parents=[pid_parent])
     fsub = fp.add_subparsers(dest='action', required=True)
     def fcmd(name, help, *args):
+        sections['frame'].append((name, help))
         p = fsub.add_parser(name, help=help, parents=[pid_parent]); p.set_defaults(fn=cmd_frame)
         for names, kw in args: p.add_argument(*names, **kw)
     fcmd('status', 'show freeze state, held submit, frame, and swapchain/game area geometry')
@@ -853,6 +880,7 @@ def parser():
     bm = sub.add_parser('boom', help='live bone/stream/race detector and auto-freeze', parents=[pid_parent])
     bsub = bm.add_subparsers(dest='action', required=True)
     def bcmd(name, help_, *opts):
+        sections['boom'].append((name, help_))
         p = bsub.add_parser(name, help=help_, parents=[pid_parent])
         for args, kw in opts:
             p.add_argument(*args, **kw)
@@ -915,19 +943,59 @@ def parser():
         (['--out'], {'type': pathlib.Path, 'default': LOCAL / 'out'}), (['--seconds'], {'type': float, 'default': 0}),
         (['--once'], {'action': 'store_true'}))
     sub.add_parser('daemon', help='stop or show the background session').add_argument('action', choices=['stop', 'status'])
+    ap.epilog = '\n'.join([
+        *(f'  {group} {name:<8} {help_}' for group, actions in sections.items() for name, help_ in actions),
+        '  patch list  list the port patches; patch on|off #INDEX|VA toggles one',
+        '  daemon status  show the session; daemon stop detaches and closes it',
+    ])
     return ap
 
 
-LOCAL_COMMANDS = {'fn', 'xref', 'grep', 'sym', 'struct', 'diff', 'find', 'run', '-h', '--help'}
+LOCAL_COMMANDS = {'fn', 'xref', 'grep', 'sym', 'struct', 'diff', 'find', 'run'}
 LOCAL_ACTIONS = {('boom', 'report')}  # a user's attached report: no game needed
+
+
+def initial_help(ap, argv, error=None):
+    if error: print(f'gowscope: error: {error}', file=sys.stderr, flush=True)
+    ap.print_help()
+    pid = os.environ.get('GOWSCOPE_PID')
+    for i, arg in enumerate(argv):
+        if arg.startswith('--pid='): pid = arg.partition('=')[2]
+        elif arg == '--pid' and i + 1 < len(argv): pid = argv[i + 1]
+    live = Live(quiet=True)
+    try:
+        window_args = ['window', '--pid', str(int(pid))] if pid else ['window']
+        result = {}
+        io = IO(result.update)
+        s, _ = connect()
+        if s:
+            s.settimeout(3)
+            request(s, window_args, io=io)
+        else:
+            execute(window_args, io, live, env_pid=pid)
+        if 'e' in result: raise Fail(json.loads(result['e'])['error'])
+        info = json.loads(result['o'])
+        print(f"SDL window ID: {info['sdl_window_id'] or 'not ready'} (PID {info['pid']})", flush=True)
+    except Exception as e:
+        print(f'SDL window ID: unavailable ({str(e).splitlines()[0]})', flush=True)
+    finally:
+        live.close()
+    return 2 if error else 0
 
 
 def main():
     argv = sys.argv[1:]
     if argv[:1] == ['_serve']: return serve()
-    if argv[:1] == ['daemon']:
+    ap = parser()
+    if len(argv) == 1 and argv[0] in HELP_FLAGS: return initial_help(ap, argv)
+    try:
+        a = ap.parse_args(argv)  # parse failures belong to the client, not the daemon log
+    except UsageError as e:
+        return initial_help(ap, argv, str(e))
+    if a.cmd is None: return initial_help(ap, argv)
+    if a.cmd == 'daemon':
         s, info = connect()
-        if argv[1:2] == ['stop']: return request(s, ['_stop']) if s else 0
+        if a.action == 'stop': return request(s, ['_stop']) if s else 0
         extra = {}
         if s:
             try:
@@ -942,12 +1010,7 @@ def main():
                 try: s.close()
                 except OSError: pass
         print(json.dumps({'running': bool(s), **(info or {}), **extra})); return 0
-    if not argv or argv[0] in LOCAL_COMMANDS or tuple(argv[:2]) in LOCAL_ACTIONS or os.environ.get('GOWSCOPE_DIRECT'):
-        live = Live()
-        try: return execute(argv, StdIO(), live, cwd=os.getcwd(), env_pid=os.environ.get('GOWSCOPE_PID'))
-        finally: live.close()
-    a = parser().parse_args(argv)  # usage errors here, not in the daemon's log
-    if a.cmd in LOCAL_COMMANDS or (a.cmd, getattr(a, 'action', None)) in LOCAL_ACTIONS:
+    if a.cmd in LOCAL_COMMANDS or (a.cmd, getattr(a, 'action', None)) in LOCAL_ACTIONS or os.environ.get('GOWSCOPE_DIRECT'):
         live = Live()
         try: return execute(argv, StdIO(), live, cwd=os.getcwd(), env_pid=os.environ.get('GOWSCOPE_PID'))
         finally: live.close()

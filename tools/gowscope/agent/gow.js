@@ -119,6 +119,7 @@ function describe(p) {  // what a qword points to
     return r ? `-> ${r.protection}` : '';
 }
 const T = {  // reclass-style tools, used by the CLI
+    input: SDL,
     read(addr, len) {
         const p = A(addr), b = new Uint8Array(p.readByteArray(len)), dv = new DataView(b.buffer), rows = [];
         for (let o = 0; o < len; o += 8) {
@@ -1042,6 +1043,7 @@ T.patch = (key, on) => {
 };
 
 rpc.exports.dispose = () => {
+    try { SDL.reset(); } catch (_) {}
     while (cleanups.length) { try { cleanups.pop()(); } catch (e) { log('[dispose] ' + e); } }
     Thread.sleep(0.02);
 };
