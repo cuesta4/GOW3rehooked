@@ -398,6 +398,7 @@ constexpr ToggleBinding kBindings[]{
 void LoadFromConfig(const Config& config) {
     SetVibration(config.vibration);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
+    ImGui::Core::SetKeepMouseCursorHidden(config.keep_mouse_cursor_hidden);
     for (const auto& b : kBindings) {
         g_flags[size_t(b.toggle)].store(config.*(b.member) ? 1 : 0, std::memory_order_relaxed);
     }
@@ -406,6 +407,7 @@ void LoadFromConfig(const Config& config) {
 void WriteToConfig(Config& config) {
     config.vibration = Vibration();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
+    config.keep_mouse_cursor_hidden = ImGui::Core::KeepMouseCursorHidden();
     for (const auto& b : kBindings) {
         config.*(b.member) = Enabled(b.toggle);
     }

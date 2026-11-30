@@ -110,6 +110,7 @@ struct Config {
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;
     bool lazy_aot = true;                   // AOT builds a fixed quarter of all WAD variants per eligible launch
     PromptStyle controller_prompts = PromptStyle::Auto;
+    bool keep_mouse_cursor_hidden = false;
     unsigned vibration = 100;               // 0..100 controller vibration strength percentage
     bool cheat_infinite_health = false;
     bool cheat_infinite_magic = false;

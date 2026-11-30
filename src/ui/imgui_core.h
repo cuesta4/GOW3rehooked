@@ -12,6 +12,8 @@ namespace ImGui::Core {
 // `aspect`: the game's (width / height); the UI is laid out in that shape, letterboxed in the window like the game.
 void Initialize(SDL_Window* window, float aspect);
 void SetMouseCursorHidden(bool hidden);
+bool KeepMouseCursorHidden();
+void SetKeepMouseCursorHidden(bool enabled);
 bool ProcessEvent(const SDL_Event& event);
 void NewFrame();
 // Records the last UI frame into a dynamic rendering pass; `queue` is idled before textures are destroyed.

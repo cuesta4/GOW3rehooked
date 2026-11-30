@@ -146,6 +146,11 @@ void Layer::RemoveLayer(Layer* layer) {
     SDL_PushEvent(&event);
 }
 namespace Core {
+static std::atomic<bool> keep_mouse_cursor_hidden;
+
+bool KeepMouseCursorHidden() { return keep_mouse_cursor_hidden.load(std::memory_order_relaxed); }
+void SetKeepMouseCursorHidden(bool enabled) { keep_mouse_cursor_hidden.store(enabled, std::memory_order_relaxed); }
+
 void Initialize(SDL_Window* window, float aspect) {
     game_aspect = aspect;
     CreateContext();

@@ -41,11 +41,12 @@ constexpr ImU32 RestText = IM_COL32(190, 181, 163, 255);
 // it by default (empty for the analog directions, which the stick itself drives). The keyboard keys of an output are its
 // lines of the config.
 struct Action { const char* name; const char* output; const char* fallback; Glyph glyph; const char* section = nullptr; };
-constexpr int prompt_selector = 0, dodge_toggle = 1, first_binding = 2;
+constexpr int prompt_selector = 0, dodge_toggle = 1, cursor_toggle = 2, first_binding = 3;
 constexpr const char* prompt_names[]{"AUTO", "PLAYSTATION", "XBOX", "PC"};
 constexpr Action actions[]{
     {"Controller Prompts", "", "", {}},
     {"SINGLE BUTTON DODGE", "", "", {}},
+    {"KEEP MOUSE CURSOR HIDDEN", "", "", {}},
     {"Light Attack", "square", "square", Glyph::Square, "Combat"},
     {"Heavy Attack", "triangle", "triangle", Glyph::Triangle},
     {"Jump", "cross", "cross", Glyph::Cross},
@@ -283,7 +284,7 @@ public:
 private:
     static constexpr int ToolsTab = int(Tab::Tools), ControlsTab = int(Tab::Controls), CheatsTab = int(Tab::Cheats),
                          HelpTab = int(Tab::Help), TabCount = int(Tab::Count);
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleExtra, ResetExtras, Compile, Import, ResetSettings };
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, ResetSettings };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
@@ -318,6 +319,7 @@ private:
     void Reset(int index);
     void SetPromptStyle(PromptStyle style);
     void SetDodgeMode(bool enabled);
+    void SetKeepMouseCursorHidden(bool enabled);
     bool ControlVisible(int index) const;
     bool ToolAvailable(Act action) const;
 
@@ -392,6 +394,7 @@ void Screen::BindKey(int index, const std::string& token) {
 void Screen::Reset(int index) {
     if (index == prompt_selector) return SetPromptStyle(PromptStyle::Auto);
     if (index == dodge_toggle) return SetDodgeMode(false);
+    if (index == cursor_toggle) return SetKeepMouseCursorHidden(false);
     Bind(index, actions[index].fallback);
     auto defaults = Input::DefaultKeyboardBindings(actions[index].output);
     if (index == dodge_action && !defaults.empty()) return BindKey(index, defaults.front());
@@ -423,6 +426,12 @@ void Screen::SetDodgeMode(bool enabled) {
     if (!Input::SetSingleButtonDodge(enabled, default_key)) return;
     if (!default_key.empty()) keys[dodge_action] = {std::move(default_key)};
     single_dodge = enabled;
+}
+
+void Screen::SetKeepMouseCursorHidden(bool enabled) {
+    if (enabled == ImGui::Core::KeepMouseCursorHidden()) return;
+    ImGui::Core::SetKeepMouseCursorHidden(enabled);
+    settings_dirty = true;
 }
 
 void Screen::MoveListFocus() {
@@ -753,6 +762,7 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     Heading(Tr("Controls"), font, false);
     const auto act = PromptStyleRow(font);
     ToggleRow(dodge_toggle, single_dodge, font);
+    ToggleRow(cursor_toggle, ImGui::Core::KeepMouseCursorHidden(), font);
     { // the titles of the two columns, over their boxes
         const ImRect heading = Heading(Tr(actions[first_binding].section), font, true);
         const Columns c = ColumnsOf(heading);
@@ -778,6 +788,7 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     const float y = DrawPaneTitle(L, list, font, Tr(index < first_binding ? actions[index].name : "Remap Controls"));
     const char* detail = index == prompt_selector ? "AUTO follows your input. Select a style to keep showing its prompts."
         : index == dodge_toggle ? "Press Dodge while moving to evade in that direction. At rest, Dodge evades backward."
+        : index == cursor_toggle ? "Keeps the cursor hidden in the game window, even while using the mouse. For keyboard and mouse play."
         : "Select an action, then press the controller/keyboard/mouse key you want to map.";
     WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted, Tr(detail));
     return act;
@@ -869,6 +880,7 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
     if (tab == ControlsTab) {
         if (focus[ControlsTab] == prompt_selector) hints[count++] = {UI::PS4Symbol::Cross, Tr("Adjust"), Act::NextPrompt};
         else if (focus[ControlsTab] == dodge_toggle) hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleDodge};
+        else if (focus[ControlsTab] == cursor_toggle) hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleCursor};
         else hints[count++] = {UI::PS4Symbol::Cross, Tr("Reassign"), Act::Reassign};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset to defaults"), Act::Reset};
     } else if (tab == CheatsTab) {
@@ -1024,8 +1036,9 @@ void Screen::Draw() {
                 else if (activated == prompt_selector || confirm) act = Act::NextPrompt;
             } else if (left != right) {
                 NavMoveRequestCancel();
-                SetDodgeMode(right);
-            } else if (activated >= 0 || confirm) act = Act::ToggleDodge;
+                if (focus[ControlsTab] == dodge_toggle) SetDodgeMode(right);
+                else SetKeepMouseCursorHidden(right);
+            } else if (activated >= 0 || confirm) act = focus[ControlsTab] == dodge_toggle ? Act::ToggleDodge : Act::ToggleCursor;
         } else if (activated >= 0 || confirm) act = Act::Reassign;
     }
     else if (tab == CheatsTab && (IsKeyPressed(ImGuiKey_GamepadFaceUp, false) || IsKeyPressed(ImGuiKey_Insert, false))) act = Act::ResetExtras;
@@ -1074,6 +1087,7 @@ void Screen::Draw() {
         break;
     }
     case Act::ToggleDodge: SetDodgeMode(!single_dodge); break;
+    case Act::ToggleCursor: SetKeepMouseCursorHidden(!ImGui::Core::KeepMouseCursorHidden()); break;
     case Act::ToggleExtra: {
         const ExtraItem& item = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
         if (Extras::Available(item.toggle)) {

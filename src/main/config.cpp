@@ -136,6 +136,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Boolean(value, config.lazy_aot);
         } else if (key == "controller_prompts") {
             valid = Choice(value, config.controller_prompts, PromptStyles);
+        } else if (key == "keep_mouse_cursor_hidden") {
+            valid = Boolean(value, config.keep_mouse_cursor_hidden);
         } else if (key == "vibration") {
             unsigned parsed{};
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
@@ -224,6 +226,7 @@ auto ExtrasValues(const Config& config) {
     const auto flag = [](bool value) { return value ? "true" : "false"; };
     return std::to_array<std::pair<std::string_view, std::string>>({
         {"controller_prompts", std::string(PromptStyles[size_t(config.controller_prompts)])},
+        {"keep_mouse_cursor_hidden", flag(config.keep_mouse_cursor_hidden)},
         {"vibration", std::to_string(config.vibration)},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},

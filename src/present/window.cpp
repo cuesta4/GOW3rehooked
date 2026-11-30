@@ -277,6 +277,7 @@ void Open(const Config& config, bool splash) {
     SetGameIcon();
     Vulkan::Initialize(window, config.hdr);
     ImGui::Core::Initialize(window, float(resolution.width) / float(resolution.height));
+    if (config.keep_mouse_cursor_hidden && SDL_GetMouseFocus() == window) ImGui::Core::SetMouseCursorHidden(true);
     Presenter::Initialize(window, config);
     Splash::Show(!config.skip_intro, splash);
 }
@@ -455,7 +456,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     for (int i = 0; i < 4; ++i) SDL_AddTimer(4, PollController, controllers[i]);
     SDL_AddTimer(33, Input::MousePolling, controllers[0]);
     Uint64 mouse_time = SDL_GetTicks();
-    bool mouse_hidden = false, reset_prompt = false;
+    bool mouse_hidden = !SDL_CursorVisible(), reset_prompt = false;
     bool step_key_down = false;
     int exit_code = 0;
     Splash::Priority priority;  // the hold-to-skip input and the splash's frames keep up with the shader build
@@ -489,13 +490,12 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         }
         const bool prompt_active = reset_prompt || SaveImportUi::Active();
         const bool mouse_inside = SDL_GetMouseFocus() == window;
+        const bool keep_hidden = ImGui::Core::KeepMouseCursorHidden();
+        const bool auto_hide = mouse_inside && !prompt_active;
         const Uint64 elapsed = SDL_GetTicks() - mouse_time;
-        if (!prompt_active && mouse_inside && !mouse_hidden && elapsed >= 3000) {
-            ImGui::Core::SetMouseCursorHidden(mouse_hidden = true);
-        } else if (!mouse_inside && mouse_hidden) {
-            ImGui::Core::SetMouseCursorHidden(mouse_hidden = false);
-        }
-        int timeout = !prompt_active && mouse_inside && !mouse_hidden ? int(3000 - elapsed) : -1;
+        const bool hide = (mouse_inside && keep_hidden) || (auto_hide && elapsed >= 3000);
+        if (hide != mouse_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = hide);
+        int timeout = auto_hide && !mouse_hidden ? int(3000 - elapsed) : -1;
         if (ImGui::Core::MustKeepDrawing()) timeout = timeout < 0 ? 16 : std::min(timeout, 16);
         if (!SDL_WaitEventTimeout(&event, timeout)) {
             if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
@@ -505,7 +505,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL ||
             event.type == SDL_EVENT_WINDOW_MOUSE_ENTER) {
             mouse_time = SDL_GetTicks();
-            if (mouse_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = false);
+            if (mouse_hidden && !keep_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = false);
         }
         if (event.type == main_menu_event || event.type == tools_event) {
             if (!prompt_active) {
@@ -519,7 +519,6 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                                   .choice = true, .navigate = true});
                 }
             }
-            if ((reset_prompt || SaveImportUi::Active()) && mouse_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = false);
             continue;
         }
         if (event.type == restart_event) {
