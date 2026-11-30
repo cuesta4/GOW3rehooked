@@ -108,6 +108,7 @@ public:
     Colour GetLightBarRGB();
     void PollLightColour();
     bool SetVibration(u8 smallMotor, u8 largeMotor);
+    void PreviewVibration();
     // `linger`: a touch made by a button stays down 50 ms after it (see m_touch_linger).
     void SetTouchpadState(int touchIndex, bool touchDown, float x, float y, bool linger = false);
 
@@ -145,6 +146,7 @@ private:
 
     // SetVibration() from the game, sent by PollState(): small motor << 8 | large motor.
     std::atomic<u16> m_rumble{};
+    std::atomic<u64> m_preview_until{};
     u32 m_rumble_sent{};
     u64 m_rumble_time{};
 };

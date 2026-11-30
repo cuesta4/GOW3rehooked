@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
 #include "gpu/device.h"
+#include "input/controller.h"
 #include "main/host.h"
 #include "orbis/internals/save_data/dialog/savedatadialog.h"
 #include "patches/extras.h"
@@ -772,6 +773,8 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         const int next = std::clamp(current + (state == kVibrationTarget ? -10 : 10), 0, 100);
         if (next != current) {
             Extras::SetVibration(u32(next));
+            auto& controllers = *Common::Singleton<Input::GameControllers>::Instance();
+            controllers[0]->PreviewVibration();
             PutBe32(patched_options.data() + vibration_frame_at, std::bit_cast<u32>(float(next) / kSliderFrameRate));
             original_goto(script, vibration_refresh_state);
             Extras::Save();
