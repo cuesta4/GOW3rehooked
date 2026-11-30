@@ -1161,7 +1161,7 @@ std::string Summary() {
 void Collect(const Incident& inc) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path dir = DumpArchive::Path().parent_path() / std::format("boom-collect-{}", inc.seq);
+    const fs::path report = DumpArchive::Path(DumpArchive::Kind::Glitch), dir = report.parent_path() / std::format("boom-collect-{}", inc.seq);
     fs::create_directories(dir, ec);
     const auto wait_held = [] {
         for (int i = 0; i < 300 && !LiveFrame::Held(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1178,14 +1178,15 @@ void Collect(const Incident& inc) {
     LiveFrame::AutoThaw();
     const std::string name = std::format("boom/{:05}-{}", inc.seq, ReasonName(inc.reason));
     const bool screen = fs::exists(dir / "screen.png", ec), draws = fs::exists(dir / "draws.txt", ec);
-    DumpArchive::Add(name + "/incident.json", IncidentJson(inc, writers, screen, draws));
-    if (screen) DumpArchive::AdoptFile(name + "/screen.png", dir / "screen.png");
-    if (draws) DumpArchive::AdoptFile(name + "/draws.txt", dir / "draws.txt");
+    constexpr auto glitch = DumpArchive::Kind::Glitch;
+    DumpArchive::Add(name + "/incident.json", IncidentJson(inc, writers, screen, draws), glitch);
+    if (screen) DumpArchive::AdoptFile(name + "/screen.png", dir / "screen.png", glitch);
+    if (draws) DumpArchive::AdoptFile(name + "/draws.txt", dir / "draws.txt", glitch);
     fs::remove_all(dir, ec);
-    DumpArchive::Add("boom/summary.txt", Summary());
-    DumpArchive::Flush();
+    DumpArchive::Add("boom/summary.txt", Summary(), glitch);
+    DumpArchive::Flush(glitch);
     Gow3::Log(std::format("LiveBoom: collected {} ({}) into {}", name, std::string_view(inc.note, strnlen(inc.note, sizeof(inc.note))),
-                          DumpArchive::Path().filename().string()));
+                          report.filename().string()));
 }
 std::jthread collector;
 void RunCollector(const std::stop_token& stop) {
@@ -1218,7 +1219,7 @@ void Install(uintptr_t guest_base) {
     active.store(cfg.flags, std::memory_order_release);
     veh_to_front.store(true, std::memory_order_release);
     collector = std::jthread(RunCollector);
-    Gow3::Log("LiveBoom: automatic collection on (GOW3_LIVE_BOOM=0 turns it off); findings go to the debug report under boom/");
+    Gow3::Log("LiveBoom: automatic collection on (GOW3_LIVE_BOOM=0 turns it off); each finding goes to its own GOW3-glitch-<date>_<time>.zip");
 }
 
 void Shutdown() {

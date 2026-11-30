@@ -2,6 +2,7 @@
 #include "debug/frame_dump.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <format>
@@ -31,6 +32,9 @@ bool every_nth = false;  // this frame's trace is a GOW3_TEMP_TRACE_EVERY one (n
 u64 frame = 0;
 u32 every_pending = 0, f9_left = 0;  // f9_left: frames of the F9 dump still to trace
 std::mutex encoding;  // the PNG threads, one at a time (stb's compression level is global)
+// An F9 press is written once the images of all its frames are encoded: frames still encoding, and whether the last was traced.
+std::atomic<u32> encodes{0};
+std::atomic<bool> press_traced{false};
 
 void WritePngToVector(void* ctx, void* data, int size) {
     auto* out = static_cast<std::vector<u8>*>(ctx);
@@ -41,7 +45,7 @@ void WritePngToVector(void* ctx, void* data, int size) {
 void AddPng(std::string_view name, const Gpu::Image& img) {
     std::vector<u8> png;
     stbi_write_png_to_func(WritePngToVector, &png, int(img.w), int(img.h), 4, img.rgba.data(), int(img.w * 4));
-    DumpArchive::Add(name, png);
+    DumpArchive::Add(name, png, DumpArchive::Kind::F9);
 }
 }
 
@@ -62,7 +66,7 @@ void Begin(Gpu::Stats& stats, bool dump_requested) {
 
 void End(Gpu::Renderer& r, Gpu::Stats& stats) {
     if (!stats.trace) return;
-    // Each F9 dump in its own folder inside the session dump archive, named by its local time (trace/HHMMSS).
+    // Each F9 press is its own GOW3-F9-<stamp>.zip, a folder per traced frame named by its local time (trace/HHMMSS).
 #ifdef _WIN32
     SYSTEMTIME now;
     GetLocalTime(&now);
@@ -82,19 +86,23 @@ void End(Gpu::Renderer& r, Gpu::Stats& stats) {
     std::string report;
     for (size_t i = 0; i < stats.trace_lines.size(); ++i) report += std::format("draw {} {}\n", i, stats.trace_lines[i]);
     const std::string entry = every_nth ? std::format("{}/draws-{}.txt", dir, frame) : dir + "/draws.txt";
-    DumpArchive::Add(entry, report);
+    const auto kind = every_nth ? DumpArchive::Kind::Trace : DumpArchive::Kind::F9;
+    DumpArchive::Add(entry, report, kind);
+    const auto archive = DumpArchive::Path(kind);  // before the encoding thread can write it
     if (!every_nth) {  // each program's SPIR-V, named stage-program-key
         for (auto& [prog, spirv] : stats.trace_spirv)
-            DumpArchive::Add(std::format("{}/spirv/{}.spv", dir, prog), spirv.data(), spirv.size());
+            DumpArchive::Add(std::format("{}/spirv/{}.spv", dir, prog), spirv.data(), spirv.size(), kind);
     }
     if (every_nth) {  // batched every 64, flushed on exit as well
-        if (++every_pending >= 64) DumpArchive::Flush(), every_pending = 0;
+        if (++every_pending >= 64) DumpArchive::Flush(kind), every_pending = 0;
     } else {
-        // The images encode on a thread of their own, so the next traced frames don't wait for them; flushed once encoded.
+        // The images encode on a thread of their own, so the next traced frames don't wait for them; the press is written once
+        // its last frame's images are encoded.
         // Textures (GOW3_DEBUG=2, or GOW3_DUMP_TEX=1): the guest textures the frame bound (mip 0, layer 0, alpha kept), and
         // each one's channel range in textures.txt. The toast spins until the last frame's images are in the archive.
         DumpToast::Begin();
-        if (!f9_left) DumpToast::End();  // the F9 dump's last traced frame
+        encodes.fetch_add(1, std::memory_order_relaxed);
+        if (!f9_left) DumpToast::End(), press_traced.store(true, std::memory_order_release);  // the F9 dump's last traced frame
         std::thread([dir, targets = r.ReadTargets(), textures = DebugDeep("GOW3_DUMP_TEX") ? r.ReadTextures(true) : std::vector<Gpu::Image>{}] {
             std::scoped_lock lock(encoding);
             for (const auto& t : targets)
@@ -110,13 +118,14 @@ void End(Gpu::Renderer& r, Gpu::Stats& stats) {
                 if (!t.rgba.empty()) AddPng(std::format("{}/tex-{:x}-{}x{}-f{}.png", dir, t.base, t.w, t.h, t.format), t);
             }
             stbi_write_png_compression_level = 8;
-            if (!list.empty()) DumpArchive::Add(dir + "/textures.txt", list);
-            DumpArchive::Flush();
+            if (!list.empty()) DumpArchive::Add(dir + "/textures.txt", list, DumpArchive::Kind::F9);
+            if (encodes.fetch_sub(1, std::memory_order_acq_rel) == 1 && press_traced.exchange(false, std::memory_order_acq_rel))
+                DumpArchive::Flush(DumpArchive::Kind::F9);
             DumpToast::End();
         }).detach();
     }
     constexpr u64 kLuminance = 0x2b9a02c00;  // 1x1 R16G16F the CPU reads for exposure
-    Log(std::format("Frame dump: {} draws to {} ({}); guest luminance {:08x}", stats.trace_lines.size(), DumpArchive::Path().string(),
+    Log(std::format("Frame dump: {} draws to {} ({}); guest luminance {:08x}", stats.trace_lines.size(), archive.string(),
                     every_nth ? entry : dir, GuestMemory::Readable(kLuminance, 4) ? *reinterpret_cast<const u32*>(kLuminance) : 0xDEADBEEFu));
     stats.trace = false, stats.trace_lines.clear(), stats.trace_spirv.clear();
 }

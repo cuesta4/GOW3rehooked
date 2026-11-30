@@ -16,7 +16,7 @@ enum : u32 {
     kTrackAllocs = 1u << 4,  // Record 0x1aabe0 arena allocations into a lock-free ring for caller attribution
     kAutoFreeze  = 1u << 5,  // Call LiveFrame::TriggerFreeze() on incidents matching trigger_mask
     // Debug runs without a tool (on by default, GOW3_LIVE_BOOM=0 turns it off): every new finding freezes the game, the
-    // frame (screen, draw trace) and the writers of its bytes are collected into the session's debug report, the game
+    // frame (screen, draw trace) and the writers of its bytes are collected into its own GOW3-glitch-<stamp>.zip, the game
     // goes on. A tool's `boom on` replaces it.
     kAutoCollect = 1u << 6,
 };

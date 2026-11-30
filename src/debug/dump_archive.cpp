@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "main/host.h"
 
@@ -26,30 +27,39 @@ struct Entry {
     std::uint64_t mtime = 0;
 };
 
+constexpr std::array<const char*, 4> kKindNames{"session", "F9", "glitch", "trace"};
+
+struct Batch {
+    std::vector<Entry> entries;
+    std::filesystem::path path;  // named on first use, cleared once written
+};
+
 std::mutex archive_mutex;
 std::mutex flush_mutex;
-std::vector<Entry> pending;
-std::unordered_set<std::string> committed_names;
-std::filesystem::path session_path;
-bool session_written = false;
+std::array<Batch, kKindNames.size()> batches;
+std::unordered_set<std::string> staged;  // every entry name of this run
 
-// Part `n` (from 1) of an archive too big for one .zip: GOW3-debug-<stamp>.part<n>.zip.
+// Part `n` (from 1) of an archive too big for one .zip: GOW3-<kind>-<stamp>.part<n>.zip.
 std::filesystem::path PartPath(std::filesystem::path archive, u32 n) { return archive.replace_extension(std::format(".part{}.zip", n)); }
 
-const std::filesystem::path& EnsureSessionPathLocked() {
-    if (!session_path.empty()) return session_path;
-    const std::time_t now = std::time(nullptr);
+const std::filesystem::path& PathLocked(Kind kind) {
+    std::filesystem::path& path = batches[size_t(kind)].path;
+    if (!path.empty()) return path;
     std::tm tm{};
-    Gow3::LocalTime(tm, now);
+    Gow3::LocalTime(tm, std::time(nullptr));
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &tm);
     const std::filesystem::path dir = PortDirectory();
-    std::error_code ec;
-    std::filesystem::path candidate = dir / std::format("{}-{}{}", ArchivePrefix, stamp, ArchiveExtension);
-    for (u32 suffix = 2; std::filesystem::exists(candidate, ec) || std::filesystem::exists(PartPath(candidate, 1), ec); ++suffix)
-        candidate = dir / std::format("{}-{}-{}{}", ArchivePrefix, stamp, suffix, ArchiveExtension);
-    session_path = std::move(candidate);
-    return session_path;
+    const auto taken = [&](const std::filesystem::path& p) {
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec) || std::filesystem::exists(PartPath(p, 1), ec)) return true;
+        for (const Batch& b : batches)
+            if (b.path == p) return true;
+        return false;
+    };
+    std::filesystem::path candidate = dir / std::format("GOW3-{}-{}.zip", kKindNames[size_t(kind)], stamp);
+    for (u32 suffix = 2; taken(candidate); ++suffix) candidate = dir / std::format("GOW3-{}-{}-{}.zip", kKindNames[size_t(kind)], stamp, suffix);
+    return path = std::move(candidate);
 }
 
 std::string NormalizeName(std::string_view raw) {
@@ -142,50 +152,6 @@ void AppendTarEntry(std::vector<u8>& tar, const Entry& e) {
         tar.insert(tar.end(), e.data.begin(), e.data.end());
         tar.resize(AlignBlock(tar.size()), 0);
     }
-}
-
-// Walks existing TAR headers from offset 0 so the end-of-archive zero blocks can be stripped before appending.
-size_t FindTarEndOffset(const std::vector<u8>& tar) {
-    size_t off = 0;
-    while (off + kTarBlock <= tar.size()) {
-        bool zero = true;
-        for (size_t i = 0; i < kTarBlock; ++i) {
-            if (tar[off + i] != 0) {
-                zero = false;
-                break;
-            }
-        }
-        if (zero) return off;
-        std::uint64_t size = 0;
-        const char* p = reinterpret_cast<const char*>(tar.data() + off + 124);
-        for (size_t i = 0; i < 12; ++i) {
-            if (p[i] == '\0' || p[i] == ' ') continue;
-            if (p[i] < '0' || p[i] > '7') return off;
-            size = (size << 3) | static_cast<unsigned>(p[i] - '0');
-        }
-        const size_t next = off + kTarBlock + AlignBlock(static_cast<size_t>(size));
-        if (next > tar.size() || next <= off) return off;
-        off = next;
-    }
-    return off;
-}
-
-bool DecompressZstd(const std::vector<u8>& compressed, std::vector<u8>& out) {
-    struct DStreamGuard {
-        ZSTD_DStream* s = ZSTD_createDStream();
-        ~DStreamGuard() { ZSTD_freeDStream(s); }
-    } ds;
-    if (!ds.s || ZSTD_isError(ZSTD_initDStream(ds.s))) return false;
-    out.clear();
-    std::vector<u8> scratch(ZSTD_DStreamOutSize());
-    ZSTD_inBuffer in{compressed.data(), compressed.size(), 0};
-    while (in.pos < in.size) {
-        ZSTD_outBuffer ob{scratch.data(), scratch.size(), 0};
-        const size_t ret = ZSTD_decompressStream(ds.s, &ob, &in);
-        if (ZSTD_isError(ret)) return false;
-        if (ob.pos > 0) out.insert(out.end(), scratch.data(), scratch.data() + ob.pos);
-    }
-    return true;
 }
 
 bool CompressZstd(const std::vector<u8>& tar, std::vector<u8>& out) {
@@ -300,7 +266,7 @@ bool ReadWholeFile(const std::filesystem::path& path, std::vector<u8>& out) {
     return read == out.size();
 }
 
-// The compressed archive: GOW3-debug-<stamp>.dmp stored in GOW3-debug-<stamp>.zip or, past kPartBytes, its pieces .dmp.001,
+// The compressed archive: GOW3-<kind>-<stamp>.dmp stored in GOW3-<kind>-<stamp>.zip or, past kPartBytes, its pieces .dmp.001,
 // .002... stored one per part (joined back in order, they make the .dmp).
 bool WriteArchive(const std::vector<u8>& zst, const std::filesystem::path& archive) {
     const size_t parts = std::max<size_t>(1, (zst.size() + kPartBytes - 1) / kPartBytes);
@@ -311,109 +277,74 @@ bool WriteArchive(const std::vector<u8>& zst, const std::filesystem::path& archi
         if (!WriteFileAtomic(PartPath(archive, u32(i + 1)), StoredZip(std::format("{}.{:03}", dmp, i + 1), piece))) return false;
     }
     std::error_code ec;
-    std::filesystem::remove(archive, ec);  // the single .zip of an earlier flush
+    std::filesystem::remove(archive, ec);  // the single .zip of a failed smaller attempt
     return true;
 }
 
-bool ReadArchive(const std::filesystem::path& archive, std::vector<u8>& zst) {
-    zst.clear();
-    std::vector<u8> z;
-    const auto take = [&] {  // the stored entry of a .zip written by StoredZip
-        const auto at = [&](size_t o, int bytes) {
-            u32 v = 0;
-            for (int i = 0; i < bytes; ++i) v |= u32(z[o + i]) << 8 * i;
-            return v;
-        };
-        if (z.size() < 30 || at(0, 4) != 0x04034b50) return false;
-        const size_t begin = 30 + at(26, 2) + at(28, 2), size = at(18, 4);
-        if (begin + size > z.size()) return false;
-        zst.insert(zst.end(), z.begin() + begin, z.begin() + begin + size);
-        return true;
-    };
-    if (ReadWholeFile(archive, z)) return take();
-    for (u32 n = 1; ReadWholeFile(PartPath(archive, n), z); ++n)
-        if (!take()) return false;
-    return !zst.empty();
-}
 } // namespace
 
-std::filesystem::path Path() {
+std::filesystem::path Path(Kind kind) {
     std::scoped_lock lock(archive_mutex);
-    return EnsureSessionPathLocked();
+    return PathLocked(kind);
 }
 
 bool Contains(std::string_view name) {
-    const std::string normalized = NormalizeName(name);
     std::scoped_lock lock(archive_mutex);
-    if (committed_names.contains(normalized)) return true;
-    for (const Entry& e : pending)
-        if (e.name == normalized) return true;
-    return false;
+    return staged.contains(NormalizeName(name));
 }
 
-void Add(std::string_view name, const void* data, size_t size) {
+void Add(std::string_view name, const void* data, size_t size, Kind kind) {
     std::string normalized = NormalizeName(name);
     if (normalized.empty()) return;
-    std::vector<u8> copy;
-    if (data && size) {
-        const auto* bytes = static_cast<const u8*>(data);
-        copy.assign(bytes, bytes + size);
-    }
+    const auto* bytes = static_cast<const u8*>(data);
+    std::vector<u8> copy(bytes, data ? bytes + size : bytes);
     const std::uint64_t mtime = static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
     std::scoped_lock lock(archive_mutex);
-    pending.push_back({std::move(normalized), std::move(copy), mtime});
+    staged.insert(normalized);
+    PathLocked(kind);
+    batches[size_t(kind)].entries.push_back({std::move(normalized), std::move(copy), mtime});
 }
 
-bool AdoptFile(std::string_view name, const std::filesystem::path& file) {
+bool AdoptFile(std::string_view name, const std::filesystem::path& file, Kind kind) {
     std::error_code ec;
     if (file.empty() || !std::filesystem::is_regular_file(file, ec)) return false;
     std::vector<u8> bytes;
     if (!ReadWholeFile(file, bytes)) return false;
-    Add(name, bytes.data(), bytes.size());
+    Add(name, bytes.data(), bytes.size(), kind);
     std::filesystem::remove(file, ec);
     return true;
 }
 
-bool Flush() {
+bool Flush(Kind kind) {
     std::scoped_lock io_lock(flush_mutex);
     std::vector<Entry> batch;
-    bool append_existing = false;
-    std::filesystem::path archive_path;
+    std::filesystem::path path;
     {
         std::scoped_lock lock(archive_mutex);
-        if (pending.empty()) return true;
-        batch.swap(pending);
-        append_existing = session_written;
-        archive_path = EnsureSessionPathLocked();
+        Batch& b = batches[size_t(kind)];
+        if (b.entries.empty()) return true;
+        batch.swap(b.entries);
+        path = std::exchange(b.path, {});
     }
-
+    size_t bytes = kTarBlock * 2;
+    for (const Entry& e : batch) bytes += kTarBlock * 2 + AlignBlock(e.data.size());
     std::vector<u8> tar;
-    if (append_existing) {
-        std::vector<u8> existing_zst;
-        if (ReadArchive(archive_path, existing_zst) && DecompressZstd(existing_zst, tar)) {
-            tar.resize(FindTarEndOffset(tar));
-        } else {
-            tar.clear();
-        }
-    }
-
-    size_t extra_bytes = kTarBlock * 2;
-    for (const Entry& e : batch) extra_bytes += kTarBlock + AlignBlock(e.data.size());
-    tar.reserve(tar.size() + extra_bytes);
+    tar.reserve(bytes);
     for (const Entry& e : batch) AppendTarEntry(tar, e);
-    tar.resize(tar.size() + kTarBlock * 2, 0); // standard TAR end-of-archive (two 512-byte zero blocks)
-
+    tar.resize(tar.size() + kTarBlock * 2, 0);  // standard TAR end-of-archive (two 512-byte zero blocks)
     std::vector<u8> zst;
-    if (!CompressZstd(tar, zst) || !WriteArchive(zst, archive_path)) {
-        // Restore pending entries on failure so a subsequent flush can retry.
-        std::scoped_lock lock(archive_mutex);
-        pending.insert(pending.begin(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
-        return false;
-    }
-
+    if (CompressZstd(tar, zst) && WriteArchive(zst, path)) return true;
+    Log(std::format("Debug report: writing {} failed; its {} entries stay for the next flush", path.filename().string(), batch.size()));
     std::scoped_lock lock(archive_mutex);
-    session_written = true;
-    for (const Entry& e : batch) committed_names.insert(e.name);
-    return true;
+    Batch& b = batches[size_t(kind)];
+    b.entries.insert(b.entries.begin(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    b.path = std::move(path);  // the entries staged meanwhile join the same archive
+    return false;
+}
+
+bool Flush() {
+    bool ok = true;
+    for (size_t k = 0; k < kKindNames.size(); ++k) ok &= Flush(Kind(k));
+    return ok;
 }
 } // namespace Gow3::DumpArchive
