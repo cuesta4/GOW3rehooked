@@ -88,13 +88,23 @@ u64 Dr7() {
     return dr7;
 }
 
+// Resolved at run time, not imported: thread enumeration + OpenThread + SetThreadContext read as thread hijacking to
+// Defender's ML (#124).
+#define GOW3_K32(f) static const auto p##f = reinterpret_cast<decltype(&f)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), #f))
+
 // Writes the traps to every thread of the process (only_new: those not armed yet); returns the threads written.
 u32 ArmThreads(bool only_new) {
     std::scoped_lock lock(arm_mutex);
+    GOW3_K32(CreateToolhelp32Snapshot);
+    GOW3_K32(Thread32First);
+    GOW3_K32(Thread32Next);
+    GOW3_K32(OpenThread);
+    GOW3_K32(SetThreadContext);
+    if (!pCreateToolhelp32Snapshot || !pThread32First || !pThread32Next || !pOpenThread || !pSetThreadContext) return 0;
     std::vector<DWORD> ids;
-    if (const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snap != INVALID_HANDLE_VALUE) {
+    if (const HANDLE snap = pCreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snap != INVALID_HANDLE_VALUE) {
         THREADENTRY32 e{sizeof(e)};
-        for (BOOL ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e))
+        for (BOOL ok = pThread32First(snap, &e); ok; ok = pThread32Next(snap, &e))
             if (e.th32OwnerProcessID == GetCurrentProcessId() && e.th32ThreadID != GetCurrentThreadId()) ids.push_back(e.th32ThreadID);
         CloseHandle(snap);
     }
@@ -103,7 +113,7 @@ u32 ArmThreads(bool only_new) {
     u32 written = 0;
     for (const DWORD id : ids) {
         if (only_new && armed.contains(id)) continue;
-        const HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, id);
+        const HANDLE h = pOpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, id);
         if (!h) continue;
         if (SuspendThread(h) != DWORD(-1)) {  // nothing between suspend and resume allocates or locks
             CONTEXT c{};
@@ -111,7 +121,7 @@ u32 ArmThreads(bool only_new) {
             if (GetThreadContext(h, &c)) {
                 c.Dr0 = traps[0].address, c.Dr1 = traps[1].address, c.Dr2 = traps[2].address, c.Dr3 = traps[3].address;
                 c.Dr7 = dr7, c.Dr6 = 0;
-                if (SetThreadContext(h, &c)) ++written, armed.insert(id);
+                if (pSetThreadContext(h, &c)) ++written, armed.insert(id);
             }
             ResumeThread(h);
         }

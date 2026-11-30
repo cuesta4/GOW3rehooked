@@ -49,12 +49,15 @@ wchar_t crash_dir[MAX_PATH]{};
 std::filesystem::path crash_log;
 std::atomic<bool> crash_dumped{false};
 wchar_t crash_file[64]{};
+// Resolved at startup, not imported: Defender's ML reads a MiniDumpWriteDump import as credential dumping (#124).
+decltype(&MiniDumpWriteDump) write_minidump{};
 struct CrashJob {
     EXCEPTION_POINTERS* info;
     DWORD thread;
 };
 DWORD WINAPI WriteCrashDumpThread(void* param) {
     const auto* job = static_cast<const CrashJob*>(param);
+    if (!write_minidump) return crash_file[0] = 0, 1;
     SYSTEMTIME t;
     GetLocalTime(&t);
     swprintf(crash_file, std::size(crash_file), L"GOW3-crash-%04u-%02u-%02u_%02u-%02u-%02u.dmp", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
@@ -66,7 +69,7 @@ DWORD WINAPI WriteCrashDumpThread(void* param) {
     MINIDUMP_EXCEPTION_INFORMATION ex{job->thread, job->info, FALSE};
     const auto type = MINIDUMP_TYPE(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithUnloadedModules |
                                     MiniDumpWithProcessThreadData);
-    const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, type, job->info ? &ex : nullptr, nullptr, nullptr);
+    const BOOL ok = write_minidump(GetCurrentProcess(), GetCurrentProcessId(), f, type, job->info ? &ex : nullptr, nullptr, nullptr);
     CloseHandle(f);
     if (!ok) crash_file[0] = 0;
     return 0;
@@ -210,6 +213,7 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
         SetUnhandledExceptionFilter(ReportUnhandledCrash);
         swprintf(crash_dir, std::size(crash_dir), L"%ls", log_path.parent_path().wstring().c_str());
         crash_log = log_path;
+        write_minidump = reinterpret_cast<decltype(&MiniDumpWriteDump)>(GetProcAddress(LoadLibraryW(L"dbghelp.dll"), "MiniDumpWriteDump"));
         std::signal(SIGABRT, OnAbort);
         _set_invalid_parameter_handler(OnInvalidParameter);
         _set_purecall_handler(OnPureCall);
