@@ -644,6 +644,8 @@ TextTickFn original_text_tick = nullptr;
 void PS4_SYSV_ABI TextTick() {
     original_text_tick();
     PromptModels::OnTextTick();
+    // Changing Game Text reloads the language without leaving the selected row.
+    if (RefreshMenuLanguage()) *Guest<u32*>(0x44ea80) = 1;
 }
 
 // 010FE9D0 places an inline prompt icon in a text layout and returns its horizontal cursor advance.

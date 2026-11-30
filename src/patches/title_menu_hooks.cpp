@@ -284,9 +284,9 @@ void WriteOptionsLabels(u8* labels) {
     }
 }
 
-void RefreshLanguage() {
+bool RefreshLanguage() {
     const auto current = UI::TextLanguage();
-    if (current == menu_language) return;
+    if (current == menu_language) return false;
     menu_language = current;
     if (!patched.empty()) {
         WriteMainRows(continue_available);
@@ -297,6 +297,7 @@ void RefreshLanguage() {
         WriteText(patched_options.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
         WriteText(patched_options.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
     }
+    return !patched.empty() || !patched_options.empty();
 }
 
 bool RefreshContinue(u8* script, bool in_main_menu) {
@@ -758,7 +759,6 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
     const auto* blob = *reinterpret_cast<const u8* const*>(script + 0x50);
     const bool title_script = blob && blob == patched.data();
     const bool options_script = blob && blob == patched_options.data();
-    if (title_script || options_script) RefreshLanguage();
     if (title_script) {
         if (state == kMainState || state == kLoadState)
             Libraries::SaveData::Dialog::RequestContinue(false);
@@ -896,6 +896,8 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
 }
 } // namespace TitleMenu
 } // namespace
+
+bool RefreshMenuLanguage() { return TitleMenu::RefreshLanguage(); }
 
 void AddTitleMenuHooks(Detours& detours, const Config& config) {
     TitleMenu::Configure(config);
