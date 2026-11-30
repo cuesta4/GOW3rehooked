@@ -20,7 +20,7 @@ class PortBackend;
 constexpr s32 ORBIS_AUDIO_OUT_NUM_PORTS = 25;
 constexpr s32 ORBIS_AUDIO_OUT_VOLUME_0DB = 32768; // max volume value
 
-constexpr s32 ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_DEFAULT = 11626; // default -9db
+constexpr s32 ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_DEFAULT = 8231; // -12 dB when mixed to main
 constexpr s32 ORBIS_AUDIO_OUT_MIXLEVEL_PADSPK_0DB = 32768;     // max volume
 
 constexpr s32 ORBIS_AUDIO_OUT_PARAM_ATTR_RESTRICTED = 0x00010000;
