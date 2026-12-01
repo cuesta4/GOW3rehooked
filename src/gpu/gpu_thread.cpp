@@ -315,6 +315,7 @@ void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buf
         if (const u32 delay = LiveBoom::gpu_delay_us.load(std::memory_order_relaxed); delay > 0)
             Common::AccurateSleep(std::chrono::microseconds(std::min(delay, 50000u)), nullptr, false, false);
     }
+    if (!replay) r.Retired();
     const u32 faults = GuestMemory::BeginFrame(r, mem.offer);
     const auto temp_t1 = DiagNow();
     // The chain is the submitted command buffers: 011A2AA0 submits the segments in chain order, and the game's commands
