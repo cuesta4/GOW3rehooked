@@ -1164,8 +1164,7 @@ void Run(const std::stop_token& token) {
             } else last_movie_present = {};
             Draw(latch, address, bgra, guest_frame, cinematic, std::exchange(complete.fn, {}));
         } catch (const std::exception& error) {
-            Log(std::string("Presentation: ") + error.what());
-            Window::CloseOnDeviceLost(error.what());
+            Window::CloseOnPresentationError(error.what());
             return;
         }
     }

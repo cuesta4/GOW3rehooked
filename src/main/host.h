@@ -6,6 +6,7 @@
 #include <ctime>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -54,4 +55,6 @@ std::string HostError(std::string_view action);
 // Log for the crash handler: gives up after ~50 ms instead of waiting on a lock the crashed thread may hold itself.
 [[gnu::cold]] void TryLog(std::string_view message);
 [[gnu::cold]] void FlushLog(const std::filesystem::path& path);
+// Persists the failure reason and captures a Windows dump under the graphics shutdown watchdog.
+[[gnu::cold]] void ReportGraphicsFailure(std::string_view kind, std::string_view reason);
 }

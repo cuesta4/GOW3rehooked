@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -430,22 +431,30 @@ void NotifyMainMenuReady() {
     if (!SDL_PushEvent(&event)) queued.clear();
 }
 
-void CloseOnDeviceLost(std::string_view reason) {
+namespace {
+void CloseOnGraphicsFailure(std::string_view kind, std::string_view reason) {
     static std::atomic<bool> closing{false};
     if (closing.exchange(true)) return;
-    Log(std::format("Vulkan device lost (closing): {}", reason));
+    static std::binary_semaphore reported{0};
+    std::thread([] {
+        if (!reported.try_acquire_for(std::chrono::seconds(60))) ExitImmediately(1);
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        EndLaunch();
+        ExitImmediately(1);
+    }).detach();
+    ReportGraphicsFailure(kind, reason);
+    reported.release();
     SDL_Event event{};
     event.type = device_lost_event;
     if (!device_lost_event || !SDL_PushEvent(&event)) {
         EndLaunch();
         ExitImmediately(1);
     }
-    std::thread([] {
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-        EndLaunch();
-        ExitImmediately(1);
-    }).detach();
 }
+}
+
+void CloseOnDeviceLost(std::string_view reason) { CloseOnGraphicsFailure("Vulkan device lost", reason); }
+void CloseOnPresentationError(std::string_view reason) { CloseOnGraphicsFailure("Presentation failure", reason); }
 
 bool TakeJitOnce() {
 #ifdef _WIN32

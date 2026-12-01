@@ -34,6 +34,9 @@
 #include <bit>
 #include <csignal>
 #include <cstdlib>
+#ifndef _WIN32
+#include <fstream>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
@@ -75,7 +78,7 @@ DWORD WINAPI WriteCrashDumpThread(void* param) {
     return 0;
 }
 // `why` names the path in gow3.log; without exception pointers the calling thread's context stands in for them.
-void WriteCrashDump(EXCEPTION_POINTERS* info, const char* why) {
+void WriteCrashDump(EXCEPTION_POINTERS* info, const char* why, DWORD timeout = 60000) {
     if (!crash_dir[0] || crash_dumped.exchange(true)) return;
     CONTEXT context{};
     EXCEPTION_RECORD record{};
@@ -88,7 +91,7 @@ void WriteCrashDump(EXCEPTION_POINTERS* info, const char* why) {
     }
     CrashJob job{info, GetCurrentThreadId()};
     if (const HANDLE h = CreateThread(nullptr, 1 << 20, WriteCrashDumpThread, &job, 0, nullptr)) {
-        WaitForSingleObject(h, 60000);
+        WaitForSingleObject(h, timeout);
         CloseHandle(h);
     }
     try {
@@ -170,6 +173,30 @@ void StoreError(const char* error) {
 }
 
 const Gow3PathChar* Gow3LastError() { return last_error.c_str(); }
+
+void Gow3::ReportGraphicsFailure(std::string_view kind, std::string_view reason) {
+    try {
+        const auto line = std::format("{} (closing): {}\n", kind, reason);
+        const auto path = PortDirectory() / "gow3.log";
+        // Save the reason even if another thread is holding the log mutex.
+#ifdef _WIN32
+        const auto file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written;
+            WriteFile(file, line.data(), DWORD(line.size()), &written, nullptr);
+            CloseHandle(file);
+        }
+#else
+        std::ofstream file(path, std::ios::app | std::ios::binary);
+        file.write(line.data(), line.size());
+#endif
+    } catch (...) {}
+#ifdef _WIN32
+    // The graphics watchdog bounds the wait. Keep the reporting thread's context alive until the writer finishes.
+    WriteCrashDump(nullptr, "graphics failure", INFINITE);
+#endif
+}
 
 int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_directory, uint32_t flags) {
     using namespace Gow3;
