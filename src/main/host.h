@@ -57,4 +57,9 @@ std::string HostError(std::string_view action);
 [[gnu::cold]] void FlushLog(const std::filesystem::path& path);
 // Persists the failure reason and captures a Windows dump under the graphics shutdown watchdog.
 [[gnu::cold]] void ReportGraphicsFailure(std::string_view kind, std::string_view reason);
+#ifdef _WIN32
+// On a guest thread, a fault nothing handled: if it is in guest code, dump, log and dialog, then ends the process. Guest frames
+// carry no unwind data, so the dispatcher never reaches the unhandled exception filter from them (silent exit, log unflushed).
+[[gnu::cold]] void ReportGuestCrash(EXCEPTION_POINTERS* info);
+#endif
 }

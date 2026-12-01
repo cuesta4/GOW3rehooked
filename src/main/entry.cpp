@@ -112,6 +112,7 @@ void OnPureCall() {
     std::abort();
 }
 
+const Core::Module* crashed_guest{};  // the guest module of a ReportGuestCrash fault
 // The error mode below hides Windows' crash dialog, so without this a crash closes the game silently.
 LONG WINAPI ReportUnhandledCrash(EXCEPTION_POINTERS* info) {
     WriteCrashDump(info, "unhandled exception");
@@ -127,6 +128,8 @@ LONG WINAPI ReportUnhandledCrash(EXCEPTION_POINTERS* info) {
         for (const char* c = path; *c; ++c)
             if (*c == '\\' || *c == '/') name = c + 1;
         where = std::format("{}+{:#x}", name, address - reinterpret_cast<uintptr_t>(module));
+    } else if (crashed_guest) {
+        where = std::format("{}+{:#x}", crashed_guest->name, address - crashed_guest->GetBaseAddress());  // EBOOT VA: 0x01000000 + offset
     }
     std::string text = std::format("Crash: exception {:#010x} at {}", static_cast<u32>(record->ExceptionCode), where);
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2)
@@ -173,6 +176,15 @@ void StoreError(const char* error) {
 }
 
 const Gow3PathChar* Gow3LastError() { return last_error.c_str(); }
+
+#ifdef _WIN32
+void Gow3::ReportGuestCrash(EXCEPTION_POINTERS* info) {
+    crashed_guest = Common::Singleton<Core::Linker>::Instance()->FindByAddress(reinterpret_cast<VAddr>(info->ExceptionRecord->ExceptionAddress));
+    if (!crashed_guest) return;
+    ReportUnhandledCrash(info);
+    TerminateProcess(GetCurrentProcess(), info->ExceptionRecord->ExceptionCode);
+}
+#endif
 
 void Gow3::ReportGraphicsFailure(std::string_view kind, std::string_view reason) {
     try {
