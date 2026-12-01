@@ -467,9 +467,9 @@ void Run(const std::stop_token& token) {
                 lock.lock();
             }
             if (!queue_cv.wait(lock, token, ready)) {
+                gpu_stopped.store(true, std::memory_order_release); // under queue_mutex: no submit can be queued after this
                 lock.unlock();
                 if (cur_r) cur_r->Retired();
-                gpu_stopped.store(true, std::memory_order_release);
                 LiveFrame::Shutdown();
                 LiveBoom::Shutdown();
                 return;
