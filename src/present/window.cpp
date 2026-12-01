@@ -519,7 +519,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         const bool keep_hidden = ImGui::Core::KeepMouseCursorHidden();
         const bool auto_hide = mouse_inside && !prompt_active;
         const Uint64 elapsed = SDL_GetTicks() - mouse_time;
-        const bool hide = (mouse_inside && keep_hidden) || (auto_hide && elapsed >= 3000);
+        const bool hide = auto_hide && (keep_hidden || elapsed >= 3000);
         if (hide != mouse_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = hide);
         int timeout = auto_hide && !mouse_hidden ? int(3000 - elapsed) : -1;
         if (ImGui::Core::MustKeepDrawing()) timeout = timeout < 0 ? 16 : std::min(timeout, 16);
