@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <deque>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -55,9 +57,24 @@ std::array<Frame, 2> frames;
 u32 frame_index;
 std::mutex flip_mutex;
 std::condition_variable_any flip_cv;
-bool flipped, redraw;
+struct PendingFlip {
+    u64 address{};
+    bool bgra{};
+    u64 frame_id{};
+    bool cinematic{};
+    s64 flip_time{};
+    std::function<void()> on_submitted;
+};
+struct CompleteGuard {
+    std::function<void()> fn;
+    void Fire() {
+        if (auto f = std::exchange(fn, {})) f();
+    }
+    ~CompleteGuard() { Fire(); }
+};
+bool redraw{}, presenter_running{};
+std::deque<PendingFlip> flip_queue;
 u32 remake_retries{};
-s64 flip_time{};
 std::atomic<PresentationTiming*> timing{};
 u64 present_id{};
 bool reflex_requested{};
@@ -74,7 +91,6 @@ bool exclusive_remade{};
 PFN_vkAcquireFullScreenExclusiveModeEXT acquire_exclusive;
 PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive;
 #endif
-u64 flipped_frame{};
 std::atomic<u64> rendered_frame{};
 std::atomic<float> output_gamma{1.f};  // sceVideoOutAdjustColor: the game's brightness option
 thread_local u64 render_frame{};
@@ -650,7 +666,8 @@ VkRect2D CinematicPicture(VkRect2D area, VkExtent2D input) {
     return area;
 }
 
-void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
+void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, std::function<void()> on_submitted) {
+    CompleteGuard complete{std::move(on_submitted)};
     const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
     bool offscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0 ||
                      ((!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain(swapchain ? "HDR display off" : "none yet"));
@@ -696,14 +713,27 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
         // Acquire can return before the image is usable. Wait here so the shared GPU queue stays free.
         Check(vkWaitForFences(device, 1, &fifo_available, VK_TRUE, UINT64_MAX), "Wait for FIFO image");
         Check(vkResetFences(device, 1, &fifo_available), "Reset FIFO image fence");
-        std::scoped_lock lock(flip_mutex);
-        if (std::exchange(flipped, false)) {
-            latch = flip_time;
-            address = display;
-            bgra = display_bgra;
-            cinematic = display_cinematic;
-            guest_frame = flipped_frame;
+        std::vector<std::function<void()>> superseded;
+        {
+            std::scoped_lock lock(flip_mutex);
+            if (!flip_queue.empty()) {
+                if (complete.fn) superseded.push_back(std::exchange(complete.fn, {}));
+                while (flip_queue.size() > 1) {
+                    auto old = std::move(flip_queue.front());
+                    flip_queue.pop_front();
+                    if (old.on_submitted) superseded.push_back(std::move(old.on_submitted));
+                }
+                auto latest = std::move(flip_queue.front());
+                flip_queue.pop_front();
+                latch = latest.flip_time;
+                address = display = latest.address;
+                bgra = display_bgra = latest.bgra;
+                cinematic = display_cinematic = latest.cinematic;
+                guest_frame = latest.frame_id;
+                complete.fn = std::move(latest.on_submitted);
+            }
         }
+        for (auto& cb : superseded) cb();
     }
     const auto t_acquired = std::chrono::steady_clock::now();
     vkResetFences(device, 1, &frame.fence);
@@ -789,6 +819,10 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
         ImGui::Core::Render(frame.cmd, queue);
     }
     vkCmdEndRendering(frame.cmd);
+    // Execution-only WAR order on the shared queue: future renderer writes to `frame.game` wait for our reads.
+    const VkMemoryBarrier2 release_game{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT};
     const bool cap_screen = LiveFrame::Wanted(LiveFrame::kScreen);
     const auto capture_screen = [&](u32 texel) {
         LiveFrame::Screen(extent.width, extent.height, u32(format.format), texel, screen_stage.ptr, hdr ? &*hdr : nullptr);
@@ -804,7 +838,8 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
                 .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
                 .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 .image = dst_image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            const VkDependencyInfo dep_src{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_src};
+            const VkDependencyInfo dep_src{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = shown ? 1u : 0u,
+                .pMemoryBarriers = &release_game, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_src};
             vkCmdPipelineBarrier2(frame.cmd, &dep_src);
             const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {extent.width, extent.height, 1}};
             vkCmdCopyImageToBuffer(frame.cmd, dst_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, screen_stage.buf, 1, &region);
@@ -824,8 +859,12 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
             .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
             .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .image = images[index],
             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        const VkDependencyInfo after{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &present_barrier};
+        const VkDependencyInfo after{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = shown ? 1u : 0u,
+            .pMemoryBarriers = &release_game, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &present_barrier};
         vkCmdPipelineBarrier2(frame.cmd, &after);
+    } else if (!do_screen_copy && offscreen && shown) {
+        const VkDependencyInfo release_dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &release_game};
+        vkCmdPipelineBarrier2(frame.cmd, &release_dep);
     }
     vkEndCommandBuffer(frame.cmd);
     if (offscreen) {
@@ -834,6 +873,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
             std::scoped_lock lock(Vulkan::QueueMutex());
             Check(vkQueueSubmit(queue, 1, &alone, frame.fence), "Submit screen capture");
         }
+        complete.Fire();
         Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         if (do_screen_copy) capture_screen(screen_texel);
         return;
@@ -847,7 +887,8 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic) {
     const VkPresentIdKHR identity{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = Vulkan::Get().present_wait ? &identity : nullptr, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
-    const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, cinematic ? 0 : latch, Vulkan::QueueMutex());
+    const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, cinematic ? 0 : latch, Vulkan::QueueMutex(),
+                                                   [&] { complete.Fire(); });
     if (do_screen_copy && screen_stage.ptr) {
         Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         capture_screen(screen_texel);
@@ -1067,6 +1108,19 @@ void main() {
 
 void Run(const std::stop_token& token) {
     Common::SetCurrentThreadName("GOW3 presentation");
+    struct ExitGuard {
+        ~ExitGuard() {
+            std::vector<std::function<void()>> leftover;
+            {
+                std::scoped_lock lock(flip_mutex);
+                presenter_running = false;
+                for (auto& f : flip_queue)
+                    if (f.on_submitted) leftover.push_back(std::move(f.on_submitted));
+                flip_queue.clear();
+            }
+            for (auto& cb : leftover) cb();
+        }
+    } exit_guard;
     auto last_movie_present = std::chrono::steady_clock::time_point{};
     Splash::Priority priority;  // the splash's frames keep up with the shader build
     while (!token.stop_requested()) {
@@ -1079,14 +1133,27 @@ void Run(const std::stop_token& token) {
             u64 address{};
             bool bgra{}, cinematic{};
             u64 guest_frame{};
+            CompleteGuard complete;
             {
                 std::unique_lock lock(flip_mutex);
-                flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return flipped || redraw || LiveFrame::Wanted(LiveFrame::kScreen); });
-                const bool was_flipped = std::exchange(flipped, false);
-                const bool was_redraw = std::exchange(redraw, false);
-                if (was_flipped) latch = flip_time, guest_frame = flipped_frame, remake_retries = 0;
-                else if (!was_redraw && !ImGui::Core::MustKeepDrawing() && !LiveFrame::Wanted(LiveFrame::kScreen)) continue;
-                address = display; bgra = display_bgra; cinematic = display_cinematic;
+                flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return !flip_queue.empty() || redraw || LiveFrame::Wanted(LiveFrame::kScreen); });
+                if (token.stop_requested()) return;
+                if (!flip_queue.empty()) {
+                    auto cur = std::move(flip_queue.front());
+                    flip_queue.pop_front();
+                    redraw = false;
+                    remake_retries = 0;
+                    latch = cur.flip_time;
+                    guest_frame = cur.frame_id;
+                    address = display = cur.address;
+                    bgra = display_bgra = cur.bgra;
+                    cinematic = display_cinematic = cur.cinematic;
+                    complete.fn = std::move(cur.on_submitted);
+                } else {
+                    const bool was_redraw = std::exchange(redraw, false);
+                    if (!was_redraw && !ImGui::Core::MustKeepDrawing() && !LiveFrame::Wanted(LiveFrame::kScreen)) continue;
+                    address = display; bgra = display_bgra; cinematic = display_cinematic;
+                }
             }
             if (cinematic) {
                 const auto now = std::chrono::steady_clock::now();
@@ -1095,7 +1162,7 @@ void Run(const std::stop_token& token) {
                     Common::AccurateSleep(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now), nullptr, false);
                 last_movie_present = std::chrono::steady_clock::now();
             } else last_movie_present = {};
-            Draw(latch, address, bgra, guest_frame, cinematic);
+            Draw(latch, address, bgra, guest_frame, cinematic, std::exchange(complete.fn, {}));
         } catch (const std::exception& error) {
             Window::CloseOnPresentationError(error.what());
             return;
@@ -1119,10 +1186,38 @@ void Redraw() {
     flip_cv.notify_one();
 }
 
-void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic) {
-    { std::scoped_lock lock(flip_mutex); flipped = true; display = address; display_bgra = bgra; display_cinematic = cinematic;
-      flip_time = PresentationTiming::Now(); flipped_frame = frame_id; }
-    flip_cv.notify_one();
+void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function<void()> on_submitted) {
+    auto* const t = timing.load(std::memory_order_acquire);
+    const bool take_latest = !cinematic && fifo_available && t && t->DisplaySlowerThanGuest();
+    const s64 now = PresentationTiming::Now();
+    std::vector<std::function<void()>> complete_now;
+    bool notify = false;
+    {
+        std::scoped_lock lock(flip_mutex);
+        if (!presenter_running) {
+            if (on_submitted) complete_now.push_back(std::move(on_submitted));
+        } else if (take_latest) {
+            for (auto& f : flip_queue)
+                if (f.on_submitted) complete_now.push_back(std::move(f.on_submitted));
+            flip_queue.clear();
+            if (on_submitted) complete_now.push_back(std::move(on_submitted));
+            flip_queue.push_back({address, bgra, frame_id, cinematic, now, {}});
+            notify = true;
+        } else {
+            while (flip_queue.size() >= 2) {
+                auto dropped = std::move(flip_queue.front());
+                flip_queue.pop_front();
+                display = dropped.address;
+                display_bgra = dropped.bgra;
+                display_cinematic = dropped.cinematic;
+                if (dropped.on_submitted) complete_now.push_back(std::move(dropped.on_submitted));
+            }
+            flip_queue.push_back({address, bgra, frame_id, cinematic, now, std::move(on_submitted)});
+            notify = true;
+        }
+    }
+    if (notify) flip_cv.notify_one();
+    for (auto& cb : complete_now) cb();
 }
 
 void SetGamma(float value) { output_gamma.store(value, std::memory_order_relaxed); }
@@ -1202,6 +1297,10 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     if (!ImGui_ImplVulkan_Init(&info)) throw std::runtime_error("Initialize dialog renderer");
     CreatePassResources(config);
     CreateOutputPipelines();
+    {
+        std::scoped_lock lock(flip_mutex);
+        presenter_running = true;
+    }
     thread = std::jthread(Run);
 }
 } // namespace Gow3::Presenter
