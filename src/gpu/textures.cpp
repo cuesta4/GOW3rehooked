@@ -2975,7 +2975,7 @@ void Renderer::Impl::Materialize(VkCommandBuffer c, const GpuWrite& w, bool lear
             Store(c, g, m);
             if (temp_copylog) TempCopy("MAT", g, std::format(" | mip {}", m));
         }
-    Barrier(c, true);
+    Barrier(c);
 }
 
 void Renderer::Impl::MaterializeBufferRange(u64 lo, u64 hi) {
