@@ -453,5 +453,25 @@ jobs:
           if ($env:SCAN_CLEAN -ne 'true') { throw "Defender flagged the release or the scan failed; the draft stays unpublished with its ZIPs. $env:RUN_URL" }
           'Publishing in 2 minutes (time to submit the ZIPs to Microsoft from the draft release)'
           Start-Sleep 120
+          $assets = (gh release view $env:RELEASE_TAG --json assets | ConvertFrom-Json).assets
+          if ($LASTEXITCODE -ne 0) { throw 'Release asset lookup failed' }
+          $windowsZips = @($assets | Where-Object name -like 'GOW3rehooked-Windows-*.zip')
+          foreach ($suffix in '', '-AVX1') {
+            $required = "GOW3rehooked-Windows-x86_64$suffix.zip"
+            if ($windowsZips.name -notcontains $required) { throw "Missing release asset: $required" }
+            if ($env:ENABLE_NO_UPDATER -eq 'true') {
+              $required = "GOW3rehooked-Windows-x86_64$suffix-NoUpdater.zip"
+              if ($windowsZips.name -notcontains $required) { throw "Missing release asset: $required" }
+            }
+          }
+          foreach ($runner in 'windows-2025', 'windows-11-arm') {
+            $report = @($reports | Where-Object Runner -eq $runner)
+            if ($report.Count -ne 1) { throw "Missing or duplicate Defender report: $runner" }
+            foreach ($zip in $windowsZips) {
+              $scan = @($report.Rows | Where-Object { $_.Group -eq 'release' -and $_.File -eq $zip.name })
+              if ($scan.Count -ne 1 -or $scan[0].Result -ne 'clean' -or !$scan[0].Sha256 -or
+                  $zip.digest -ne "sha256:$($scan[0].Sha256)") { throw "No matching clean Defender scan for $($zip.name) on $runner" }
+            }
+          }
           gh release edit $env:RELEASE_TAG --draft=false
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

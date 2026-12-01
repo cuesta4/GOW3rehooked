@@ -109,6 +109,24 @@ bool SaveProgress(const std::filesystem::path& path, u64 bits) {
     return false;
 }
 
+std::optional<u64> LoadPending(const std::filesystem::path& dir) {
+    std::error_code ec;
+    u64 bits = 0;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().native();
+        if (name.empty() || name.size() > 2 || (name.size() == 2 && name.front() == '0')) continue;
+        int id = 0;
+        for (const auto c : name) {
+            if (c < '0' || c > '9') { id = Count; break; }
+            id = id * 10 + int(c - '0');
+        }
+        if (id < Count && it->is_regular_file(ec)) bits |= u64{1} << id;
+        if (ec == std::errc::no_such_file_or_directory) ec.clear();
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) return std::nullopt;
+    return bits;
+}
+
 u64 WithPlatinum(u64 bits) {
     return (bits & kNonPlatinum) == kNonPlatinum ? bits | kPlatinum : bits;
 }
@@ -121,15 +139,15 @@ struct ProgressUpdate {
 
 ProgressUpdate UpdateProgress(u64 earned = 0) { // progress_mutex held by the caller
     const auto& dir = Common::FS::GetUserPath(Common::FS::PathType::SaveDataDir);
-    const auto path = dir / "trophies.txt", recovery_path = dir / "trophies.pending";
+    const auto path = dir / "trophies.txt", recovery_path = dir / "trophies.pending", pending_dir = dir / "trophies.pending.d";
     std::error_code ec;
     if (earned || pending_progress) std::filesystem::create_directories(dir, ec);
     const ProgressLock lock(dir / "trophies.lock");
 
-    // Read the recovery file first. Another process merging it writes the main file before removing it.
-    const auto recovery = LoadProgress(recovery_path), saved = LoadProgress(path);
-    const bool progress_available = saved.has_value() && recovery.has_value();
-    u64 durable = saved.value_or(0) | recovery.value_or(0);
+    // Read pending data first: another process writes the main file before removing any of it.
+    const auto recovery = LoadProgress(recovery_path), journal = LoadPending(pending_dir), saved = LoadProgress(path);
+    const bool progress_available = saved.has_value() && recovery.has_value() && journal.has_value();
+    u64 durable = saved.value_or(0) | recovery.value_or(0) | journal.value_or(0);
     const u64 before = (progress_available ? durable : durable | known_progress) | pending_progress;
     const u64 added = WithPlatinum(before | earned) & ~before;
     const bool newly_earned = (earned & ~before) != 0;
@@ -142,9 +160,16 @@ ProgressUpdate UpdateProgress(u64 earned = 0) { // progress_mutex held by the ca
     if (committed) {
         durable = updated;
         if (*recovery) std::filesystem::remove(recovery_path, ec);
-    } else if (lock && recovery && (pending_progress & ~durable) &&
-               SaveProgress(recovery_path, *recovery | pending_progress)) {
-        durable |= pending_progress;
+        for (int id = 0; id < Count && *journal; ++id)
+            if (*journal & (u64{1} << id)) std::filesystem::remove(pending_dir / std::to_string(id), ec);
+    } else if (pending_progress & ~durable) {
+        // One file per ID lets processes record distinct trophies without a shared lock. A concurrent write of
+        // the same ID can only be removed after that ID is already in trophies.txt.
+        std::filesystem::create_directories(pending_dir, ec);
+        for (int id = 0; id < Count; ++id) {
+            const u64 bit = u64{1} << id;
+            if ((pending_progress & ~durable & bit) && SaveProgress(pending_dir / std::to_string(id), bit)) durable |= bit;
+        }
     }
     pending_progress &= ~durable;
     known_progress = WithPlatinum((progress_available ? durable : durable | known_progress) | pending_progress);
@@ -153,6 +178,7 @@ ProgressUpdate UpdateProgress(u64 earned = 0) { // progress_mutex held by the ca
     if (needs_retry && !retry_progress) {
         if (!saved) Gow3::Log("Cannot read saves/trophies.txt");
         else if (!recovery) Gow3::Log("Cannot read saves/trophies.pending");
+        else if (!journal) Gow3::Log("Cannot read saves/trophies.pending.d");
         else Gow3::Log("Trophy progress is pending a write");
     }
     retry_progress = needs_retry;
