@@ -58,6 +58,11 @@ struct Const {
     std::uint32_t lo = 0, hi = 0;
     bool buffer = false;
 };
+// Bytes [lo, hi) of mirror scalar loads (s_load_dword* not folded into `consts`) past the 64-bit pointer at `path`.
+struct PtrRead {
+    Path path;
+    std::uint32_t lo = 0, hi = 0;
+};
 
 struct VertexProbeRecord {
     float position[4];
@@ -125,8 +130,10 @@ SlotSpec BufferSpec(const std::uint32_t* v);   // V#
 struct Program;
 struct Analysis {
     std::vector<Slot> slots;
-    std::vector<Path> buffers;  // V# locations of buffer loads (diagnostics)
+    std::vector<Path> buffers;  // V# locations of buffer loads (diagnostics & Track)
     std::vector<Path> formats;  // V# locations of format loads and stores: their specs follow the slots'
+    std::vector<PtrRead> ptrs;  // mirror s_load_dword* ranges (when i.tex < 0)
+    std::vector<std::uint32_t> untracked;  // PCs of mirror loads whose descriptor/pointer provenance could not be resolved
     std::uint64_t stored = 0;   // bit k: the program writes the buffer of formats[k] (the GPU needs its memory mapped)
     // Draw table: the constants' dwords (`const_dwords`, in this order), then the slots' bindless indices.
     std::vector<Const> consts;

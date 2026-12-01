@@ -429,6 +429,9 @@ void Renderer::Write(std::span<WriteRange> ranges) {
     std::vector<Piece>& pieces = own;  // the caller's, on every thread
     pieces.clear();
     static std::atomic<bool> above_fallback{false};  // logged once, outside debug runs too
+    const auto& inflight = d->flight.back_ranges;
+    const u64 inf_lo = inflight.empty() ? ~0ull : inflight.front().first;
+    const u64 inf_hi = inflight.empty() ? 0 : inflight.back().second;
     for (WriteRange& w : ranges) {
         const u64 top = d->mirror_size;  // the mirror holds guest addresses below it (32 GB, or 16 GB)
         if (w.addr + w.size > top) d->Note(std::format("TEMP write beyond the mirror {:#x}+{:#x}", w.addr, w.size));  // TEMP fault
@@ -440,6 +443,42 @@ void Renderer::Write(std::span<WriteRange> ranges) {
             n = std::min<u64>(0x1000 - (a & 0xFFF), end - a);
             const u32 want = w.blocks && n == 0x1000 ? u32(w.blocks[(a - w.addr) >> 15] >> ((a - w.addr) >> 9 & 63) & 0xFF) : 0xFF;
             if (!want) continue;  // no block of the page asked for
+            if (a < inf_hi && a + n > inf_lo && Impl::OverlapsRanges(inflight, a, a + n)) {
+                const u64 piece_end = a + n;
+                auto push_sub = [&](u64 lo, u64 hi) {
+                    if (lo >= hi) return;
+                    if (!w.blocks || n != 0x1000) {
+                        pieces.push_back({lo, hi - lo, w.capture ? d->WrittenSlot(lo, hi - lo) : 0, (const u8*)w.data + (lo - w.addr), &w, w.capture});
+                        return;
+                    }
+                    for (u32 m = want; m;) {
+                        const u32 b = std::countr_zero(m), cnt = std::countr_one(m >> b);
+                        m &= ~(((1u << cnt) - 1) << b);
+                        const u64 blo = std::max(lo, a + b * Gpu::PieceHash::kMemoryBlock);
+                        const u64 bhi = std::min(hi, a + (b + cnt) * Gpu::PieceHash::kMemoryBlock);
+                        if (blo < bhi)
+                            pieces.push_back({blo, bhi - blo, w.capture ? d->WrittenSlot(blo, bhi - blo) : 0, (const u8*)w.data + (blo - w.addr), &w, w.capture});
+                    }
+                };
+                auto it = std::upper_bound(inflight.begin(), inflight.end(), std::pair{a, ~0ull});
+                if (it != inflight.begin() && std::prev(it)->second > a) --it;
+                u64 cur = a;
+                for (; it != inflight.end() && it->first < piece_end; ++it) {
+                    push_sub(cur, std::min(it->first, piece_end));
+                    const u64 ov_lo = std::max(cur, it->first), ov_hi = std::min(piece_end, it->second);
+                    if (ov_lo < ov_hi) {
+                        bool report = !w.blocks || n != 0x1000;
+                        if (!report) {
+                            const u32 b0 = u32((ov_lo - a) >> 9), b1 = u32((ov_hi - 1 - a) >> 9);
+                            report = (want & (((1u << (b1 - b0 + 1)) - 1) << b0)) != 0;
+                        }
+                        if (report) pieces.push_back({ov_lo, ov_hi - ov_lo, 0, nullptr, &w, false});
+                    }
+                    cur = std::max(cur, ov_hi);
+                }
+                push_sub(cur, piece_end);
+                continue;
+            }
             pieces.push_back({a, n, w.capture ? d->WrittenSlot(a, n) : 0, (const u8*)w.data + (a - w.addr), &w, w.capture});
             if (w.capture && n == 0x1000) {
                 auto& b = d->written_blocks[a >> 20];
@@ -449,7 +488,6 @@ void Renderer::Write(std::span<WriteRange> ranges) {
         }
     }
     // The hashes (0: the frame in flight writes there) on every recording thread, unless this one is recording.
-    const auto& inflight = d->flight.back_ranges;
     const auto changed_blocks = [](u32 mask, auto fn) {
         while (mask) {
             const u32 b = std::countr_zero(mask), n = std::countr_one(mask >> b);
@@ -468,7 +506,7 @@ void Renderer::Write(std::span<WriteRange> ranges) {
             auto batch = std::span(pieces).subspan(k, std::min<size_t>(32, pieces.size() - k));
             u32 batch_used = 0;
             for (Piece& q : batch) {
-                if (Impl::OverlapsRanges(inflight, q.a, q.a + q.n)) q.h = 0;
+                if (!q.p) q.h = 0;
                 else if (!q.capture) q.h = Impl::PieceHash(q.p, q.n);
                 else {
                     q.previous = q.h;
@@ -578,7 +616,7 @@ void Renderer::Write(std::span<WriteRange> ranges) {
             }
             // Part of a page changed: so did the page for Version (its whole piece is staged again at its next offer).
             if (q.n != 0x1000) {
-                if (u64& page = d->written[q.a >> 12]) page ^= 2;
+                if (u64& page = d->written[q.a >> 12]) page += 2;
                 d->InvalidateBlocks(q.a);
             }
         } else if (!q.h && Impl::boom_on) {  // skipped: the frame in flight writes there

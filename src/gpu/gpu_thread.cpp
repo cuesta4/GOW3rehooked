@@ -127,8 +127,8 @@ void Fence(u64 address, u32 data_sel, u32 int_sel, u64 data) {
     Common::NotifyGpuWrite();
 }
 
-bool Test(const u32* p) {
-    const u32 value = Load(u64(p[1] & ~3u) | u64(p[2]) << 32) & p[4], ref = p[3];
+bool TestVal(const u32* p, u32 raw) {
+    const u32 value = raw & p[4], ref = p[3];
     switch (p[0] & 7) {
     case 1: return value < ref;
     case 2: return value <= ref;
@@ -167,21 +167,28 @@ bool Execute(u32 header, const u32* p, u32 payload) {
         break;
     case WaitRegMem:
         if (p[0] >> 4 & 1) {
-            const auto t_wait = DiagNow();
-            bool waited = false;
-            // Labels written by guest threads (flip handlers) land within a vblank: a short yield spin catches the quick
-            // ones, then high-resolution timer sleeps (no 1 ms OS granularity) instead of burning a core until the vblank.
-            for (auto start = std::chrono::steady_clock::now(); !Test(p);) {
-                waited = true;
-                if (auto* r = live.load(std::memory_order_acquire)) r->Retired();
-                std::chrono::steady_clock::now() - start < std::chrono::microseconds(200)
-                    ? std::this_thread::yield()
-                    : void(Common::AccurateSleep(std::chrono::microseconds(100), nullptr, false, false));
-            }
-            if (waited) GOW3_DIAG {
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait).count();
-                temp_waits.n++, temp_waits.ms += ms;
-                temp_waits.addr = u64(p[1] & ~3u) | u64(p[2]) << 32, temp_waits.ref = p[3], temp_waits.fn = p[0] & 7;
+            const u64 addr = u64(p[1] & ~3u) | u64(p[2]) << 32;
+            u32 cur = Load(addr);
+            if (!TestVal(p, cur)) {
+                const auto t_wait = DiagNow();
+                auto* const r = live.load(std::memory_order_acquire);
+                // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem; short wait keeps Retired()
+                // responsive while the frame in flight is still busy on the GPU.
+                do {
+                    const bool busy = r && !r->Retired();
+                    const u32 timeout_ms = busy ? 1u : 2u;
+#ifdef _WIN32
+                    WaitOnAddress(reinterpret_cast<void*>(addr), &cur, sizeof(cur), timeout_ms);
+#else
+                    Common::FutexWait(*reinterpret_cast<std::atomic<u32>*>(addr), cur, std::chrono::milliseconds(timeout_ms));
+#endif
+                    cur = Load(addr);
+                } while (!TestVal(p, cur));
+                GOW3_DIAG {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait).count();
+                    temp_waits.n++, temp_waits.ms += ms;
+                    temp_waits.addr = addr, temp_waits.ref = p[3], temp_waits.fn = p[0] & 7;
+                }
             }
         }
         break;
@@ -242,8 +249,8 @@ Gpu::Renderer* Renderer() {
 }
 
 // Guest memory a frame's GPU work reads that the CPU rewrites every frame, read at submit (Ghidra VAs, live = VA - 0x01000000
-// + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and the prepared CPU arenas,
-// deferred: staged after recording, only where the frame's work reads them (a third of the half, none of the 1 MB one).
+// + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and both half-arenas + the 1 MB
+// arena, deferred: staged after recording only where the frame's work reads them.
 struct FrameMemory {
     std::vector<GuestMemory::Range> offer, regions, deferred, guard_arenas, resting_arenas, other_half_arenas;
     u64 rays = 0;  // fxGodRays' occlusion query blocks (2 frame sets of 32 lights, 128 B each), read two frames later
@@ -273,11 +280,9 @@ FrameMemory CaptureFrameMemory() {
         const u64 lo = ring[3 + s * 2], hi = ring[4 + s * 2], cursor = ring[13];
         f.offer.push_back({lo, cursor >= lo && cursor < hi ? std::min(hi, cursor + 0x10000) : hi});
     }
-    // Only the prepared half and the 1 MB arena, deferred (offered when their pages do not fit Submit's 17 MB). The other
-    // half and spares retain their snapshots: no draw of the next submit reads what this one did not.
-    // All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
+    // Both half-arenas and the 1 MB arena, deferred (offered when their pages do not fit Submit's 33 MB). Only the spares
+    // retain resting snapshots. All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
     const u64* arenas = reinterpret_cast<const u64*>(delta + kArenaPtrs);
-    const u32 arena_index = *reinterpret_cast<const u32*>(delta + kArenaPtrs - 4) & 1;
     const u64 descs[]{arenas[0], arenas[1], arenas[2], resting[0], resting[1]};
     for (u64 i = 0, deferred = 0; i < 5; ++i) {
         const auto* desc = reinterpret_cast<const u8*>(descs[i]);
@@ -286,18 +291,15 @@ FrameMemory CaptureFrameMemory() {
         const u64 base = *reinterpret_cast<const u64*>(desc + 8), end = *reinterpret_cast<const u64*>(desc + 16);
         if (!base || end <= base || end - base > (64u << 20)) continue;
         f.regions.push_back({base, end});
-        if (i != arena_index && i != 2) {
-            if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
-                if (i == (1u - arena_index)) f.other_half_arenas.push_back({base, end});
-                else if (i >= 3) f.resting_arenas.push_back({base, end});
-            }
+        if (i >= 3) {
+            if (LiveBoom::Wanted(LiveBoom::kEnabled)) f.resting_arenas.push_back({base, end});
             continue;
         }
         if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
             if (used > 0) f.guard_arenas.push_back({base, base + std::min<u64>(used, cap)});
             if (base + cap < end) f.guard_arenas.push_back({base + cap, end});
         }
-        if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (17u << 20) && GuestMemory::Readable(lo, hi - lo)) {
+        if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (33u << 20) && GuestMemory::Readable(lo, hi - lo)) {
             f.deferred.push_back({base, end}), deferred += hi - lo;
         } else {
             f.offer.push_back({base, base + std::min(used, cap)});
@@ -320,6 +322,7 @@ void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buf
         if (const u32 delay = LiveBoom::gpu_delay_us.load(std::memory_order_relaxed); delay > 0)
             Common::AccurateSleep(std::chrono::microseconds(std::min(delay, 50000u)), nullptr, false, false);
     }
+    if (!replay) r.Retired();
     const u32 faults = GuestMemory::BeginFrame(r, mem.offer);
     const auto temp_t1 = DiagNow();
     // The chain is the submitted command buffers: 011A2AA0 submits the segments in chain order, and the game's commands
@@ -558,6 +561,15 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
           if (S4::enabled) S4::Arm();
       }); }
     queue_cv.notify_one();
+}
+
+void NotifyWaitRegMem(u64 address) {
+    if (!address) return;
+#ifdef _WIN32
+    WakeByAddressAll(reinterpret_cast<void*>(address));
+#else
+    Common::FutexWakeAll(reinterpret_cast<std::atomic<u32>*>(address));
+#endif
 }
 
 void AwaitCopies() {

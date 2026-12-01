@@ -9,6 +9,7 @@
 
 #include <condition_variable>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <queue>
 
@@ -103,6 +104,11 @@ private:
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
     void VblankThread(const std::stop_token& token);
 
+    struct CompleteGate {
+        std::mutex m;
+        bool alive = true;
+    };
+    std::shared_ptr<CompleteGate> complete_gate = std::make_shared<CompleteGate>();
     std::mutex mutex;
     VideoOutPort main_port{};
 #ifndef _WIN32
