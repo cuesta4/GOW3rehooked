@@ -426,29 +426,6 @@ u32 CopyFamily(std::span<const VkQueueFamilyProperties> fp) {
 
 bool SupportsBlendInterlock(VkPhysicalDevice pd) { return SupportsBlendInterlock(pd, DeviceExtensions(pd)); }
 bool SupportsMaintenance5(VkPhysicalDevice pd) { return SupportsMaintenance5(pd, DeviceExtensions(pd)); }
-bool IsCompactMemory(VkPhysicalDevice pd) {
-#ifndef GOW3_OFFLINE
-    if (apu_paths || Gow3::DebugFlag("GOW3_APU_PATHS")) return true;
-#else
-    if (apu_paths) return true;
-#endif
-    if (!pd) return false;
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(pd, &props);
-    VkPhysicalDeviceMemoryProperties mp{};
-    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-    const bool integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-    u64 total_heap = 0, vram = 0;
-    u32 local_type = ~0u;
-    for (u32 i = 0; i < mp.memoryHeapCount; ++i) total_heap += mp.memoryHeaps[i].size;
-    for (u32 i = 0; i < mp.memoryTypeCount; ++i)
-        if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-            local_type = i;
-            break;
-        }
-    vram = local_type != ~0u ? mp.memoryHeaps[mp.memoryTypes[local_type].heapIndex].size : 0;
-    return integrated ? total_heap <= (8ull << 30) : vram <= (4ull << 30);
-}
 
 std::string MissingExtensions(VkPhysicalDevice pd) {
     const auto available = DeviceExtensions(pd);
@@ -667,10 +644,13 @@ void Renderer::Impl::LoadDeviceFunctions() {
                       Type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != ~0u;
     direct_tables = uma_single_heap;
     use_stage_dev = !integrated;  // a VRAM twin of the staging chunks would be a second copy in the same RAM
+    u64 total_heap = 0;
+    for (u32 i = 0; i < mem.memoryHeapCount; ++i) total_heap += mem.memoryHeaps[i].size;
     const u32 local_type = Type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     const u32 vram_heap = local_type != ~0u ? mem.memoryTypes[local_type].heapIndex : 0;
     if (has_budget) budget_heaps = integrated ? (1u << mem.memoryHeapCount) - 1 : 1u << vram_heap;
-    compact_memory = IsCompactMemory(pd);
+    // An 8 GB APU reports ~6.8 GiB of heaps (carve-out + shared); 16 GB ones ~10 GiB.
+    compact_memory = apu_paths || (integrated ? total_heap <= (8ull << 30) : mem.memoryHeaps[vram_heap].size <= (4ull << 30));
     if (compact_memory) {
         chunk_size = chunk_used = 64ull << 20;
         image_block_size = 64ull << 20;
