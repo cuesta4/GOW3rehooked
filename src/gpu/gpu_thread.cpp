@@ -59,6 +59,8 @@ std::atomic<u64> copied{0};  // the last submit whose memory the renderer has st
 std::atomic<bool> gpu_stopped{false};
 u64 resting[4]{};            // SetSpareArenas (game main thread, like Submit and AwaitCopies)
 std::atomic<bool> cinematic_active{false};
+std::atomic<bool> retire_pending{false};
+std::atomic<u64> wait_reg_mem_addr{0};
 
 // The renderer, created on the GPU thread at the first submit after the window's device exists. GOW3_NULL_GPU=1 keeps
 // the GPU null (fences only). Never destroyed: process exit tears the device down.
@@ -172,11 +174,16 @@ bool Execute(u32 header, const u32* p, u32 payload) {
             if (!TestVal(p, cur)) {
                 const auto t_wait = DiagNow();
                 auto* const r = live.load(std::memory_order_acquire);
-                // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem; short wait keeps Retired()
-                // responsive while the frame in flight is still busy on the GPU.
+                wait_reg_mem_addr.store(addr, std::memory_order_release);
+                // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem, and frame fences via
+                // the timeline waiter; short fallback timeout handles sub-ns races or devices without timeline semaphores.
                 do {
+                    retire_pending.store(false, std::memory_order_release);
                     const bool busy = r && !r->Retired();
-                    const u32 timeout_ms = busy ? 1u : 2u;
+                    cur = Load(addr);
+                    if (TestVal(p, cur)) break;
+                    if (retire_pending.exchange(false, std::memory_order_acq_rel)) continue;
+                    const u32 timeout_ms = busy ? 1u : 2u;  // bounds a wait on a label nothing notifies (written by the CPU)
 #ifdef _WIN32
                     WaitOnAddress(reinterpret_cast<void*>(addr), &cur, sizeof(cur), timeout_ms);
 #else
@@ -184,6 +191,7 @@ bool Execute(u32 header, const u32* p, u32 payload) {
 #endif
                     cur = Load(addr);
                 } while (!TestVal(p, cur));
+                wait_reg_mem_addr.store(0, std::memory_order_release);
                 GOW3_DIAG {
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait).count();
                     temp_waits.n++, temp_waits.ms += ms;
@@ -244,6 +252,14 @@ Gpu::Renderer* Renderer() {
             if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::NoteGpuRead(lo, hi);
         });
     r->SetReadback(GuestMemory::Store);
+    r->SetFenceReady([] {
+        {
+            std::scoped_lock lk(queue_mutex);
+            retire_pending.store(true, std::memory_order_relaxed);
+        }
+        queue_cv.notify_one();
+        if (const u64 addr = wait_reg_mem_addr.load(std::memory_order_acquire)) NotifyWaitRegMem(addr);
+    });
     live.store(r.get(), std::memory_order_release);
     return r.release();
 }
@@ -407,15 +423,17 @@ void Run(const std::stop_token& token) {
     bool in_flight = false;  // the GPU may still run the last frame submitted
     for (;;) {
         std::function<void()> submit;
+        bool do_retire = false;
         const auto t_wait = DiagNow();
         {
             std::unique_lock lock(queue_mutex);
-            const auto ready = [] { return !submits.empty(); };
-            // Between submits, the frame in flight retires as soon as the GPU is done with it (looked at every millisecond):
-            // the game reads its luminance back for the exposure, which pulses when it arrives a frame late.
-            while (in_flight && !queue_cv.wait_for(lock, token, std::chrono::milliseconds(1), ready) && !token.stop_requested()) {
+            const auto ready = [] { return !submits.empty() || retire_pending.load(std::memory_order_acquire); };
+            auto* const cur_r = live.load(std::memory_order_acquire);
+            // Event-driven via the Vulkan timeline waiter when supported; 1 ms poll fallback otherwise.
+            while (in_flight && cur_r && !cur_r->HasTimelineWaiter() &&
+                   !queue_cv.wait_for(lock, token, std::chrono::milliseconds(1), ready) && !token.stop_requested()) {
                 lock.unlock();
-                in_flight = !live.load(std::memory_order_acquire)->Retired();
+                in_flight = !cur_r->Retired();
                 lock.lock();
             }
             if (!queue_cv.wait(lock, token, ready)) {
@@ -424,10 +442,19 @@ void Run(const std::stop_token& token) {
                 LiveBoom::Shutdown();
                 return;
             }
-            submit = std::move(submits.front());
-            submits.pop_front();
+            if (!submits.empty()) {
+                submit = std::move(submits.front());
+                submits.pop_front();
+                retire_pending.store(false, std::memory_order_relaxed);
+            } else {
+                do_retire = retire_pending.exchange(false, std::memory_order_acq_rel);
+            }
         }
         GOW3_DIAG temp_t.idle += DiagMs(t_wait, std::chrono::steady_clock::now());
+        if (do_retire) {
+            if (auto* const r = live.load(std::memory_order_acquire)) in_flight = !r->Retired();
+            continue;
+        }
         submit();
         in_flight = live.load(std::memory_order_acquire) != nullptr;
         LogTempStats();
