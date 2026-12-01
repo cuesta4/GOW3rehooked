@@ -57,7 +57,7 @@ std::jthread gpu_thread;
 std::atomic<u64> submitted{0};
 std::atomic<u64> copied{0};  // the last submit whose memory the renderer has staged (BeginFrame)
 std::atomic<bool> gpu_stopped{false};
-u64 resting[2];              // SetSpareArenas (game main thread, like Submit and AwaitCopies)
+u64 resting[4]{};            // SetSpareArenas (game main thread, like Submit and AwaitCopies)
 std::atomic<bool> cinematic_active{false};
 std::atomic<bool> retire_pending{false};
 std::atomic<u64> wait_reg_mem_addr{0};
@@ -329,8 +329,8 @@ FrameMemory CaptureFrameMemory() {
     // Both half-arenas and the 1 MB arena, deferred (offered when their pages do not fit Submit's 33 MB). Only the spares
     // retain resting snapshots. All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
     const u64* arenas = reinterpret_cast<const u64*>(delta + kArenaPtrs);
-    const u64 descs[]{arenas[0], arenas[1], arenas[2], resting[0], resting[1]};
-    for (u64 i = 0, deferred = 0; i < 5; ++i) {
+    const u64 descs[]{arenas[0], arenas[1], arenas[2], resting[0], resting[1], resting[2], resting[3]};
+    for (u64 i = 0, deferred = 0; i < 7; ++i) {
         const auto* desc = reinterpret_cast<const u8*>(descs[i]);
         if (!desc || !GuestMemory::Readable(descs[i], 24)) continue;
         const u32 used = *reinterpret_cast<const u32*>(desc), cap = *reinterpret_cast<const u32*>(desc + 4);
@@ -503,7 +503,9 @@ void Start() {
     if (S4::enabled) S4::Start();
 }
 
-void SetSpareArenas(u64 half, u64 small) { resting[0] = half, resting[1] = small; }
+void SetSpareArenas(u64 half0, u64 small0, u64 half1, u64 small1) {
+    resting[0] = half0, resting[1] = small0, resting[2] = half1, resting[3] = small1;
+}
 
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     CpuProbe::Register(0);
@@ -640,8 +642,8 @@ void NotifyWaitRegMem(u64 address) {
 }
 
 void AwaitCopies() {
-    // Without spares the reset takes the last submit's arenas; with them, those of the submit before it.
-    const u64 s = submitted.load(std::memory_order_acquire), lag = resting[0] != 0;
+    // Without spares the reset takes the last submit's arenas; with 1–2 resting spare pairs, 1–2 submits earlier.
+    const u64 s = submitted.load(std::memory_order_acquire), lag = u64(resting[0] != 0) + u64(resting[2] != 0);
     if (s <= lag) return;
     const u64 n = s - lag;
     if (copied.load(std::memory_order_acquire) >= n) return;

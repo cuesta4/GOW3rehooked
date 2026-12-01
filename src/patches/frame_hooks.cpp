@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
 #include "debug/live_boom.h"
+#include "gpu/device.h"
 #include "gpu/gpu_thread.h"
 #include "main/host.h"
 #include "orbis/core/memory.h"
@@ -60,24 +61,35 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
 // rides through the slots: the slot being reset takes the spare and its arena rests one pass, so a submit's arenas outlive the
 // next pass start and its copy runs beside that pass (GpuThread::AwaitCopies runs right before reset, allowing early frame work
 // before 011F0F00 to overlap the copy, and waits for the submit before).
-u64 spare_arenas[2];  // descriptors resting this pass: the half, the 1 MB arena (game main thread)
-bool MapSpareArenas() {
-    constexpr u64 kHalf = 0xf80000, kSmall = 0x100000, kDescs = 0x10000, kSize = kDescs + kHalf + kSmall;  // sizes as 011F0DF0
-    // A System mapping: guest memory inside the renderer's mirror (below 32 GB) outside the game's flexible and direct budgets.
-    void* block = nullptr;
-    if (Core::Memory::Instance()->MapMemory(&block, 0, kSize, Core::MemoryProt::CpuReadWrite | Core::MemoryProt::GpuReadWrite,
-                                            Core::MemoryMapFlags::NoFlags, Core::VMAType::System, "gow3 spare arenas") ||
-        reinterpret_cast<u64>(block) + kSize > (32ull << 30))
-        return Log("Frame arenas: no guest memory for the spares; each pass waits for the last submit's copy"), false;
-    const u64 b = reinterpret_cast<u64>(block);
+u64 spare_arenas[2][2]{};  // FIFO of resting pairs: {half, 1 MB arena} (game main thread)
+u32 MapSpareArenas() {
+    constexpr u64 kHalf = 0xf80000, kSmall = 0x100000, kDescs = 0x10000;  // sizes as 011F0DF0
+    const auto pd = Vulkan::Get().physical;
+    const u32 want = (pd && Gpu::IsCompactMemory(pd)) ? 1u : 2u;
     const auto init = Guest<void(PS4_SYSV_ABI*)(u64, u64, u32)>(0x1aab70);
-    init(b, b + kDescs, kHalf), init(b + 0x80, b + kDescs + kHalf, kSmall);
-    spare_arenas[0] = b, spare_arenas[1] = b + 0x80;
-    Log(std::format("Frame arenas: spares at {:#x}; the frame loop no longer waits for the last submit's copy", b));
-    return true;
+    for (u32 n = want; n >= 1; --n) {
+        const u64 kSize = kDescs + n * (kHalf + kSmall);
+        void* block = nullptr;
+        if (Core::Memory::Instance()->MapMemory(&block, 0, kSize, Core::MemoryProt::CpuReadWrite | Core::MemoryProt::GpuReadWrite,
+                                                Core::MemoryMapFlags::NoFlags, Core::VMAType::System, "gow3 spare arenas") == 0) {
+            const u64 b = reinterpret_cast<u64>(block);
+            if (b + kSize <= (32ull << 30)) {
+                for (u32 k = 0; k < n; ++k) {
+                    const u64 d = b + k * 0x100ull, mem = b + kDescs + k * (kHalf + kSmall);
+                    init(d, mem, kHalf), init(d + 0x80, mem + kHalf, kSmall);
+                    spare_arenas[k][0] = d, spare_arenas[k][1] = d + 0x80;
+                }
+                Log(std::format("Frame arenas: {} spare pair(s) at {:#x}; the frame loop no longer waits for the last submit's copy", n, b));
+                return n;
+            }
+            Core::Memory::Instance()->UnmapMemory(b, kSize);
+        }
+    }
+    Log("Frame arenas: no guest memory for the spares; each pass waits for the last submit's copy");
+    return 0;
 }
 void PS4_SYSV_ABI FlipArenas() {
-    static const bool spares = MapSpareArenas();
+    static const u32 spares = MapSpareArenas();
     auto& index = *Guest<s32*>(0x1a7805c);
     auto* const table = Guest<u64*>(0x1a78060);  // the halves, then the 1 MB arena
     auto* const stats = Guest<s32*>(0x1a78078);  // used and peak of the half and the small arena reset; 011F0FD0's overflow, peak
@@ -90,9 +102,15 @@ void PS4_SYSV_ABI FlipArenas() {
     stats[0] = used(table[index]), stats[1] = std::max(stats[1], stats[0]);
     stats[2] = used(table[2]), stats[3] = std::max(stats[3], stats[2]);
     stats[5] = std::max(stats[5], stats[4]), stats[4] = 0;
-    if (spares) {
-        std::swap(table[index], spare_arenas[0]), std::swap(table[2], spare_arenas[1]);
-        GpuThread::SetSpareArenas(spare_arenas[0], spare_arenas[1]);
+    if (spares == 1) {
+        std::swap(table[index], spare_arenas[0][0]), std::swap(table[2], spare_arenas[0][1]);
+        GpuThread::SetSpareArenas(spare_arenas[0][0], spare_arenas[0][1]);
+    } else if (spares == 2) {
+        const u64 old_h = table[index], old_s = table[2];
+        table[index] = spare_arenas[0][0], table[2] = spare_arenas[0][1];
+        spare_arenas[0][0] = spare_arenas[1][0], spare_arenas[0][1] = spare_arenas[1][1];
+        spare_arenas[1][0] = old_h, spare_arenas[1][1] = old_s;
+        GpuThread::SetSpareArenas(spare_arenas[0][0], spare_arenas[0][1], spare_arenas[1][0], spare_arenas[1][1]);
     }
     GpuThread::AwaitCopies();
     if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeforeArenaReset(table[index], table[2]);
