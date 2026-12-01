@@ -226,8 +226,8 @@ bool Renderer::Impl::SetupTables() {
     if (boom_on) boom_buf = MakeBuffer(2ull * kBoomDraws * kBoomRec, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     // TRANSFER_SRC on direct_tables keeps MakeBuffer on write-combined memory (avoids GPU snooping of host cache).
     const VkBufferUsageFlags table_usage =
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-        (direct_tables ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+        (direct_tables ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     for (Buffer* t : {&tables, &flight.tables})  // a table window starting at the last offset stays inside
         *t = MakeBuffer(table_bytes + kTableRange, table_usage, direct_tables, "?", true);
     if ((!direct_tables && (!tables_host.buf || !flight.tables_host.buf)) || !tables.buf || !flight.tables.buf || (boom_on && !boom_buf.buf))
