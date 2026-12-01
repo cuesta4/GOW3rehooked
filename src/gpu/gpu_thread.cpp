@@ -265,8 +265,8 @@ Gpu::Renderer* Renderer() {
 }
 
 // Guest memory a frame's GPU work reads that the CPU rewrites every frame, read at submit (Ghidra VAs, live = VA - 0x01000000
-// + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and the prepared CPU arenas,
-// deferred: staged after recording, only where the frame's work reads them (a third of the half, none of the 1 MB one).
+// + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and both half-arenas + the 1 MB
+// arena, deferred: staged after recording only where the frame's work reads them.
 struct FrameMemory {
     std::vector<GuestMemory::Range> offer, regions, deferred, guard_arenas, resting_arenas, other_half_arenas;
     u64 rays = 0;  // fxGodRays' occlusion query blocks (2 frame sets of 32 lights, 128 B each), read two frames later
@@ -296,11 +296,9 @@ FrameMemory CaptureFrameMemory() {
         const u64 lo = ring[3 + s * 2], hi = ring[4 + s * 2], cursor = ring[13];
         f.offer.push_back({lo, cursor >= lo && cursor < hi ? std::min(hi, cursor + 0x10000) : hi});
     }
-    // Only the prepared half and the 1 MB arena, deferred (offered when their pages do not fit Submit's 17 MB). The other
-    // half and spares retain their snapshots: no draw of the next submit reads what this one did not.
-    // All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
+    // Both half-arenas and the 1 MB arena, deferred (offered when their pages do not fit Submit's 33 MB). Only the spares
+    // retain resting snapshots. All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
     const u64* arenas = reinterpret_cast<const u64*>(delta + kArenaPtrs);
-    const u32 arena_index = *reinterpret_cast<const u32*>(delta + kArenaPtrs - 4) & 1;
     const u64 descs[]{arenas[0], arenas[1], arenas[2], resting[0], resting[1], resting[2], resting[3]};
     for (u64 i = 0, deferred = 0; i < 7; ++i) {
         const auto* desc = reinterpret_cast<const u8*>(descs[i]);
@@ -309,18 +307,15 @@ FrameMemory CaptureFrameMemory() {
         const u64 base = *reinterpret_cast<const u64*>(desc + 8), end = *reinterpret_cast<const u64*>(desc + 16);
         if (!base || end <= base || end - base > (64u << 20)) continue;
         f.regions.push_back({base, end});
-        if (i != arena_index && i != 2) {
-            if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
-                if (i == (1u - arena_index)) f.other_half_arenas.push_back({base, end});
-                else if (i >= 3) f.resting_arenas.push_back({base, end});
-            }
+        if (i >= 3) {
+            if (LiveBoom::Wanted(LiveBoom::kEnabled)) f.resting_arenas.push_back({base, end});
             continue;
         }
         if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
             if (used > 0) f.guard_arenas.push_back({base, base + std::min<u64>(used, cap)});
             if (base + cap < end) f.guard_arenas.push_back({base + cap, end});
         }
-        if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (17u << 20) && GuestMemory::Readable(lo, hi - lo)) {
+        if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (33u << 20) && GuestMemory::Readable(lo, hi - lo)) {
             f.deferred.push_back({base, end}), deferred += hi - lo;
         } else {
             f.offer.push_back({base, base + std::min(used, cap)});
