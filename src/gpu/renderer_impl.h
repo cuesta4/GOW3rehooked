@@ -667,7 +667,8 @@ struct Renderer::Impl {
         bool guest_synced = false;  // guest RAM and WrittenSlot already match mirror (RecordReadback skips it)
     };
     std::vector<GpuWrite> gpu_writes;  // this frame
-    u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0;
+    u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0, last_writes_lo = ~0ull, last_writes_hi = 0;
+    bool gpu_lazy = false;
     std::vector<GpuWrite> last_writes;  // the last frame's: textures over them in another image are uploaded again
     std::vector<GpuWrite> lazy_writes;  // earlier frames' lazy ones not written back yet (one per image and range)
     std::vector<std::pair<GpuWrite, bool>> prologue_lazy;  // those the frame's prologue writes back before its uploads (Check; `learn`)
@@ -683,16 +684,20 @@ struct Renderer::Impl {
     static inline thread_local size_t horizon = ~size_t(0);
     static inline thread_local std::vector<GpuWrite> own_writes;
     static inline thread_local u64 own_writes_lo = ~0ull, own_writes_hi = 0;
+    static inline thread_local bool own_lazy = false;
     void PushGpuWrite(const GpuWrite& w) {
         gpu_writes.push_back(w);
         gpu_writes_lo = std::min(gpu_writes_lo, w.lo), gpu_writes_hi = std::max(gpu_writes_hi, w.hi);
+        gpu_lazy |= w.lazy;
     }
     void PushWrite(const GpuWrite& w) {
-        if (in_worker) own_writes.push_back(w), own_writes_lo = std::min(own_writes_lo, w.lo), own_writes_hi = std::max(own_writes_hi, w.hi);
-        else PushGpuWrite(w);
+        if (in_worker)
+            own_writes.push_back(w), own_writes_lo = std::min(own_writes_lo, w.lo), own_writes_hi = std::max(own_writes_hi, w.hi), own_lazy |= w.lazy;
+        else
+            PushGpuWrite(w);
     }
-    void ClearOwnWrites() { own_writes.clear(), own_writes_lo = ~0ull, own_writes_hi = 0; }
-    void ClearGpuWrites() { gpu_writes.clear(), gpu_writes_lo = ~0ull, gpu_writes_hi = 0; }
+    void ClearOwnWrites() { own_writes.clear(), own_writes_lo = ~0ull, own_writes_hi = 0, own_lazy = false; }
+    void ClearGpuWrites() { gpu_writes.clear(), gpu_writes_lo = ~0ull, gpu_writes_hi = 0, gpu_lazy = false; }
     static inline thread_local std::unordered_map<const GuestTex*, u64>* synced_here = nullptr;
     static inline thread_local std::vector<std::pair<GuestTex*, u32>> stores;  // storage images (and level) of the current dispatch or draw
     // Consecutive dispatches share one barrier and write-back: the storage images of those recorded since the last one, not
@@ -726,6 +731,12 @@ struct Renderer::Impl {
             FlushStores();
         if (dispatching && !storage) reads.push_back(&g);
     }
+    void FlushPendingRange(u64 lo, u64 hi) {
+        if (disp_pending && std::any_of(pend_stores.begin(), pend_stores.end(), [&](auto& s) {
+                return s.first->base < hi && lo < s.first->base + s.first->size;
+            }))
+            FlushStores();
+    }
     static inline const bool temp_copylog = DebugDeep("GOW3_TEMP_COPYLOG");
     static std::string TempWriter(const GpuWrite& w, const GuestTex& g);
     static void TempCopy(const char* what, const GuestTex& g, const std::string& why = {});
@@ -740,6 +751,7 @@ struct Renderer::Impl {
     bool Store(VkCommandBuffer c, GuestTex& g, u32 m);
     void ImageToMirror(VkCommandBuffer c, VkImage img, VkBufferImageCopy bc, u64 to, u64 row, u64 pitch, u32 slices);
     void Materialize(VkCommandBuffer c, const GpuWrite& w, bool learn);
+    void MaterializeBufferRange(u64 lo, u64 hi);
     void WriteBack();
 
     // ---- Per-thread lookup memo (textures.cpp, shader_runtime.cpp) ----
@@ -864,6 +876,10 @@ struct Renderer::Impl {
     };
     static thread_local Prepared prep;  // Shader's, reused (its vectors keep their capacity)
     static inline thread_local std::vector<u32> vs_table, ps_table, cs_table;  // Draw/Dispatch tables, reused
+    struct ConstPatch { u32 table_off; u64 addr, size; };
+    static inline thread_local std::vector<ConstPatch> vs_const_patches, ps_const_patches, cs_const_patches;
+    static inline thread_local std::vector<ConstPatch>* const_patches = nullptr;
+    void ApplyConstPatches(std::span<const ConstPatch> a, u64 a_off, std::span<const ConstPatch> b = {}, u64 b_off = 0);
     static constexpr u32 kInputs = 512;
     static inline thread_local u32 inputs[kInputs];                  // Shader's: what makes its variant and slot elements
     static inline thread_local std::vector<MemoTex> slot_used;       // Shader's: each slot's, for Recent
