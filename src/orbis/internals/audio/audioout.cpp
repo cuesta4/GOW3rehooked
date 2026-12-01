@@ -30,6 +30,34 @@ std::mutex port_allocation_mutex;
 
 static std::unique_ptr<AudioOutBackend> audio;
 static std::atomic<int> lazy_init{0};
+// Protected by port_allocation_mutex together with playback port creation and removal.
+static bool mute_in_background, window_focused = true, output_muted;
+
+static void UpdateBackgroundMute() {
+    const bool muted = mute_in_background && !window_focused;
+    if (muted == output_muted) return;
+    output_muted = muted;
+    for (const auto& port : port_table) {
+        if (port) port->impl->SetMuted(muted);
+    }
+}
+
+bool MuteInBackground() {
+    std::scoped_lock lock{port_allocation_mutex};
+    return mute_in_background;
+}
+
+void SetMuteInBackground(bool enabled) {
+    std::scoped_lock lock{port_allocation_mutex};
+    mute_in_background = enabled;
+    UpdateBackgroundMute();
+}
+
+void SetWindowFocused(bool focused) {
+    std::scoped_lock lock{port_allocation_mutex};
+    window_focused = focused;
+    UpdateBackgroundMute();
+}
 
 // Port allocation ranges
 constexpr struct PortRange {
@@ -394,6 +422,7 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
 
         // Set initial volume
         ApplyVolume(*port);
+        if (output_muted) port->impl->SetMuted(true);
 
         // Start output thread - pass shared_ptr by value to keep port alive
         port->output_thread.Run([port](const std::stop_token& stop) { AudioOutputThread(port, stop); });

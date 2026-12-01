@@ -25,6 +25,7 @@
 #endif
 #include "orbis/common/elf_info.h"
 #include "orbis/core/emulator_settings.h"
+#include "orbis/internals/audio/audioout.h"
 #include "ui/imgui_core.h"
 #include "ui/trophies.h"
 #include "ui/translation.h"
@@ -296,6 +297,7 @@ void Open(const Config& config, bool splash) {
     if (config.keep_mouse_cursor_hidden && SDL_GetMouseFocus() == window) ImGui::Core::SetMouseCursorHidden(true);
     Presenter::Initialize(window, config);
     Splash::Show(!config.skip_intro, splash);
+    Libraries::AudioOut::SetWindowFocused(SDL_GetKeyboardFocus() == window);
 }
 
 namespace {
@@ -576,6 +578,10 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                 if (!event.key.repeat) step_key_down = LiveFrame::AdvanceManualFrame();
                 if (step_key_down) continue;
             }
+        }
+        if ((event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) &&
+            event.window.windowID == SDL_GetWindowID(window)) {
+            Libraries::AudioOut::SetWindowFocused(SDL_GetKeyboardFocus() == window);
         }
         const bool captured = ImGui::Core::ProcessEvent(event);
         if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
