@@ -10,6 +10,7 @@
 #include "ui/controls_ui.h"
 #include "ui/game_language.h"
 #include "ui/translation.h"
+#include "ui/trophies_ui.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@ namespace TitleMenu {
 constexpr u32 kQuitTarget = 0xffffff00, kBackTarget = 0xfffffe00, kPageNextTarget = 0xfffffd00, kOpenTabTarget = 0xfffffc00, kSettingTarget = 0xfffe0000,
               kMoveTarget = 0xfffd0000, kFirstItemTarget = 0xfffffb00, kBeforeNewGameTarget = 0xfffffa00, kContinueTarget = 0xfffff900,
               kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700, kRestartClosedTarget = 0xfffff600;
+constexpr u32 kOpenTrophiesTarget = 0xfffff400;
 constexpr u32 kMainShellSize = 0xc1e0, kRows = 10, kRowSize = 192, kLabelSize = 96;
 constexpr u32 kResidentSize = 0x132fe, kBrightnessState = 0x193c;
 constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLoadState = 0x148, kTreasuresState = 0x1c8;
@@ -40,6 +42,7 @@ constexpr u32 kMainItemSize = 0x34, kRehookedState = kMainShellSize - 4,
 constexpr u32 kQuitConfirmState = kFirstRow + 0x44 * kRows + 8, kQuitConfirmSize = 0x38, kTitleQuitMode = 5;
 // Leaving Rehooked with changes that restart the game asks first, with the same dialog in the same mode: its enter opens it.
 constexpr u32 kRestartConfirmState = kQuitConfirmState + kQuitConfirmSize, kRestartConfirmSize = 0x3c;
+constexpr u32 kTrophiesRow = kRestartConfirmState + kRestartConfirmSize;
 enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow, RehookedRow, QuitRow, kMainRows };
 constexpr const char* kMainLabels[kMainRows] = {
     "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "[msg_A[4012]]",
@@ -64,7 +67,7 @@ InitFn original_init;
 GotoFn original_goto;
 std::vector<u8> patched;
 std::vector<u8> patched_options;
-u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{};
+u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}, trophies_label_at{};
 u32 vibration_label_at{}, vibration_frame_at{}, vibration_refresh_state{};
 constexpr u32 kResidentCodeBase = 0x1de4, kDialogTextAt = kResidentCodeBase + 0x93a7; // FailSafeDisplay's push.str
 constexpr u16 kDialogMessage = 0xe14d; // [msg[FailSafeDisplay:failSafeMsgNum]]
@@ -291,6 +294,7 @@ bool RefreshLanguage() {
     if (!patched.empty()) {
         WriteMainRows(continue_available);
         WriteRows();
+        WriteText(patched.data() + trophies_label_at, kLabelSize, UI::Tr("Trophies"));
     }
     if (!patched_options.empty()) {
         WriteOptionsLabels(patched_options.data() + options_label_at);
@@ -343,7 +347,7 @@ std::vector<u8> Build(const u8* blob) {
                     std::array<u8, 3>{0x17, 0, kLoadClosedEnd - kLoadClosedJump - 3}.begin()))
         return {};
     // State offsets are relative to blob + 4. The last settings row has an extra handler.
-    constexpr u32 records_end = kRestartConfirmState + 4 + kRestartConfirmSize;
+    constexpr u32 records_end = kTrophiesRow + 4 + kMainItemSize;
     std::vector<u8> out(blob, blob + kMainShellSize);
     out.resize(records_end);
     const auto string = [&](const std::string& s) {
@@ -352,6 +356,9 @@ std::vector<u8> Build(const u8* blob) {
         return at;
     };
     const u32 empty = string(""), pause_cam = string("HUDPauseCam");
+    trophies_label_at = u32(out.size());
+    out.resize(out.size() + kLabelSize);
+    WriteText(out.data() + trophies_label_at, kLabelSize, UI::Tr("Trophies"));
     main_labels_at = u32(out.size());
     out.resize(out.size() + kMainRows * kLabelSize);
     main_clips_at = u32(out.size());
@@ -496,8 +503,6 @@ std::vector<u8> Build(const u8* blob) {
         if (i == kRows - 1) handler(entries, go(0x1ab, kPageNextTarget), {0xe9});
         record(kFirstRow + 0x44 * i, kSettingsState, entries);
     }
-    out.resize((out.size() + 3) & ~3);
-    *reinterpret_cast<u32*>(&out[8]) = u32(out.size());
     // Keep the native handlers and replace just the two edges of the original navigation cycle.
     for (const auto& [at, old, target] : {std::tuple{0xdee + 6, kTreasuresState, kBeforeNewGameTarget}, std::tuple{0xf81 + 6, kNewGameState, kRehookedState}}) {
         if (Be32(&out[code_base + at]) != u32(old)) return {};
@@ -522,6 +527,67 @@ std::vector<u8> Build(const u8* blob) {
             if (!use_list_group(at) || !replace(at + 8, {0x16, u8(name >> 8), u8(name)}, Code().Str(main_select(row))))
                 return {};
     }
+
+    // Treasures uses the same ten-row group so its original four rows can move down together.
+    constexpr u32 treasures_menu = 0x468, videos = 0x484, challenges_check = 0x690;
+    constexpr u32 treasures_group = 0x8bb0, treasures_enter = 0x1a2f, treasures_show = 0x1bbc;
+    constexpr u32 treasures_confirm = kTreasuresState + 4 + 0x2c, treasures_entry = treasures_menu + 4 + 0xc;
+    if (Be32(blob + treasures_confirm) != 0x03000f8c || Be32(blob + treasures_entry) != (0x01000000 | treasures_enter) ||
+        !replace(0x1bf9, {0x47, 0, 0, 4, 0x84}, Code().Goto(kTrophiesRow))) return {};
+    constexpr u32 treasure_clip_sites[]{0x1a83, 0x1aad, 0x1ace, 0x1af4, 0x1b28, 0x1b49, 0x1b7d, 0x1b9e,
+        0x1c21, 0x1c36, 0x1c90, 0x1ca5, 0x1d66, 0x1d7b, 0x1dbf, 0x1e25, 0x1e3a, 0x1ef5, 0x1f0a, 0x1f36,
+        0x1f4b, 0x1fa5, 0x1fc3, 0x20c9, 0x20e7};
+    u32 disabled[5]{};
+    for (u32 row = 1; row < std::size(disabled); ++row) disabled[row] = string(std::format("menuItem{}SelectD", row));
+    const auto replace_treasures_group = [&](u32 at) {
+        return replace(at, {0x16, u8(treasures_group >> 8), u8(treasures_group)}, Code().Str(kVideosGroup));
+    };
+    for (const u32 at : treasure_clip_sites) {
+        const auto* op = blob + code_base + at + 8;
+        const u32 literal = u32(op[1]) << 8 | op[2];
+        if (op[0] != 0x16 || literal >= kMainShellSize - code_base || !replace_treasures_group(at)) return {};
+        const auto* start = reinterpret_cast<const char*>(blob + code_base + literal);
+        const auto* end = static_cast<const char*>(std::memchr(start, 0, kMainShellSize - code_base - literal));
+        if (!end) return {};
+        const std::string_view name(start, end);
+        if (!name.starts_with("menuItem") || name.size() < 10 || name[8] < '0' || name[8] > '3') return {};
+        const u32 row = u32(name[8] - '0') + 1;
+        const auto suffix = name.substr(9);
+        const u32 ref = suffix == "Enable" ? enable[row] : suffix == "Select" ? select[row] : suffix == "SelectD" ? disabled[row] : 0;
+        if (!ref || !replace(at + 8, {0x16, op[1], op[2]}, Code().Str(ref))) return {};
+    }
+    if (!replace_treasures_group(0x1bea) || !replace_treasures_group(0x1c06) ||
+        !replace(0x1c50, {0x47, 0, 0, 6, 0x90}, Code().Goto(kTrophiesRow)) ||
+        !replace(0x1fe8, {0x47, 0, 0, 4, 0x84}, Code().Goto(kTrophiesRow)) ||
+        !replace(0x210c, {0x47, 0, 0, 4, 0x84}, Code().Goto(kTrophiesRow))) return {};
+
+    Code available;
+    constexpr const char* labels[]{"[msg_A[8016]]", "[msg_A[8017]]", "[msg_A[8019]]", "[msg_A[8018]]"};
+    for (u32 i = 0; i < std::size(labels); ++i) slot(available, string(labels[i]), i + 1);
+    clip(available, 8, enable[1], 1);
+    available.Call(here() + u32(available.bytes.size()), treasures_enter).End();
+    const u32 show_available = block(available);
+    Code enter;
+    for (u32 i = 0; i < kRows; ++i) slot(enter, i == 0 ? trophies_label_at - code_base : empty, i);
+    clip(enter, 8, enable[0], 1);
+    enter.Raw({0x04, 0x01, 0x17, 0x17, 0, 6}); // original Treasures availability flag
+    enter.Call(here() + u32(enter.bytes.size()), show_available).End();
+    enter.Call(here() + u32(enter.bytes.size()), treasures_show).End();
+    PutBe32(out.data() + treasures_entry, 0x01000000 | block(enter));
+    PutBe32(out.data() + treasures_confirm, 0x03000000 | go(0x1ab, treasures_menu));
+
+    u32 trophy_enter, trophy_leave;
+    focus(select[0], trophy_enter, trophy_leave);
+    const auto move_from_trophies = [&](u32 target) {
+        return block(Code().Raw({0x04, 0x01, 0x17, 0x17, 0, 10}).Call(here() + 6, 0x1bb).Goto(target).End());
+    };
+    std::vector<u32> entries{0x01000000 | trophy_enter, 0x02000000 | trophy_leave};
+    handler(entries, move_from_trophies(challenges_check), up);
+    handler(entries, move_from_trophies(videos), down);
+    handler(entries, go(0x1ab, kOpenTrophiesTarget), {0xe9});
+    record(kTrophiesRow, treasures_menu, entries);
+    out.resize((out.size() + 3) & ~3u);
+    *reinterpret_cast<u32*>(&out[8]) = u32(out.size());
     return out;
 }
 
@@ -759,6 +825,10 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
     const auto* blob = *reinterpret_cast<const u8* const*>(script + 0x50);
     const bool title_script = blob && blob == patched.data();
     const bool options_script = blob && blob == patched_options.data();
+    if (title_script && state == kOpenTrophiesTarget) {
+        TrophiesUi::Open();
+        return;
+    }
     if (title_script) {
         if (state == kMainState || state == kLoadState)
             Libraries::SaveData::Dialog::RequestContinue(false);

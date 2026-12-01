@@ -262,6 +262,16 @@ inline void DrawHint(ImDrawList* list, float left, float y, float radius, PS4Sym
     if (label && *label) list->AddText(font, size, {left + w + size * 0.55f, y - size * 0.55f}, color, label);
 }
 
+inline bool DrawFooterHint(ImDrawList* list, float& right, float y, float radius, PS4Symbol symbol,
+                           const char* label, ImFont* font, float size, bool armed) {
+    const float left = right - HintWidth(symbol, radius, label, font, size);
+    DrawHint(list, left, y, radius, symbol, label, font, size);
+    const bool clicked = armed && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+                         ImGui::IsMouseHoveringRect({left, y - radius}, {right, y + radius}, false);
+    right = left - size * 0.95f;
+    return clicked;
+}
+
 inline ImU32 Fade(ImU32 color, float alpha) {
     return (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(static_cast<float>(color >> IM_COL32_A_SHIFT) * std::clamp(alpha, 0.0f, 1.0f)) << IM_COL32_A_SHIFT);
 }
