@@ -1353,6 +1353,8 @@ void Renderer::Impl::Retire() {
         for (u64 o = 0; o < c.size;) {
             const u64 n = std::min<u64>(0x1000 - ((c.srcOffset + o) & 0xFFF), c.size - o);
             WrittenSlot(c.srcOffset + o, n) = readback(c.srcOffset + o, p + o, n);
+            if (n != 0x1000 && (c.srcOffset + o) >> 12 < kPieces)
+                if (u64& page = written[(c.srcOffset + o) >> 12]) page += 2;
             InvalidateBlocks(c.srcOffset + o);
             o += n;
         }

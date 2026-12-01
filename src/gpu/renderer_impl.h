@@ -364,7 +364,7 @@ struct Renderer::Impl {
     u64& WrittenSlot(u64 a, u64 n) {
         static thread_local u64 beyond;
         if (n == 0x1000 && a >> 12 < kPieces) return written[a >> 12];
-        return a >> 12 < kPieces ? written_partial[a] : (beyond = 0);
+        return a >> 12 < kPieces ? written_partial[(a << 12) | n] : (beyond = 0);
     }
 
     // Guest bytes for the mirror, copied once into host-visible staging chunks (reused after the frame's fence).
