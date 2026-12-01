@@ -162,8 +162,7 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
     Prepared& p = prep;
     if (!identified && !Identify(stage, prog, user, cpu, rsrc1, rsrc2, rect, p)) return {};
     p.in.blend_interlock = blend;
-    const bool check_lazy = disp_pending || !lazy_writes.empty() || own_lazy || (horizon && gpu_lazy);
-    if (track || check_lazy) {  // live: the memory of every V# and mirror pointer load the program reads, plus pointers leading to them
+    if (track) {  // live: the memory of every V# and mirror pointer load the program reads, plus pointers leading to them
         for (const Gcn::Path& bp : *p.paths) {
             const u32* at = bp.reg + (bp.depth ? 2 : 4) <= 16 ? user + bp.reg : nullptr;
             for (u32 d = 0; d < bp.depth && at; ++d) {
@@ -171,18 +170,14 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                 if (!raw_ptr) { at = nullptr; break; }
                 const u64 ptr = raw_ptr + bp.offset[d];
                 const u32 n = d + 1 < bp.depth ? 8 : 16;
-                if (track) Track(ptr, ptr + n);
-                if (check_lazy) MaterializeBufferRange(ptr, ptr + n);
+                Track(ptr, ptr + n);
                 at = (const u32*)cpu(ptr, n);
             }
             if (!at) continue;
             const u64 base = (u64)(at[1] & 0xFFFF) << 32 | at[0];
             const u32 stride = at[1] >> 16 & 0x3FFF;
             const u64 size = std::min<u64>(stride ? (u64)stride * at[2] : at[2], 64ull << 20);
-            if (base && size) {
-                if (track) Track(base, base + size), NoteRead(base, base + size);
-                if (check_lazy) MaterializeBufferRange(base, base + size);
-            }
+            if (base && size) Track(base, base + size), NoteRead(base, base + size);
         }
         for (const Gcn::PtrRead& pr : *p.ptrs) {
             const u32* at = pr.path.reg + 2 <= 16 ? user + pr.path.reg : nullptr;
@@ -190,16 +185,12 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                 const u64 raw_ptr = (u64)(at[1] & 0xFFFF) << 32 | at[0];
                 if (!raw_ptr) { at = nullptr; break; }
                 const u64 ptr = raw_ptr + pr.path.offset[d];
-                if (track) Track(ptr, ptr + 8);
-                if (check_lazy) MaterializeBufferRange(ptr, ptr + 8);
+                Track(ptr, ptr + 8);
                 at = (const u32*)cpu(ptr, 8);
             }
             if (!at) continue;
             const u64 base = (u64)(at[1] & 0xFFFF) << 32 | at[0];
-            if (base && pr.hi > pr.lo) {
-                if (track) Track(base + pr.lo, base + pr.hi), NoteRead(base + pr.lo, base + pr.hi);
-                if (check_lazy) MaterializeBufferRange(base + pr.lo, base + pr.hi);
-            }
+            if (base && pr.hi > pr.lo) Track(base + pr.lo, base + pr.hi), NoteRead(base + pr.lo, base + pr.hi);
         }
     }
     // Trace: every V# the program loads through, with what the GPU will find there.
