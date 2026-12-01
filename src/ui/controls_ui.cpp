@@ -766,14 +766,20 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     { // the titles of the two columns, over their boxes
         const ImRect heading = Heading(Tr(actions[first_binding].section), font, true);
         const Columns c = ColumnsOf(heading);
-        const float size = heading.GetHeight();
+        const float base_size = heading.GetHeight();
         auto* draw = GetWindowDrawList();
-        const struct { const char* name; float min, max; } columns[]{{Tr("Gamepad"), c.pad_min, c.pad_max}, {Tr("Mouse/Keyboard"), c.key_min, c.key_max}};
-        for (const auto& column : columns) {
-            const float text_width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, column.name).x;
-            const float fit = std::min(1.0f, (column.max - column.min - 4.0f * S) / text_width);
-            draw->AddText(font, size * fit, {(column.min + column.max - text_width * fit) * 0.5f, heading.Min.y},
-                          Theme::GoldBronze, column.name);
+        struct { const char* name; float min, max, width; } columns[]{
+            {Tr("Gamepad"), c.pad_min, c.pad_max, 0.0f}, {Tr("M&K"), c.key_min, c.key_max, 0.0f},
+        };
+        float fit = 1.0f;
+        for (auto& [name, min, max, width] : columns) {
+            width = font->CalcTextSizeA(base_size, FLT_MAX, 0.0f, name).x;
+            fit = std::min(fit, (max - min - 4.0f * S) / width);
+        }
+        const float size = base_size * fit;
+        const float y = heading.Min.y + (fit < 1.0f ? font->GetFontBaked(base_size)->Ascent - font->GetFontBaked(size)->Ascent : 0.0f);
+        for (const auto& [name, min, max, width] : columns) {
+            draw->AddText(font, size, {(min + max - width * fit) * 0.5f, y}, Theme::GoldBronze, name);
         }
     }
     for (int i = first_binding; i < action_count; ++i) {

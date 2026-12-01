@@ -142,6 +142,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             unsigned parsed{};
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
             if ((valid = error == std::errc{} && end == value.data() + value.size() && parsed <= 100)) config.vibration = parsed;
+        } else if (key == "mute_in_background") {
+            valid = Boolean(value, config.mute_in_background);
         } else if (key == "cheat_infinite_health") {
             valid = Boolean(value, config.cheat_infinite_health);
         } else if (key == "cheat_infinite_magic") {
@@ -228,6 +230,7 @@ auto ExtrasValues(const Config& config) {
         {"controller_prompts", std::string(PromptStyles[size_t(config.controller_prompts)])},
         {"keep_mouse_cursor_hidden", flag(config.keep_mouse_cursor_hidden)},
         {"vibration", std::to_string(config.vibration)},
+        {"mute_in_background", flag(config.mute_in_background)},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
         {"bloom", flag(config.bloom)},

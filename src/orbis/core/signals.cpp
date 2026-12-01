@@ -10,6 +10,7 @@
 #include "orbis/internals/kernel/kernel.h"
 #include "orbis/internals/kernel/threads/exception.h"
 #include "orbis/core/signals.h"
+#include "main/host.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -141,6 +142,7 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         use_static_windows_guest_red_zone_protection ? static_protection_exception : true;
     if (report_unhandled) {
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+        if (g_curthread) Gow3::ReportGuestCrash(pExp);
     }
 
     return EXCEPTION_CONTINUE_SEARCH;

@@ -391,9 +391,9 @@ struct Gen : Ops {
         Ops::St(kv, CU(0));
         b.Br(header);
         b.Label(header);
-        const Id k = LdU(kv);
-        b.Do(spv::OpLoopMerge, merge, cont, 0u);
-        b.BrCond(Bool(spv::OpULessThan, k, E(tU32, GLSLstd450UMin, LdU(boom_n), CU(kBoomLoads))), body, merge);
+        const Id k = LdU(kv), more = Bool(spv::OpULessThan, k, E(tU32, GLSLstd450UMin, LdU(boom_n), CU(kBoomLoads)));
+        b.Do(spv::OpLoopMerge, merge, cont, 0u);  // must directly precede the branch
+        b.BrCond(more, body, merge);
         b.Label(body);
         const Id off = W64(Shl(k, 2));
         for (u32 j = 0; j < 3; ++j) put(R(spv::OpIAdd, tU64, CU64(32 + 4ull * kBoomLoads * j), off), Ld(R(spv::OpAccessChain, pFnU, boom_log[j], k), tU32));

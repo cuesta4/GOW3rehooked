@@ -177,7 +177,6 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
                 const auto result = wait_present(device, swapchain, sample.id, 0);
                 if (result == VK_ERROR_DEVICE_LOST) {
-                    Log("Presentation timing: device lost");
                     Window::CloseOnDeviceLost("vkWaitForPresentKHR failed: -4");
                     return;
                 }

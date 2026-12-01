@@ -160,6 +160,12 @@ public:
         }
     }
 
+    void SetMuted(bool muted) override {
+        if (!SDL_SetAudioDeviceGain(SDL_GetAudioStreamDevice(stream), muted ? 0.0f : 1.0f)) {
+            LOG_ERROR(Lib_AudioOut, "Failed to set audio device gain: {}", SDL_GetError());
+        }
+    }
+
     u8 OutputChannels() const override {
         return output_channels;
     }

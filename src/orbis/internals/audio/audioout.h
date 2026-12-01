@@ -224,5 +224,8 @@ s32 PS4_SYSV_ABI sceAudioOutSparkControlSetEqCoef();
 s32 PS4_SYSV_ABI sceAudioOutSetSystemDebugState();
 
 void AdjustVol();
+bool MuteInBackground();
+void SetMuteInBackground(bool enabled);
+void SetWindowFocused(bool focused);
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 } // namespace Libraries::AudioOut

@@ -14,7 +14,8 @@
 void assert_fail_impl();
 [[noreturn]] void unreachable_impl();
 // Shows a fatal error to the player once per process (the error mode hides Windows' crash dialog, so a
-// failed assert otherwise just closes the game). Returns false if one was already shown.
+// failed assert otherwise just closes the game). Returns false if this thread already showed one; on Windows another
+// thread's later call blocks for good, since the first report ends the process.
 bool ShowFatalError(const char* message);
 
 #ifdef _MSC_VER
