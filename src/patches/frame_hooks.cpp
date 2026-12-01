@@ -28,7 +28,8 @@ float configured_frame_rate;
 using InputUpdate = void(PS4_SYSV_ABI*)();
 InputUpdate original_input_update;
 void PS4_SYSV_ABI UpdateInput() { Presenter::BeforeInput(); original_input_update(); }
-// FUN_011ea670, the frame loop: its first step (011F0F00, FlipArenas) resets arenas earlier submits drew (GpuThread::AwaitCopies).
+// FUN_011ea670, the frame loop: its early step (011F0F00, FlipArenas) waits via GpuThread::AwaitCopies before resetting
+// arenas earlier submits drew.
 // Each start is an ETW event (provider E5B7A118-EAA4-4971-BCA2-413393ACFA70, id 1, the frame number as u64) that
 // tools\gow3.wprp records beside the WPR CPU profile; etlprof counts frames with it. Nearly free while no session listens.
 using FrameLoop = void(PS4_SYSV_ABI*)(u32);
@@ -48,7 +49,6 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
         EventWrite(frame_events, &kFrameEvent, 1, &data);
     }
 #endif
-    GpuThread::AwaitCopies();
     HoldSlowMotionOnset();
     GuardPushKickStall();
     PromptModels::Update();
@@ -59,7 +59,8 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
 // arena (02A78070) with 011AABA0. Every user allocates from table[index] (57 sites, all through 011AABE0, none from the other
 // half); 011F0FD0 tries the small one first. A pass's submit (011F09F0) draws both halves and its small arena, so the next
 // pass would reset recently submitted memory. With spare pairs, each reset takes the oldest resting pair and lets the
-// displaced pair rest for one or two passes. RunFrame waits for copies old enough for the next reset to reuse their arenas.
+// displaced pair rest for one or two passes. FlipArenas waits right before the reset (GpuThread::AwaitCopies), so the frame
+// work before 011F0F00 overlaps the copy, for copies old enough for the reset to reuse their arenas.
 u64 spare_arenas[2][2]{};  // FIFO of resting pairs: {half, 1 MB arena} (game main thread)
 u32 MapSpareArenas() {
     constexpr u64 kHalf = 0xf80000, kSmall = 0x100000, kDescs = 0x10000;  // sizes as 011F0DF0
@@ -111,6 +112,7 @@ void PS4_SYSV_ABI FlipArenas() {
         spare_arenas[1][0] = old_h, spare_arenas[1][1] = old_s;
         GpuThread::SetSpareArenas(spare_arenas[0][0], spare_arenas[0][1], spare_arenas[1][0], spare_arenas[1][1]);
     }
+    GpuThread::AwaitCopies();
     if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeforeArenaReset(table[index], table[2]);
     const auto reset = Guest<void(PS4_SYSV_ABI*)(u64)>(0x1aaba0);
     reset(table[2]), reset(table[index]);

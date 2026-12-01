@@ -18,7 +18,7 @@ void Configure(unsigned anisotropy);
 void Start();
 // Command buffers as (address, dword count); processed asynchronously in submission order.
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
-// The frame loop's start (hooks.cpp), before 011F0F00 resets arenas (hooks.cpp FlipArenas): waits until the renderer has
+// FlipArenas (frame_hooks.cpp), right before 011F0F00 resets arenas: waits until the renderer has
 // copied the memory of every submit the reset may reuse: all of them, or all but 1–2 while spare arenas rotate. The game
 // submits a frame during the next one and checks the GPU's progress only mid-frame (label F−2), after its first updates
 // already rewrote that arena; the real GPU has read it by then.
