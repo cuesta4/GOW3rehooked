@@ -82,6 +82,8 @@ int main(int count, char** args) {
                     *handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value));
                 }
             }
+#else
+            else if (arg == "--restart") {} // AppRun skips its update check on relaunch.
 #endif
             else valid = false;
         }
