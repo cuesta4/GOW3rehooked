@@ -217,12 +217,6 @@ bool Renderer::Impl::Setup(std::string& error) {
     vkCreateFence(dev, &fci, nullptr, &fence), vkCreateFence(dev, &fci, nullptr, &flight.fence);
     const VkSemaphoreCreateInfo semi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (VkSemaphore* s : {&copied, &flight.copied, &rendered, &flight.rendered, &bound_sem, &flight.bound_sem}) vkCreateSemaphore(dev, &semi, nullptr, s);
-    const VkSemaphoreTypeCreateInfo tci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
-    const VkSemaphoreCreateInfo tsemi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci};
-    if (vkCreateSemaphore(dev, &tsemi, nullptr, &timeline) == VK_SUCCESS)
-        retire_waiter = std::jthread([this](const std::stop_token& stop) { RetireWaitLoop(stop); });
-    else
-        timeline = VK_NULL_HANDLE;
     if (copy_family != ~0u) {
         vkGetDeviceQueue(dev, copy_family, 0, &xfer);
         if (fp[copy_family].queueCount > 1 && !apu_paths) vkGetDeviceQueue(dev, copy_family, 1, &rbq);
@@ -305,42 +299,8 @@ bool Renderer::Impl::Setup(std::string& error) {
 }
 
 Renderer::Renderer() : d(std::make_unique<Impl>()) {}
-void Renderer::Impl::RetireWaitLoop(const std::stop_token& stop) {
-#ifdef _WIN32
-    SetThreadDescription(GetCurrentThread(), L"GOW3 retire");
-#else
-    Common::SetCurrentThreadName("GOW3 retire");
-#endif
-    u64 done = 0;
-    while (!stop.stop_requested()) {
-        u64 target = 0;
-        {
-            std::unique_lock lk(retire_lock);
-            retire_cv.wait(lk, stop, [&] { return retire_target > done; });
-            if (stop.stop_requested()) return;
-            target = retire_target;
-        }
-        const VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &timeline, &target};
-        const VkResult wr = vkWaitSemaphores(dev, &wi, 50'000'000);
-        if (wr == VK_TIMEOUT) continue;
-        done = target;
-        std::function<void()> notify;
-        {
-            std::scoped_lock lk(retire_lock);
-            notify = fence_ready;
-        }
-        if (notify) notify();
-        if (wr < 0) return;  // VK_ERROR_DEVICE_LOST: wakeup lets Retired() report on the GPU thread
-    }
-}
 Renderer::~Renderer() {
     if (!d->dev) return;
-    if (d->retire_waiter.joinable()) {
-        d->retire_waiter.request_stop();
-        d->retire_cv.notify_all();
-        d->retire_waiter.join();
-    }
-    if (auto cb = std::exchange(d->flight.on_retired, {})) cb();
     {
         std::scoped_lock lock(d->pool_lock);
         d->pool_stop = true;
@@ -390,7 +350,6 @@ Renderer::~Renderer() {
         vkDestroyFence(d->dev, d->fence, nullptr), vkDestroySemaphore(d->dev, d->copied, nullptr), vkDestroySemaphore(d->dev, d->rendered, nullptr),
             vkDestroySemaphore(d->dev, d->bound_sem, nullptr);
     }
-    if (d->timeline) vkDestroySemaphore(d->dev, d->timeline, nullptr);
     if (d->copy_pool) vkDestroyCommandPool(d->dev, d->copy_pool, nullptr);
     for (auto* b : {&d->probe_buf, &d->vertex_probe, &d->index_probe, &d->probe_scratch}) d->FreeBuffer(*b);
     for (auto& b : d->probe_old_bufs) d->FreeBuffer(b);
@@ -492,17 +451,6 @@ void Renderer::Impl::CopyQueries(std::pair<u32, u32> range) {
                               VK_QUERY_RESULT_WAIT_BIT);
     StageBarrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT, VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT);
-}
-
-void Renderer::Impl::ApplyConstPatches(std::span<const ConstPatch> a, u64 a_off, std::span<const ConstPatch> b, u64 b_off) {
-    if (a.empty() && b.empty()) return;
-    EndRendering();
-    static thread_local std::vector<VkBufferCopy> copies;
-    copies.clear();
-    for (const ConstPatch& p : a) BindPages(p.addr, p.addr + p.size), copies.push_back({p.addr, a_off + p.table_off, p.size});
-    for (const ConstPatch& p : b) BindPages(p.addr, p.addr + p.size), copies.push_back({p.addr, b_off + p.table_off, p.size});
-    vkCmdCopyBuffer(cmd, mirror, tables.buf, (u32)copies.size(), copies.data());
-    Barrier(cmd);
 }
 
 // ---- Draw and dispatch recording ----
@@ -766,48 +714,23 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
 
     // Programs and their draw tables.
     ps_table.clear();
-    static thread_local std::vector<std::pair<u64, u64>> draw_stored;
-    draw_stored.clear();
-    auto collect_stored = [&] {
-        const u64 st = prep.stored;
-        for (u32 k = 0; k < prep.fdesc.size(); ++k) {
-            const u32* v = st >> k & 1 ? prep.fdesc[k] : nullptr;
-            if (!v) continue;
-            const u64 lo = (u64)(v[1] & 0xFFFF) << 32 | v[0], stride = v[1] >> 16 & 0x3FFF, hi = lo + std::min<u64>(stride ? stride * v[2] : v[2], 1ull << 30);
-            if (lo < hi && hi <= mirror_size) draw_stored.push_back({lo, hi});
-        }
-    };
     u64 vs_mask = 0, unused = 0;
     waiting = false;
     read_prog = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
-    vs_const_patches.clear();
-    const_patches = &vs_const_patches;
     const ShaderRef vs = Shader(Gcn::Stage::Vertex, (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], vs_mask, rect_vs, vs_table);
-    const_patches = nullptr;
-    if (vs) collect_stored();
-    const size_t vs_stored = draw_stored.size();
     const bool probe_vs = prep.in.probe;
     const bool clear_vs = rect_vs && ClearVs(prep.in.code);
     const bool shadow_quad = vs && prim == 6 && op == 0x2D && b[0] == 4 && instances <= 1 && mask0 == VK_COLOR_COMPONENT_B_BIT &&
-                             !stats.trace && !boom_on && vs_const_patches.empty() && draw_stored.empty() && ShadowQuad(prep.pkey, prep.in, vs_table);
+                             !stats.trace && !boom_on && ShadowQuad(prep.pkey, prep.in, vs_table);
     vs_rts = draw_rts.size();
     // Depth-only passes still run the PS when it exports Z or kills (DB_SHADER_CONTROL Z_EXPORT / KILL_ENABLE).
-    ps_const_patches.clear();
-    const_patches = &ps_const_patches;
     ShaderRef ps = ps_addr && (mode == 1 || ctx[0x203] & 0x41)
                        ? Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, blend_mode)
                        : ShaderRef{};
-    const_patches = nullptr;
-    if (ps) collect_stored();
     if (blend_mode && std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == color[0]->t.img; })) {
         blend_mode = 0;
         draw_rts.resize(vs_rts);
-        draw_stored.resize(vs_stored);
-        ps_const_patches.clear();
-        const_patches = &ps_const_patches;
         ps = Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table);
-        const_patches = nullptr;
-        if (ps) collect_stored();
     }
     if (blend_mode) {
         ps_table.push_back(blend_element);
@@ -831,8 +754,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
                               vp.x == 0 && vp.width == rw && ((vp.y == 0 && vp.height == rh) || (vp.y == rh && vp.height == -float(rh))) &&
                               sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width == rw && sc.extent.height == rh &&
                               prep.in.code.size() >= std::size(kClearPs) && std::equal(std::begin(kClearPs), std::end(kClearPs), prep.in.code.begin()) &&
-                              ps_table.size() == 4 && std::all_of(ps_table.begin(), ps_table.end(), [](u32 v) { return v == 0 || v == 0x3F800000; }) &&
-                              vs_const_patches.empty() && ps_const_patches.empty() && draw_stored.empty();
+                              ps_table.size() == 4 && std::all_of(ps_table.begin(), ps_table.end(), [](u32 v) { return v == 0 || v == 0x3F800000; });
     if (native_clear) {
         const auto swz = AmdGpu::MrtSwizzle(info0 >> 11 & 3, AmdGpu::DataFormat(info0 >> 2 & 0x1F));
         for (u32 k = 0; k < 4; ++k) clear_color.float32[k] = F(ps_table[swz.Map(k)]);
@@ -908,6 +830,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             return;
         }
     }
+    begin();
     auto put = [&](const std::vector<u32>& t) {
         const u64 n = t.size() * 4, at = TableAt(n, table_align);
         if (at != ~0ull) std::memcpy(TablePtr() + at, t.data(), n);
@@ -926,25 +849,6 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     const u32 offsets[2]{vs_table.empty() ? 0 : put(vs_table), ps_table.empty() ? 0 : put(ps_table)};
     if (offsets[0] == ~0u || offsets[1] == ~0u) return stores.clear(), Count(stats.skipped), Note("draw tables full");
-    const bool has_patches = !vs_const_patches.empty() || !ps_const_patches.empty();
-    if (has_patches) ApplyConstPatches(vs_const_patches, offsets[0], ps_const_patches, offsets[1]);
-    if (!draw_stored.empty()) {
-        if (!has_patches) {
-            EndRendering(false);
-            if (!hz.fenced) hz.all = true;
-            Barrier(cmd);
-        }
-        for (const auto& [lo, hi] : draw_stored) {
-            BindPages(lo, hi);
-            PushWrite({lo, hi, std::atomic_ref(write_seq).fetch_add(1) + 1, nullptr});
-        }
-        if (in_worker) {
-            std::scoped_lock nl(note_lock);
-            storage_draw_progs.insert(draw_ps_addr ^ (draw_vs_addr * 0x9E3779B97F4A7C15ull));
-            has_storage_draw_progs.store(true, std::memory_order_relaxed);
-        }
-    }
-    begin();
     RenderProbe::Scope state_time(RenderProbe::State);
     RenderProbe::Cmd(RenderProbe::Tables, 2);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &table_sets[slot], 2, offsets);
@@ -1236,8 +1140,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (probe) vkCmdEndQuery(cmd, q_stat, si);
     if (probe_px) ProbeColor(probe_target, area, si, true);
     else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false, si});
-    if (!draw_stored.empty()) EndRendering(false), Barrier(cmd);
-    else if (blend_mode) EndRendering();
+    if (blend_mode) EndRendering();
     for (u32 k = 0; k < color_count; ++k)  // the blend memo holds this draw's masks up to color_count only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
     WriteBack();
@@ -1259,10 +1162,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     cs_table.clear();
     u64 unused = 0;
     dispatching = true;
-    cs_const_patches.clear();
-    const_patches = &cs_const_patches;
     const ShaderRef cs = Shader(Gcn::Stage::Compute, addr, &sh[0x240], cpu, sh[0x212], sh[0x213], unused, false, cs_table, 0, true);
-    const_patches = nullptr;
     dispatching = false;
     if (!cs) return stores.clear(), Count(stats.skipped), Note("dispatch without CS skipped");
     const u64 n = cs_table.size() * 4, at = TableAt(n, table_align);
@@ -1270,12 +1170,11 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     if (n) std::memcpy(TablePtr() + at, cs_table.data(), n);
     if (std::any_of(draw_rts.begin(), draw_rts.end(), [&](auto& u) { return In(hz.w, u.first) || (u.second && In(hz.r, u.first)); })) FlushStores();
     EndRendering();
-    if (!cs_const_patches.empty()) ApplyConstPatches(cs_const_patches, at);
     // Buffers the program stores to (format stores): their memory is mapped for the GPU and counts as a GPU write (images over it
     // load it again, the CPU reads it back). Everything before the dispatch finishes first, everything after waits for it.
     const u64 stored = prep.stored;
     if (stored) {
-        if (cs_const_patches.empty()) Barrier(cmd);
+        Barrier(cmd);
         for (u32 k = 0; k < prep.fdesc.size(); ++k) {
             const u32* v = stored >> k & 1 ? prep.fdesc[k] : nullptr;
             if (!v) continue;
@@ -1401,30 +1300,21 @@ void Renderer::Impl::RecordBlocks(u32 rec) {
 void Renderer::Impl::Retire() {
     if (!flight.busy) {
         DrainRetiredElements();
-        if (auto cb = std::exchange(flight.on_retired, {})) cb();
         return;
     }
     const auto temp_t0 = DiagNow();
     temp_call = "fence", TempLost("fence", vkWaitForFences(dev, 1, &flight.fence, VK_TRUE, ~0ull)), temp_call = nullptr;
     if (temp_lost.load(std::memory_order_relaxed)) {
         flight.busy = false;
-        flight.query_blocks.clear();
-        if (auto cb = std::exchange(flight.on_retired, {})) cb();
         return;
     }
     GOW3_DIAG temp_fence_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - temp_t0).count();
     vkResetFences(dev, 1, &flight.fence);
     flight.busy = false;
     DrainRetiredElements();
-    query_counts.assign(flight.queries, 0);
+    query_counts.assign(flight.queries, 0);  // what the next Submit writes into its query blocks
     if (flight.queries)
         vkGetQueryPoolResults(dev, query_pool, flight.slot * kQueries, flight.queries, flight.queries * 8, query_counts.data(), 8, VK_QUERY_RESULT_64_BIT);
-    if (!flight.replay && readback)
-        for (size_t k = 0; k < std::min(flight.query_blocks.size(), query_counts.size()); ++k) {
-            const u64 block[16]{0, query_counts[k]};  // 8 {begin, end} pairs: one count
-            readback(flight.query_blocks[k], block, sizeof(block));
-        }
-    flight.query_blocks.clear();
     // The retired frame's exploded vertices and their loads {pc, address / 4, value, who wrote the address (1 this frame's
     // GPU, 2 the next frame's GPU, 4 this frame's mirror upload, 8 the next frame's), the bytes this frame's upload and
     // the next frame's put there}.
@@ -1463,14 +1353,11 @@ void Renderer::Impl::Retire() {
         for (u64 o = 0; o < c.size;) {
             const u64 n = std::min<u64>(0x1000 - ((c.srcOffset + o) & 0xFFF), c.size - o);
             WrittenSlot(c.srcOffset + o, n) = readback(c.srcOffset + o, p + o, n);
-            if (n != 0x1000 && (c.srcOffset + o) >> 12 < kPieces)
-                if (u64& page = written[(c.srcOffset + o) >> 12]) page += 2;
             InvalidateBlocks(c.srcOffset + o);
             o += n;
         }
     }
     flight.back.clear(), flight.back_ranges.clear();
-    if (auto cb = std::exchange(flight.on_retired, {})) cb();
     if (u64 q[6]; temp_qp && vkGetQueryPoolResults(dev, temp_qp, flight.slot * 6, 6, sizeof(q), q, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
         for (int k = 0; k < 4; ++k) stats.temp_ms[8 + k] = (q[k + 1 + (k > 0)] - q[k + (k > 0)]) * tick_ms;
     if (prof) {
@@ -1504,8 +1391,6 @@ bool Renderer::Retired() {
         if (status == VK_ERROR_DEVICE_LOST) {
             d->TempLost("fence status", status);
             d->flight.busy = false;
-            d->flight.query_blocks.clear();
-            if (auto cb = std::exchange(d->flight.on_retired, {})) cb();
         } else if (status == VK_SUCCESS) {
             d->boom_up[d->slot].clear(), d->Retire();  // the next frame's uploads (BOOM's "next"): not staged yet
         }
@@ -1513,33 +1398,10 @@ bool Renderer::Retired() {
     return !d->flight.busy;
 }
 
-void Renderer::SetFenceReady(std::function<void()> on_ready) {
-    std::scoped_lock lk(d->retire_lock);
-    d->fence_ready = std::move(on_ready);
-}
-
-bool Renderer::HasTimelineWaiter() const { return d->timeline != VK_NULL_HANDLE; }
-
-void Renderer::DeferRetirement(std::function<void()> on_retired) {
-    if (!on_retired) return;
-    if (!d->flight.busy) {
-        on_retired();
-        return;
-    }
-    if (d->flight.on_retired) {
-        auto prev = std::move(d->flight.on_retired);
-        d->flight.on_retired = [p = std::move(prev), n = std::move(on_retired)]() mutable { p(); n(); };
-    } else {
-        d->flight.on_retired = std::move(on_retired);
-    }
-    Retired();
-}
-
 void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<u64, u64>> deferred,
                       const std::function<void()>& staged) {
     Impl& r = *d;
     if (r.temp_lost.load(std::memory_order_relaxed)) {
-        r.Retire();
         if (staged) staged();
         return;
     }
@@ -1614,9 +1476,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (Impl::temp_copylog) std::fprintf(stderr, "COPY frame %u\n", r.frame);
     for (auto& w : r.gpu_writes)  // left in their image: the newest per image and range
         if (w.lazy) std::erase_if(r.lazy_writes, [&](const Impl::GpuWrite& x) { return x.by == w.by && x.lo == w.lo; }), r.lazy_writes.push_back(w);
-    r.last_writes.swap(r.gpu_writes);
-    r.last_writes_lo = r.gpu_writes_lo, r.last_writes_hi = r.gpu_writes_hi;
-    r.ClearGpuWrites(), r.frame_seq = r.write_seq;
+    r.last_writes.swap(r.gpu_writes), r.ClearGpuWrites(), r.frame_seq = r.write_seq;
     std::sort(r.dirty.begin(), r.dirty.end());
     size_t merged = 0;  // disjoint ranges: Texture() looks only at the last one starting below its end
     for (auto& d : r.dirty)
@@ -1799,10 +1659,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         for (auto& b : r.blocks) {
             for (auto [g, need] : b.resync)
                 if (u64& have = uploaded[g]; have < need) have = need, up.push_back(g);
-            const bool need_lazy = !b.lazy.empty() && std::any_of(b.lazy.begin(), b.lazy.end(), [&](const auto& e) {
-                return !materialized.contains(e.first.seq);
-            });
-            if (!up.empty() || need_lazy) {
+            if (!up.empty()) {
                 execute(), left_open = nullptr;
                 for (VkImage x : pend_w) Impl::Add(pend_wv, x);
                 pend_w.clear(), pend_r.clear();
@@ -1810,12 +1667,8 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 r.TempLabel(r.primary, "resync");
                 Impl::Barrier(r.primary, true);    // the blocks before may still sample them
                 for (auto& [w, learn] : b.lazy)
-                    if (materialized.insert(w.seq).second) r.Materialize(r.primary, w, learn), pend_wv.clear();
-                if (!up.empty()) {
-                    const bool frag = std::none_of(up.begin(), up.end(), [&](auto* g) { return vs_up.contains(g); });
-                    r.Upload(r.primary, up, nullptr, 0, frag);
-                    if (!frag) pend_wv.clear();
-                }
+                    if (materialized.insert(w.seq).second) r.Materialize(r.primary, w, learn);
+                r.Upload(r.primary, up, nullptr, 0, std::none_of(up.begin(), up.end(), [&](auto* g) { return vs_up.contains(g); }));
                 r.TempLabelEnd(r.primary);
             }
             if (!b.cb) continue;
@@ -1963,7 +1816,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         const VkSubmitInfo xi{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &r.xfer_cmd, 1, &r.copied};
         std::scoped_lock lock(*r.xfer_lock);
         temp_call = "xfer submit", r.TempLost("xfer submit", vkQueueSubmit(r.xfer, 1, &xi, VK_NULL_HANDLE)), temp_call = nullptr;
-        if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
+        if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
     // This frame goes to the GPU before the wait for the frame before (the frame in flight, which records nothing more),
     // so the GPU goes on to it without a gap. The frame's fence: the readback's, which waits for the frame.
@@ -1974,7 +1827,6 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     const bool has_binds = !r.pending_binds.empty();
     VkPipelineStageFlags wait_stages[2]{};
     VkSemaphore waits[2]{};
-    const u64 wait_vals[2]{0, 0};
     u32 wait_count = 0;
     if (need_xfer) {
         waits[wait_count] = r.copied;
@@ -1985,12 +1837,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         waits[wait_count] = r.bound_sem;
         wait_stages[wait_count++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
-    const u64 next_tv = r.timeline ? ++r.timeline_value : 0;
-    const VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, wait_count, wait_count ? wait_vals : nullptr,
-                                            1, &next_tv};
-    const bool signal_tl_on_main = !rb_async && r.timeline != VK_NULL_HANDLE;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, signal_tl_on_main ? &tsi : nullptr, wait_count, waits, wait_stages, 2, both,
-                    rb_async ? 1u : (signal_tl_on_main ? 1u : 0u), rb_async ? &r.rendered : &r.timeline};
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wait_count, waits, wait_stages, 2, both, rb_async ? 1u : 0u, &r.rendered};
     {
         std::scoped_lock lock(*r.queue_lock);
         if (has_binds) {
@@ -2002,20 +1849,17 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 temp_call = "bind sparse", r.TempLost("bind sparse", vkQueueBindSparse(r.queue, 1, &bsi, VK_NULL_HANDLE)), temp_call = nullptr;  // TEMP fault
             });
             r.pending_binds.clear();
-            if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
+            if (r.temp_lost.load(std::memory_order_relaxed)) return;
         }
         temp_call = "submit", r.TempLost("submit", vkQueueSubmit(r.queue, 1, &si, rb_async ? VK_NULL_HANDLE : r.fence)), temp_call = nullptr;
-        if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
+        if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
     if (rb_async) {
         const VkPipelineStageFlags rb_wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        const u64 rb_wait_val = 0;
-        const VkTimelineSemaphoreSubmitInfo rtsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 1, &rb_wait_val, 1, &next_tv};
-        const VkSubmitInfo ri{VK_STRUCTURE_TYPE_SUBMIT_INFO, r.timeline ? &rtsi : nullptr, 1, &r.rendered, &rb_wait_stage, 1, &r.rb_cmd,
-                              r.timeline ? 1u : 0u, &r.timeline};
+        const VkSubmitInfo ri{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &r.rendered, &rb_wait_stage, 1, &r.rb_cmd};
         std::scoped_lock lock(r.rbq_lock);
         temp_call = "readback submit", r.TempLost("readback submit", vkQueueSubmit(r.rbq, 1, &ri, r.fence)), temp_call = nullptr;
-        if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
+        if (r.temp_lost.load(std::memory_order_relaxed)) return;
     }
     const auto temp_submitted = DiagNow();
     r.Retire();
@@ -2058,20 +1902,18 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     r.NoteFrameBuffers();
     r.slot_rays[r.slot] = (u32)r.query_blocks.size(), r.slot_mesh[r.slot] = mesh_used;
     r.SwapFrame();
-    r.flight.busy = true, r.flight.queries = (u32)r.query_blocks.size(), r.flight.frame = r.frame, r.flight.replay = r.stats.replay;
-    r.flight.query_blocks.swap(r.query_blocks);
-    r.flight.on_retired = {};
+    r.flight.busy = true, r.flight.queries = (u32)r.query_blocks.size(), r.flight.frame = r.frame;
     r.stage_at = 0, r.stage_used = 0;  // the retired frame's staging chunks
     r.TrimFrameBuffers();
     GOW3_DIAG r.stats.record_ms = ms(t_begin, t_recorded), r.stats.gpu_ms = retire_ms;
     if (r.stats.trace) r.Retire();  // probes below, and the dump reads the targets
-    if (r.flight.busy && r.timeline && next_tv) {
-        {
-            std::scoped_lock lk(r.retire_lock);
-            r.retire_target = next_tv;
+    // This frame's query blocks get the last retired frame's counts, in order: the CPU reads them two frames later, past
+    // the label after this Submit (this frame's own counts arrive only with the next one, after that read may have run).
+    if (!r.stats.replay)
+        for (size_t k = 0; r.readback && k < std::min(r.query_blocks.size(), r.query_counts.size()); ++k) {
+            const u64 block[16]{0, r.query_counts[k]};  // 8 {begin, end} pairs: one count
+            r.readback(r.query_blocks[k], block, sizeof(block));
         }
-        r.retire_cv.notify_one();
-    }
     if (!r.probes.empty() || !r.index_probes.empty()) r.CollectTraceProbes();
     GOW3_DIAG {
         std::scoped_lock lock(r.note_lock);

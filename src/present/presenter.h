@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include <functional>
 #include "orbis/common/types.h"
 #include "main/config.h"
 struct SDL_Window;
@@ -10,7 +9,7 @@ struct SDL_Window;
 namespace Gow3::Presenter {
 void Initialize(SDL_Window* window, const Config& config);
 // Guest address of the display buffer now on screen (0: none); `bgra` when its memory order is B, G, R, A.
-void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function<void()> on_submitted = {});
+void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic);
 // VideoOut gamma (sceVideoOutAdjustColor, 0.1 to 2; 1: none), applied from the next presented frame.
 void SetGamma(float gamma);
 void BeforeInput();
