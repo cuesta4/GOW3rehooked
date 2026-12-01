@@ -667,7 +667,7 @@ struct Renderer::Impl {
         bool guest_synced = false;  // guest RAM and WrittenSlot already match mirror (RecordReadback skips it)
     };
     std::vector<GpuWrite> gpu_writes;  // this frame
-    u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0;
+    u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0, last_writes_lo = ~0ull, last_writes_hi = 0;
     bool gpu_lazy = false;
     std::vector<GpuWrite> last_writes;  // the last frame's: textures over them in another image are uploaded again
     std::vector<GpuWrite> lazy_writes;  // earlier frames' lazy ones not written back yet (one per image and range)
@@ -877,6 +877,10 @@ struct Renderer::Impl {
     };
     static thread_local Prepared prep;  // Shader's, reused (its vectors keep their capacity)
     static inline thread_local std::vector<u32> vs_table, ps_table, cs_table;  // Draw/Dispatch tables, reused
+    struct ConstPatch { u32 table_off; u64 addr, size; };
+    static inline thread_local std::vector<ConstPatch> vs_const_patches, ps_const_patches, cs_const_patches;
+    static inline thread_local std::vector<ConstPatch>* const_patches = nullptr;
+    void ApplyConstPatches(std::span<const ConstPatch> a, u64 a_off, std::span<const ConstPatch> b = {}, u64 b_off = 0);
     static constexpr u32 kInputs = 512;
     static inline thread_local u32 inputs[kInputs];                  // Shader's: what makes its variant and slot elements
     static inline thread_local std::vector<MemoTex> slot_used;       // Shader's: each slot's, for Recent
