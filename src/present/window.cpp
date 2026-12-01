@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -16,7 +17,10 @@
 #include <vector>
 #ifndef _WIN32
 #include <linux/close_range.h>
+#include <linux/magic.h>
 #include <poll.h>
+#include <sys/vfs.h>
+#include <unistd.h>
 #endif
 #include "orbis/common/elf_info.h"
 #include "orbis/core/emulator_settings.h"
@@ -134,9 +138,19 @@ constexpr const char* JitOnceVariable = "GOW3_JIT_ONCE";
 
 [[noreturn]] void Restart(const std::filesystem::path& game, bool jit_once) {
     if (!jit_once || setenv(JitOnceVariable, "1", 1) == 0) {
-        // Retain the AppImage mount while this process restarts, and drop all descriptors of the old runtime.
-        if (close_range(3, ~0u, CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) == 0)
-            execl("/proc/self/exe", ExecutableName, "--game-dir", game.c_str(), nullptr);
+        constexpr auto self = "/proc/self/exe";
+        const char* image = std::getenv("APPIMAGE");
+        const char* appdir = std::getenv("APPDIR");
+        struct statfs fs{};
+        std::error_code error;
+        const bool mounted = image && image[0] == '/' && appdir && appdir[0] == '/' &&
+            statfs(self, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC &&
+            std::filesystem::equivalent(self, std::filesystem::path(appdir) / "usr/bin" / ExecutableName, error);
+        if (close_range(3, ~0u, CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) == 0) {
+            // Closing the AppImage's keepalive pipe tears down the old FUSE mount on exec.
+            if (mounted) execl(image, image, "--restart", "--game-dir", game.c_str(), nullptr);
+            else execl(self, ExecutableName, "--game-dir", game.c_str(), nullptr);
+        }
     }
     const auto error = HostError("Start replacement game");
     Log(error);
