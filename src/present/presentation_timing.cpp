@@ -123,11 +123,10 @@ VkResult PresentationTiming::Present(VkQueue queue, const VkPresentInfoKHR& info
     return vkQueuePresentKHR(queue, &info);
 }
 VkResult PresentationTiming::SubmitAndPresent(VkQueue queue, const VkSubmitInfo& submit, VkFence fence, const VkPresentInfoKHR& present,
-                                               u64 id, s64 latch, std::mutex& queue_mutex, const std::function<void()>& on_submitted) {
+                                               u64 id, s64 latch, std::mutex& queue_mutex) {
     VkResult result;
     { std::scoped_lock guard(queue_mutex); result = vkQueueSubmit(queue, 1, &submit, fence); }
     if (result != VK_SUCCESS) return result;
-    if (on_submitted) on_submitted();
     const s64 ready = ReflexActive() ? 0 : Pace(fence, latch);
     Marker(id, VK_LATENCY_MARKER_PRESENT_START_NV);
     result = Present(queue, present, queue_mutex);

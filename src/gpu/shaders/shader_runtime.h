@@ -37,7 +37,6 @@ struct ProgSlots {
     std::vector<Gcn::Path> buffers;  // V# locations (tracking, trace)
     std::vector<Gcn::Path> formats;  // V# of format loads (key)
     std::vector<Gcn::Const> consts;  // scalar load constants of the draw table
-    std::vector<Gcn::PtrRead> ptrs;  // mirror s_load_dword* ranges (when i.tex < 0)
     std::uint64_t attrs = 0;         // Analysis::attrs
     std::uint64_t stored = 0;        // Analysis::stored
     int depth_resolve_slot = -1;

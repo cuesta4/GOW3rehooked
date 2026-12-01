@@ -280,11 +280,11 @@ struct Renderer::Impl {
     std::function<bool(u64, u64)> track;                  // live: makes guest ranges the GPU reads resident (SetTracker), thread-safe
     std::function<u64(u64, const void*, u64)> readback;   // live: GPU-written ranges back to guest memory
     void (*read_observer)(u64, u64) = nullptr;            // live diagnostic observer: unrounded [lo, hi) before page/block align
-    // Submit's deferred spans (both frame half-arenas + 1 MB arena), each with its first word in the bitmaps every recording
-    // thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
+    // Submit's deferred spans (the prepared arenas: the GPU reads about a third of their bytes), each with its first word in
+    // the bitmaps every recording thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
     struct Deferred { u64 lo, hi, word; };
-    static constexpr u64 kDeferredWords = (33ull << 20 >> 15) + 3;  // 33 MB of pages in three spans (both halves + 1 MB)
-    Deferred deferred[3]{};
+    static constexpr u64 kDeferredWords = (17ull << 20 >> 15) + 2;  // 17 MB of pages in two spans
+    Deferred deferred[2]{};
     u32 deferred_n = 0;
     u64 marked_lo = 0, marked_hi = 0;  // the spans' bounds (none: 0, 0)
     static inline std::mutex deferred_lock;
@@ -364,7 +364,7 @@ struct Renderer::Impl {
     u64& WrittenSlot(u64 a, u64 n) {
         static thread_local u64 beyond;
         if (n == 0x1000 && a >> 12 < kPieces) return written[a >> 12];
-        return a >> 12 < kPieces ? written_partial[(a << 12) | n] : (beyond = 0);
+        return a >> 12 < kPieces ? written_partial[a] : (beyond = 0);
     }
 
     // Guest bytes for the mirror, copied once into host-visible staging chunks (reused after the frame's fence).
@@ -667,8 +667,7 @@ struct Renderer::Impl {
         bool guest_synced = false;  // guest RAM and WrittenSlot already match mirror (RecordReadback skips it)
     };
     std::vector<GpuWrite> gpu_writes;  // this frame
-    u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0, last_writes_lo = ~0ull, last_writes_hi = 0;
-    bool gpu_lazy = false;
+    u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0;
     std::vector<GpuWrite> last_writes;  // the last frame's: textures over them in another image are uploaded again
     std::vector<GpuWrite> lazy_writes;  // earlier frames' lazy ones not written back yet (one per image and range)
     std::vector<std::pair<GpuWrite, bool>> prologue_lazy;  // those the frame's prologue writes back before its uploads (Check; `learn`)
@@ -684,20 +683,16 @@ struct Renderer::Impl {
     static inline thread_local size_t horizon = ~size_t(0);
     static inline thread_local std::vector<GpuWrite> own_writes;
     static inline thread_local u64 own_writes_lo = ~0ull, own_writes_hi = 0;
-    static inline thread_local bool own_lazy = false;
     void PushGpuWrite(const GpuWrite& w) {
         gpu_writes.push_back(w);
         gpu_writes_lo = std::min(gpu_writes_lo, w.lo), gpu_writes_hi = std::max(gpu_writes_hi, w.hi);
-        gpu_lazy |= w.lazy;
     }
     void PushWrite(const GpuWrite& w) {
-        if (in_worker)
-            own_writes.push_back(w), own_writes_lo = std::min(own_writes_lo, w.lo), own_writes_hi = std::max(own_writes_hi, w.hi), own_lazy |= w.lazy;
-        else
-            PushGpuWrite(w);
+        if (in_worker) own_writes.push_back(w), own_writes_lo = std::min(own_writes_lo, w.lo), own_writes_hi = std::max(own_writes_hi, w.hi);
+        else PushGpuWrite(w);
     }
-    void ClearOwnWrites() { own_writes.clear(), own_writes_lo = ~0ull, own_writes_hi = 0, own_lazy = false; }
-    void ClearGpuWrites() { gpu_writes.clear(), gpu_writes_lo = ~0ull, gpu_writes_hi = 0, gpu_lazy = false; }
+    void ClearOwnWrites() { own_writes.clear(), own_writes_lo = ~0ull, own_writes_hi = 0; }
+    void ClearGpuWrites() { gpu_writes.clear(), gpu_writes_lo = ~0ull, gpu_writes_hi = 0; }
     static inline thread_local std::unordered_map<const GuestTex*, u64>* synced_here = nullptr;
     static inline thread_local std::vector<std::pair<GuestTex*, u32>> stores;  // storage images (and level) of the current dispatch or draw
     // Consecutive dispatches share one barrier and write-back: the storage images of those recorded since the last one, not
@@ -731,12 +726,6 @@ struct Renderer::Impl {
             FlushStores();
         if (dispatching && !storage) reads.push_back(&g);
     }
-    void FlushPendingRange(u64 lo, u64 hi) {
-        if (disp_pending && std::any_of(pend_stores.begin(), pend_stores.end(), [&](auto& s) {
-                return s.first->base < hi && lo < s.first->base + s.first->size;
-            }))
-            FlushStores();
-    }
     static inline const bool temp_copylog = DebugDeep("GOW3_TEMP_COPYLOG");
     static std::string TempWriter(const GpuWrite& w, const GuestTex& g);
     static void TempCopy(const char* what, const GuestTex& g, const std::string& why = {});
@@ -751,7 +740,6 @@ struct Renderer::Impl {
     bool Store(VkCommandBuffer c, GuestTex& g, u32 m);
     void ImageToMirror(VkCommandBuffer c, VkImage img, VkBufferImageCopy bc, u64 to, u64 row, u64 pitch, u32 slices);
     void Materialize(VkCommandBuffer c, const GpuWrite& w, bool learn);
-    void MaterializeBufferRange(u64 lo, u64 hi);
     void WriteBack();
 
     // ---- Per-thread lookup memo (textures.cpp, shader_runtime.cpp) ----
@@ -868,7 +856,6 @@ struct Renderer::Impl {
         const std::vector<Gcn::Slot>* slots = nullptr;
         const std::vector<Gcn::Path>* paths = nullptr;
         const std::vector<Gcn::Const>* consts = nullptr;
-        const std::vector<Gcn::PtrRead>* ptrs = nullptr;
         ProgUse* use = nullptr;  // until the thread's next new program key
         u64 pkey = 0, key = 0;
         u64 stored = 0;  // bit k: the buffer of format V# k is written by the program
@@ -877,10 +864,6 @@ struct Renderer::Impl {
     };
     static thread_local Prepared prep;  // Shader's, reused (its vectors keep their capacity)
     static inline thread_local std::vector<u32> vs_table, ps_table, cs_table;  // Draw/Dispatch tables, reused
-    struct ConstPatch { u32 table_off; u64 addr, size; };
-    static inline thread_local std::vector<ConstPatch> vs_const_patches, ps_const_patches, cs_const_patches;
-    static inline thread_local std::vector<ConstPatch>* const_patches = nullptr;
-    void ApplyConstPatches(std::span<const ConstPatch> a, u64 a_off, std::span<const ConstPatch> b = {}, u64 b_off = 0);
     static constexpr u32 kInputs = 512;
     static inline thread_local u32 inputs[kInputs];                  // Shader's: what makes its variant and slot elements
     static inline thread_local std::vector<MemoTex> slot_used;       // Shader's: each slot's, for Recent
@@ -1048,10 +1031,7 @@ struct Renderer::Impl {
         u32 temp_quiet = 0, scratch_quiet = 0, stage_quiet = 0, rb_quiet = 0;
         std::vector<VkBufferCopy> back;
         std::vector<std::pair<u64, u64>> back_ranges;
-        std::vector<u64> query_blocks;
         bool busy = false;
-        bool replay = false;
-        std::function<void()> on_retired;
         u64 frame = 0;              // its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
         u32 prof_base = kProfQueries, prof_n = 0;  // profile
@@ -1068,14 +1048,6 @@ struct Renderer::Impl {
         prof_n = 0, prof_label.clear();
     }
     void Retire();  // waits for the frame in flight and hands its GPU writes to the caller
-    VkSemaphore timeline = VK_NULL_HANDLE;
-    u64 timeline_value = 0;
-    std::mutex retire_lock;
-    std::condition_variable_any retire_cv;
-    u64 retire_target = 0;
-    std::function<void()> fence_ready;
-    std::jthread retire_waiter;
-    void RetireWaitLoop(const std::stop_token& stop);
 
     // ---- Occlusion queries, predication and GPU timestamps (vk_gpu.cpp) ----
     // Occlusion queries (PIXEL_PIPE_STAT_DUMP events into 128-byte blocks, the begin at +0, the end at +8), kQueries per
