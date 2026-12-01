@@ -11,7 +11,7 @@
 // R_UI.PROMPTS.WAD from the game's own R_UI.WAD and R_LANG_EN.WAD.
 namespace Gow3::PromptModels {
 // The G3_PROMPTS record's version: raise it whenever the generated meshes or textures change, so older files are made again.
-inline constexpr std::uint32_t kFormat = 5;
+inline constexpr std::uint32_t kFormat = 8;
 inline constexpr std::uint32_t kUiWadLimit = 40 * 1024 * 1024;
 inline constexpr std::uint32_t kVariantCount = 51;  // 19 3D world prompts + 32 2D menu/tutorial/PUM prompt variants
 inline constexpr std::uint32_t kTextureMenu = 1;    // BC3/DXT5 unlit menu key texture (vs BC1 3D world atlas)
@@ -37,4 +37,14 @@ std::vector<std::vector<std::uint8_t>> CleanPumCells(std::span<const std::uint8_
 std::vector<std::uint8_t> GameGlyphCoverage(const std::filesystem::path& lang_wad, std::string_view label, int w, int h,
                                             float cap_frac = 0.39f, float max_w = 0.65f, float max_h = 0.52f);
 std::vector<std::uint8_t> PaintPumBadge(std::span<const std::uint8_t> base_rgb, std::span<const std::uint8_t> cov, int w, int h);
+// R_UI's bumper fire with its top and bottom bands thinned in place (false: not the expected native payload).
+bool ThinBumperFire(std::span<std::uint8_t> payload);
+// R_PERM's in-world circle prompt: its coin made round in place (false: not the expected native payload), and the native
+// circle symbol redrawn at `size` as a BC1 mip chain.
+bool RoundCoin(std::span<std::uint8_t> payload);
+std::vector<std::uint8_t> CircleSymbol(std::uint32_t size, std::uint32_t mips);
+// Its Xbox face (the B of an Xbox 360 face button) as a BC1 mip chain, and its keyboard face (RGB) for a key's legend.
+std::vector<std::uint8_t> CircleXboxB(std::uint32_t size, std::uint32_t mips);
+std::vector<std::uint8_t> CircleKeyFace(const std::filesystem::path& lang_wad, std::string_view label, std::uint32_t size);
+inline constexpr std::uint32_t kTextureCircle = 4;  // R_PERM's circle prompt texture: its keyboard face is CircleKeyFace
 }

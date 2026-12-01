@@ -895,24 +895,13 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
         const float height = radius * 1.7f;
         UI::DrawKeyCap(list, {L.pad_x + UI::KeyCapWidth(keys, height, font) * 0.5f, L.footer_y}, height, keys, font);
     }
-    const auto hint_w = [&](const Hint& h) {
-        return UI::HintGlyphWidth(h.symbol, radius, font) + (h.label && *h.label ? size * 0.55f + font->CalcTextSizeA(size, FLT_MAX, 0.0f, h.label).x : 0.0f);
-    };
-
-    ImRect rects[3];
+    Act act = Act::None;
     float right = L.right_edge;
     for (int i = count - 1; i >= 0; --i) {
         const Hint& h = hints[i];
-        const float left = right - hint_w(h);
-        UI::DrawHint(list, left, L.footer_y, radius, h.symbol, h.label, font, size);
-        rects[i] = ImRect{{left, L.footer_y - radius}, {right, L.footer_y + radius}};
-        right = left - size * 0.95f;
+        if (UI::DrawFooterHint(list, right, L.footer_y, radius, h.symbol, h.label, font, size, armed)) act = h.act;
     }
-    if (armed && IsMouseClicked(ImGuiMouseButton_Left)) {
-        for (int i = 0; i < count; ++i)
-            if (rects[i].Contains(GetIO().MousePos)) return hints[i].act;
-    }
-    return Act::None;
+    return act;
 }
 
 void Screen::Draw() {

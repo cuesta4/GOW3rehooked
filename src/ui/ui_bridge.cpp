@@ -23,6 +23,7 @@
 #include <memory>
 #include "main/config.h"
 #include "main/host.h"
+#include "main/image_resize.h"
 #include "cinzel_font_data.h"
 #include "gow3_ui_theme.h"
 
@@ -58,14 +59,44 @@ RefCountedTexture& RefCountedTexture::operator=(RefCountedTexture&& other) noexc
 RefCountedTexture::~RefCountedTexture() { if (inner) --inner->references; }
 RefCountedTexture::operator bool() const { return inner != nullptr; }
 RefCountedTexture::Image RefCountedTexture::GetTexture() const { return inner ? inner->image : Image{}; }
-RefCountedTexture RefCountedTexture::DecodePngTexture(std::vector<u8> data) {
-    if (data.size() > INT_MAX) return {};
+static std::vector<u8> ResizeRgba(const u8* pixels, int width, int height, int w, int h) {
+    namespace ImageResize = Gow3::ImageResize;
+    ImageResize::Image source(width, height, 4);
+    for (size_t i = 0; i < source.px.size(); i += 4) {
+        const float alpha = pixels[i + 3] / 255.0f;
+        for (int channel = 0; channel < 3; ++channel) source.px[i + channel] = pixels[i + channel] * alpha;
+        source.px[i + 3] = pixels[i + 3];
+    }
+    const auto resized = ImageResize::Resize(source, w, h, ImageResize::Lanczos, 3);
+    std::vector<u8> rgba(resized.px.size());
+    const auto byte = [](float value) { return u8(std::nearbyint(std::clamp(value, 0.0f, 255.0f))); };
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        const float alpha = resized.px[i + 3];
+        rgba[i + 3] = byte(alpha);
+        if (rgba[i + 3] == 0) continue;
+        for (int channel = 0; channel < 3; ++channel)
+            rgba[i + channel] = byte(resized.px[i + channel] * (255.0f / alpha));
+    }
+    return rgba;
+}
+
+RefCountedTexture RefCountedTexture::DecodePngTexture(std::span<const u8> data, int max_side) {
+    if (data.empty() || data.size() > INT_MAX) return {};
     int width{}, height{}, channels{};
     auto* pixels = stbi_load_from_memory(data.data(), int(data.size()), &width, &height, &channels, 4);
     if (!pixels) return {};
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(pixels, stbi_image_free);
     auto texture = std::make_unique<Core::TextureManager::Inner>();
-    texture->pixels.assign(pixels, pixels + size_t(width) * height * 4);
+    const int longest = std::max(width, height);
+    if (max_side > 0 && max_side < longest) {
+        const double scale = double(max_side) / longest;
+        const int w = std::max(1, int(std::round(width * scale))), h = std::max(1, int(std::round(height * scale)));
+        texture->pixels = ResizeRgba(pixels, width, height, w, h);
+        width = w;
+        height = h;
+    } else {
+        texture->pixels.assign(pixels, pixels + size_t(width) * height * 4);
+    }
     auto& image = texture->texture;
     image.Format = ImTextureFormat_RGBA32, image.Width = width, image.Height = height, image.BytesPerPixel = 4;
     image.Pixels = texture->pixels.data(), image.UseColors = true;

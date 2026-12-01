@@ -153,7 +153,7 @@ Both modes are described under [Settings](#settings).
 
 ### Controls and Extras
 
-You can play with a gamepad or with keyboard and mouse. Open **Options** from the title menu or during play. **Remap Controls**, **Cheats and Patches**, and **Help** open the corresponding tabs in the Controls and Extras screen.
+You can play with a gamepad or with keyboard and mouse. From the title menu or during play, open **Options → Controls → Remap Controls** to change bindings. **Tools**, **Cheats and Patches**, and **Help** open directly from **Options**.
 
 - [**Tools**](#tools) schedules shader compilation, imports saves and restores the default Rehooked settings.
 - **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key.
@@ -198,7 +198,7 @@ Thanks to the people involved in developing, researching and porting these cheat
 
 #### 3D interaction prompts
 
-In **Options → Remap Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
+In **Options → Controls → Remap Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
 
 Rehooked builds the new prompts from your game files on first launch.
 
@@ -214,7 +214,7 @@ Rehooked builds the new prompts from your game files on first launch.
 
 Continue appears above New Game once you have a save and directly loads the latest. The game originally has 32 manual save slots. GOW3rehooked raises that to 64. The save and load screens let you duplicate or delete saves. Open Save Folder opens the selected save in your file manager.
 
-On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, choose **Options → Remap Controls** from the title menu and switch to **Tools → Import saves**.
+On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, choose **Options → Tools → Import saves** from the title menu.
 
 If the automatic search doesn't find your saves, extract any ZIP you have and choose the `CUSA…` folder, its parent, or a save slot directly inside it. Select the source that made the saves. SpartanPort exports pair each slot with a `<slot>.sce_sys` folder.
 
@@ -293,7 +293,7 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 - “YOUR GAME IS COMPRESSED” means the folder holds a packaged game. Extract it first.
 - “YOUR GAME IS NOT VERSION 1.02” means the game needs its 1.02 update, or is not the European (CUSA01715) or American (CUSA01623) release.
 - If the game crashed before reaching the title menu, the next launch offers to reset your settings. Answer Yes if the crashes began after you changed one.
-- To restore defaults, open **Options → Remap Controls** and switch to **Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
+- To restore defaults, open **Options → Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
 - Windows Security reporting `gow3.exe` as `Trojan:Win32/Wacatac.B!ml` is a false positive that hit the small launchers of v0.1.5 to v0.2.1. Install the latest release, which no longer has them.
 
 ## Reporting bugs

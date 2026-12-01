@@ -19,6 +19,8 @@
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)
 011efe10	SetFrameRate	rate 013CDC80, int rate 02A77F30, dt 013CDCA0 = 1/rate and the 4 channels 013CDCB0 (detoured by the port)
+011f0530	IsTrophyUnlocked	Reads the game trophy unlock bit for an ID
+011f0560	QueueTrophyUnlock	Queues an unlock by trophy ID for the game worker
 011f07d0	WaitGpuFrame	waits until the GPU frame label [024B92F0] >= frame counter 02A780A4 + arg (-1 from 011F0930), polling usleep(30); accumulates the wait TSC in 02A78098
 011f0930	FrameGpuSync	RunFrame mid-frame: WaitGpuFrame(-1) when mode > 1, then job kicks
 0120c350	PadRead	scePadReadState -> PS3-style mask + pressures
