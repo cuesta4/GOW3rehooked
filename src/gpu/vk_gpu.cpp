@@ -1708,7 +1708,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         for (auto& b : r.blocks) {
             for (auto [g, need] : b.resync)
                 if (u64& have = uploaded[g]; have < need) have = need, up.push_back(g);
-            if (!up.empty()) {
+            const bool need_lazy = !b.lazy.empty() && std::any_of(b.lazy.begin(), b.lazy.end(), [&](const auto& e) {
+                return !materialized.contains(e.first.seq);
+            });
+            if (!up.empty() || need_lazy) {
                 execute(), left_open = nullptr;
                 for (VkImage x : pend_w) Impl::Add(pend_wv, x);
                 pend_w.clear(), pend_r.clear();
@@ -1716,8 +1719,12 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 r.TempLabel(r.primary, "resync");
                 Impl::Barrier(r.primary, true);    // the blocks before may still sample them
                 for (auto& [w, learn] : b.lazy)
-                    if (materialized.insert(w.seq).second) r.Materialize(r.primary, w, learn);
-                r.Upload(r.primary, up, nullptr, 0, std::none_of(up.begin(), up.end(), [&](auto* g) { return vs_up.contains(g); }));
+                    if (materialized.insert(w.seq).second) r.Materialize(r.primary, w, learn), pend_wv.clear();
+                if (!up.empty()) {
+                    const bool frag = std::none_of(up.begin(), up.end(), [&](auto* g) { return vs_up.contains(g); });
+                    r.Upload(r.primary, up, nullptr, 0, frag);
+                    if (!frag) pend_wv.clear();
+                }
                 r.TempLabelEnd(r.primary);
             }
             if (!b.cb) continue;
