@@ -217,12 +217,6 @@ bool Renderer::Impl::Setup(std::string& error) {
     vkCreateFence(dev, &fci, nullptr, &fence), vkCreateFence(dev, &fci, nullptr, &flight.fence);
     const VkSemaphoreCreateInfo semi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (VkSemaphore* s : {&copied, &flight.copied, &rendered, &flight.rendered, &bound_sem, &flight.bound_sem}) vkCreateSemaphore(dev, &semi, nullptr, s);
-    const VkSemaphoreTypeCreateInfo tci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
-    const VkSemaphoreCreateInfo tsemi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci};
-    if (vkCreateSemaphore(dev, &tsemi, nullptr, &timeline) == VK_SUCCESS)
-        retire_waiter = std::jthread([this](const std::stop_token& stop) { RetireWaitLoop(stop); });
-    else
-        timeline = VK_NULL_HANDLE;
     if (copy_family != ~0u) {
         vkGetDeviceQueue(dev, copy_family, 0, &xfer);
         if (fp[copy_family].queueCount > 1 && !apu_paths) vkGetDeviceQueue(dev, copy_family, 1, &rbq);
@@ -305,41 +299,8 @@ bool Renderer::Impl::Setup(std::string& error) {
 }
 
 Renderer::Renderer() : d(std::make_unique<Impl>()) {}
-void Renderer::Impl::RetireWaitLoop(const std::stop_token& stop) {
-#ifdef _WIN32
-    SetThreadDescription(GetCurrentThread(), L"GOW3 retire");
-#else
-    Common::SetCurrentThreadName("GOW3 retire");
-#endif
-    u64 done = 0;
-    while (!stop.stop_requested()) {
-        u64 target = 0;
-        {
-            std::unique_lock lk(retire_lock);
-            retire_cv.wait(lk, stop, [&] { return retire_target > done; });
-            if (stop.stop_requested()) return;
-            target = retire_target;
-        }
-        const VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &timeline, &target};
-        const VkResult wr = vkWaitSemaphores(dev, &wi, 50'000'000);
-        if (wr == VK_TIMEOUT) continue;
-        done = target;
-        std::function<void()> notify;
-        {
-            std::scoped_lock lk(retire_lock);
-            notify = fence_ready;
-        }
-        if (notify) notify();
-        if (wr < 0) return;  // VK_ERROR_DEVICE_LOST: wakeup lets Retired() report on the GPU thread
-    }
-}
 Renderer::~Renderer() {
     if (!d->dev) return;
-    if (d->retire_waiter.joinable()) {
-        d->retire_waiter.request_stop();
-        d->retire_cv.notify_all();
-        d->retire_waiter.join();
-    }
     {
         std::scoped_lock lock(d->pool_lock);
         d->pool_stop = true;
@@ -389,7 +350,6 @@ Renderer::~Renderer() {
         vkDestroyFence(d->dev, d->fence, nullptr), vkDestroySemaphore(d->dev, d->copied, nullptr), vkDestroySemaphore(d->dev, d->rendered, nullptr),
             vkDestroySemaphore(d->dev, d->bound_sem, nullptr);
     }
-    if (d->timeline) vkDestroySemaphore(d->dev, d->timeline, nullptr);
     if (d->copy_pool) vkDestroyCommandPool(d->dev, d->copy_pool, nullptr);
     for (auto* b : {&d->probe_buf, &d->vertex_probe, &d->index_probe, &d->probe_scratch}) d->FreeBuffer(*b);
     for (auto& b : d->probe_old_bufs) d->FreeBuffer(b);
@@ -1440,13 +1400,6 @@ bool Renderer::Retired() {
     return !d->flight.busy;
 }
 
-void Renderer::SetFenceReady(std::function<void()> on_ready) {
-    std::scoped_lock lk(d->retire_lock);
-    d->fence_ready = std::move(on_ready);
-}
-
-bool Renderer::HasTimelineWaiter() const { return d->timeline != VK_NULL_HANDLE; }
-
 void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<u64, u64>> deferred,
                       const std::function<void()>& staged) {
     Impl& r = *d;
@@ -1883,7 +1836,6 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     const bool has_binds = !r.pending_binds.empty();
     VkPipelineStageFlags wait_stages[2]{};
     VkSemaphore waits[2]{};
-    const u64 wait_vals[2]{0, 0};
     u32 wait_count = 0;
     if (need_xfer) {
         waits[wait_count] = r.copied;
@@ -1894,12 +1846,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         waits[wait_count] = r.bound_sem;
         wait_stages[wait_count++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
-    const u64 next_tv = r.timeline ? ++r.timeline_value : 0;
-    const VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, wait_count, wait_count ? wait_vals : nullptr,
-                                            1, &next_tv};
-    const bool signal_tl_on_main = !rb_async && r.timeline != VK_NULL_HANDLE;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, signal_tl_on_main ? &tsi : nullptr, wait_count, waits, wait_stages, 2, both,
-                    rb_async ? 1u : (signal_tl_on_main ? 1u : 0u), rb_async ? &r.rendered : &r.timeline};
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wait_count, waits, wait_stages, 2, both, rb_async ? 1u : 0u, &r.rendered};
     {
         std::scoped_lock lock(*r.queue_lock);
         if (has_binds) {
@@ -1918,10 +1865,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     }
     if (rb_async) {
         const VkPipelineStageFlags rb_wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        const u64 rb_wait_val = 0;
-        const VkTimelineSemaphoreSubmitInfo rtsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 1, &rb_wait_val, 1, &next_tv};
-        const VkSubmitInfo ri{VK_STRUCTURE_TYPE_SUBMIT_INFO, r.timeline ? &rtsi : nullptr, 1, &r.rendered, &rb_wait_stage, 1, &r.rb_cmd,
-                              r.timeline ? 1u : 0u, &r.timeline};
+        const VkSubmitInfo ri{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &r.rendered, &rb_wait_stage, 1, &r.rb_cmd};
         std::scoped_lock lock(r.rbq_lock);
         temp_call = "readback submit", r.TempLost("readback submit", vkQueueSubmit(r.rbq, 1, &ri, r.fence)), temp_call = nullptr;
         if (r.temp_lost.load(std::memory_order_relaxed)) return;
@@ -1972,13 +1916,6 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     r.TrimFrameBuffers();
     GOW3_DIAG r.stats.record_ms = ms(t_begin, t_recorded), r.stats.gpu_ms = retire_ms;
     if (r.stats.trace) r.Retire();  // probes below, and the dump reads the targets
-    if (r.flight.busy && r.timeline && next_tv) {
-        {
-            std::scoped_lock lk(r.retire_lock);
-            r.retire_target = next_tv;
-        }
-        r.retire_cv.notify_one();
-    }
     // This frame's query blocks get the last retired frame's counts, in order: the CPU reads them two frames later, past
     // the label after this Submit (this frame's own counts arrive only with the next one, after that read may have run).
     if (!r.stats.replay)

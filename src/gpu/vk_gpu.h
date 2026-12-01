@@ -190,10 +190,6 @@ public:
     // Submit; true when no frame is in flight. The game reads some of them back within a frame: its exposure loop
     // (FUN_011711d0) reads the scene's luminance, and a frame of extra delay makes the lighting pulse.
     bool Retired();
-    // Event-driven retirement: `on_ready` runs on the timeline waiter thread when the frame in flight completes on the GPU
-    // (must only wake waiters; never accesses Renderer state directly).
-    void SetFenceReady(std::function<void()> on_ready);
-    bool HasTimelineWaiter() const;
 
     // ---- Inspection and diagnostics ----
     std::vector<Image> ReadTargets();  // every render target, after the last Submit
