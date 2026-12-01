@@ -178,7 +178,7 @@ public:
 
     // ---- Frame submission and retirement ----
     // Runs one frame: segments in chain order, registers carried over from the previous frame.
-    // Live: `deferred` guest spans (17 MB in all, out to whole pages) are staged after recording, only in the 512-byte blocks the
+    // Live: `deferred` guest spans (33 MB in all, out to whole pages) are staged after recording, only in the 512-byte blocks the
     // frame's work gave Track; `staged` runs once they are read (the caller may let them change from then on).
     void Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<std::uint64_t, std::uint64_t>> deferred = {},
                 const std::function<void()>& staged = {});
