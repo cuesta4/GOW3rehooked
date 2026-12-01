@@ -150,6 +150,15 @@ void PS4_SYSV_ABI WaitSpinFlag(const std::atomic<s32>* flag, u32 want_nonzero) {
 
 void PS4_SYSV_ABI WaitJobs(const std::atomic<s32>* pending) { WaitSpinFlag(pending, 0); }
 
+// 011A1430 (`eop_thread`) writes the flipped buffer index to *(DAT_024B92F0 + 0x28), freeing the GPU thread's WAIT_REG_MEM.
+// Notify it immediately instead of waiting for its sleep poll interval.
+void* PS4_SYSV_ABI OnFlipLabelDone(s32 index) {
+    auto* const label = reinterpret_cast<s64*>(*Guest<u64*>(0x14b92f0) + 0x28);
+    std::atomic_ref(*label).store(s64(index), std::memory_order_release);
+    GpuThread::NotifyWaitRegMem(reinterpret_cast<u64>(label));
+    return *Guest<void**>(0x14ba5f0);
+}
+
 void AddSpinPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches) {
     void* page{};
     if (eboot.memory->MapMemory(&page, guest_base, 0x4000, Core::MemoryProt::CpuReadWrite, Core::MemoryMapFlags::NoFlags,
@@ -450,6 +459,15 @@ void AddFrameHooks(Detours& detours, const Config& config) {
 void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, const Config& config) {
     if (config.fps > 60) AddMotionSoundPatches(eboot, patches);
     AddSpinPatches(eboot, patches);
+    // 011A1430 (`eop_thread`) flip label store + wakeup for GpuThread::WaitRegMem.
+    {
+        std::vector<u8> call{0x89, 0xdf, 0x4c, 0x89, 0xe3, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0, 0x90, 0x90, 0x90, 0x90};
+        const auto target = reinterpret_cast<u64>(&OnFlipLabelDone);
+        std::memcpy(call.data() + 7, &target, sizeof(target));
+        patches.push_back({0x1a14be,
+                           {0x48, 0x63, 0xc3, 0x4c, 0x89, 0xe3, 0x49, 0x8b, 0x4d, 0x00, 0x48, 0x89, 0x41, 0x28, 0x48, 0x8b, 0x05, 0x1d, 0x91, 0x31, 0x01},
+                           std::move(call)});
+    }
     // The job queue's three spin loops ([mov ecx, 1;] xor eax, eax; lock cmpxchg [DAT_024ba6e0], rcx; test rax, rax; jnz),
     // each replaced whole by `mov rax, LockJobQueue; call rax`: only callee-saved registers are live past them.
     for (const auto& [rva, loop] : std::initializer_list<std::pair<u64, std::vector<u8>>>{
