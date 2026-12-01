@@ -127,8 +127,8 @@ void Fence(u64 address, u32 data_sel, u32 int_sel, u64 data) {
     Common::NotifyGpuWrite();
 }
 
-bool Test(const u32* p) {
-    const u32 value = Load(u64(p[1] & ~3u) | u64(p[2]) << 32) & p[4], ref = p[3];
+bool TestVal(const u32* p, u32 raw) {
+    const u32 value = raw & p[4], ref = p[3];
     switch (p[0] & 7) {
     case 1: return value < ref;
     case 2: return value <= ref;
@@ -167,21 +167,28 @@ bool Execute(u32 header, const u32* p, u32 payload) {
         break;
     case WaitRegMem:
         if (p[0] >> 4 & 1) {
-            const auto t_wait = DiagNow();
-            bool waited = false;
-            // Labels written by guest threads (flip handlers) land within a vblank: a short yield spin catches the quick
-            // ones, then high-resolution timer sleeps (no 1 ms OS granularity) instead of burning a core until the vblank.
-            for (auto start = std::chrono::steady_clock::now(); !Test(p);) {
-                waited = true;
-                if (auto* r = live.load(std::memory_order_acquire)) r->Retired();
-                std::chrono::steady_clock::now() - start < std::chrono::microseconds(200)
-                    ? std::this_thread::yield()
-                    : void(Common::AccurateSleep(std::chrono::microseconds(100), nullptr, false, false));
-            }
-            if (waited) GOW3_DIAG {
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait).count();
-                temp_waits.n++, temp_waits.ms += ms;
-                temp_waits.addr = u64(p[1] & ~3u) | u64(p[2]) << 32, temp_waits.ref = p[3], temp_waits.fn = p[0] & 7;
+            const u64 addr = u64(p[1] & ~3u) | u64(p[2]) << 32;
+            u32 cur = Load(addr);
+            if (!TestVal(p, cur)) {
+                const auto t_wait = DiagNow();
+                auto* const r = live.load(std::memory_order_acquire);
+                // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem; short wait keeps Retired()
+                // responsive while the frame in flight is still busy on the GPU.
+                do {
+                    const bool busy = r && !r->Retired();
+                    const u32 timeout_ms = busy ? 1u : 2u;
+#ifdef _WIN32
+                    WaitOnAddress(reinterpret_cast<void*>(addr), &cur, sizeof(cur), timeout_ms);
+#else
+                    Common::FutexWait(*reinterpret_cast<std::atomic<u32>*>(addr), cur, std::chrono::milliseconds(timeout_ms));
+#endif
+                    cur = Load(addr);
+                } while (!TestVal(p, cur));
+                GOW3_DIAG {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait).count();
+                    temp_waits.n++, temp_waits.ms += ms;
+                    temp_waits.addr = addr, temp_waits.ref = p[3], temp_waits.fn = p[0] & 7;
+                }
             }
         }
         break;
@@ -556,6 +563,15 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
           if (S4::enabled) S4::Arm();
       }); }
     queue_cv.notify_one();
+}
+
+void NotifyWaitRegMem(u64 address) {
+    if (!address) return;
+#ifdef _WIN32
+    WakeByAddressAll(reinterpret_cast<void*>(address));
+#else
+    Common::FutexWakeAll(reinterpret_cast<std::atomic<u32>*>(address));
+#endif
 }
 
 void AwaitCopies() {
