@@ -22,6 +22,7 @@ void LinkSymbolImpl(Core::Loader::SymbolsResolver* sym, const char* nid, const c
 }
 namespace Libraries {
 namespace Videodec { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+namespace NpTrophy { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
     Kernel::RegisterLib(sym);
     SysModule::RegisterLib(sym);
@@ -34,6 +35,7 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
     Ajm::RegisterLib(sym);
     Videodec::RegisterLib(sym);
     PlayGo::RegisterLib(sym);
+    NpTrophy::RegisterLib(sym);
     SaveData::RegisterLib(sym);
     SaveData::Dialog::RegisterLib(sym);
     AppContent::RegisterLib(sym);

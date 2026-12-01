@@ -21,6 +21,7 @@
 #include "orbis/common/elf_info.h"
 #include "orbis/core/emulator_settings.h"
 #include "ui/imgui_core.h"
+#include "ui/trophies.h"
 #include "ui/translation.h"
 #include "input/controller.h"
 #include "input/input_handler.h"
@@ -605,6 +606,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     DumpArchive::Flush();
     Gpu::ShaderCache::Instance().Finish();  // device destructors do not run: the cache's dictionary and the recipes' report end here
     Gpu::Recipes::Instance().Report();
+    Trophies::FlushProgressOnExit();
     try { FlushLog(log_path); } catch (...) {}
     EndLaunch();
 #ifndef _WIN32

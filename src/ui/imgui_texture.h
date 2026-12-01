@@ -4,7 +4,7 @@
 #pragma once
 
 #include <filesystem>
-#include <vector>
+#include <span>
 #include <imgui.h>
 
 #include "orbis/common/types.h"
@@ -27,7 +27,7 @@ public:
         u32 height;
     };
 
-    static RefCountedTexture DecodePngTexture(std::vector<u8> data);
+    static RefCountedTexture DecodePngTexture(std::span<const u8> data, int max_side = 0);
 
     static RefCountedTexture DecodePngFile(const std::filesystem::path& path);
 

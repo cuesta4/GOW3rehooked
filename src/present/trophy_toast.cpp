@@ -71,7 +71,8 @@ void DrawToast(const Trophy& trophy, float alpha) {
     const ImVec2 icon_hi = icon_lo + ImVec2{box};
     list->AddRectFilled(icon_lo, icon_hi, Fade(IM_COL32(34, 24, 19, 255), alpha), 2.0f * scale);
     const auto image = trophy.icon.GetTexture();
-    if (image.width && image.height && image.im_id.GetTexID() != ImTextureID_Invalid) {
+    // The backend uploads registered textures before drawing, even when their GPU ID is still pending.
+    if (image.im_id._TexData && image.im_id._TexData->RefCount != 0) {
         const float fit = (box - 2 * stroke) / float(std::max(image.width, image.height));
         const ImVec2 extent{fit * image.width, fit * image.height};
         const ImVec2 start = (icon_lo + icon_hi - extent) * 0.5f;
