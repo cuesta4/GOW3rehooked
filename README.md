@@ -89,7 +89,7 @@ The game stores its settings, saves and diagnostics in `_rehooked_`:
 | Path | Contents |
 | --- | --- |
 | `settings/config.cfg` | Your Rehooked settings. See [Tools](#tools) for the in-game reset. |
-| `saves/` | Your saves |
+| `saves/` | Your saves and trophies |
 | `shader_cache/` | Translated shaders, and the shader recipes from the ZIP, which grow as you play |
 | `textures/R_UI.PROMPTS.WAD` | Cache for the [3D interaction prompts](#3d-interaction-prompts) |
 | `gow3.log` | A log, which grows with every launch |
@@ -156,7 +156,7 @@ Both modes are described under [Settings](#settings).
 You can play with a gamepad or with keyboard and mouse. From the title menu or during play, open **Options → Controls → Remap Controls** to change bindings. **Tools**, **Cheats and Patches**, and **Help** open directly from **Options**.
 
 - [**Tools**](#tools) schedules shader compilation, imports saves and restores the default Rehooked settings.
-- **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key.
+- **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key. **Keep Mouse Cursor Hidden** hides the cursor in the game window even while the mouse moves.
 - **Cheats and Patches** holds cheats. They apply as soon as you change them and stay as you left them for the next launch.
 - **Help** explains each Rehooked setting.
 
@@ -166,7 +166,7 @@ Press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page 
 
 The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or DualSense, and Xbox-style buttons for other gamepads.
 
-Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (the original strength).
+Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (the original strength). Turn on **Options → Audio → Silence on Background** to mute the game while its window is in the background.
 
 | Option | What it does |
 | --- | --- |
@@ -209,6 +209,10 @@ Rehooked builds the new prompts from your game files on first launch.
 | Compile shaders | Choose **Schedule compilation** to start an AOT shader preparation pass on the next launch, including when your saved shader mode is JIT. |
 | Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
 | Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
+
+### Trophies
+
+The game's 35 trophies unlock as you play, each with a notification. From the title menu, open **Treasures → Trophies** to see which ones you have.
 
 ### Menus and saves
 
