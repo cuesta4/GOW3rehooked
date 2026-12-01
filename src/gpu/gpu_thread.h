@@ -23,6 +23,8 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
 // submits a frame during the next one and checks the GPU's progress only mid-frame (label F−2), after its first updates
 // already rewrote that arena; the real GPU has read it by then.
 void AwaitCopies();
+// Wakes any GPU thread WaitRegMem waiting on `address`.
+void NotifyWaitRegMem(u64 address);
 // The arena descriptors FlipArenas holds aside this pass (the half, the 1 MB one), from the game's main thread: regions too.
 void SetSpareArenas(u64 half, u64 small);
 

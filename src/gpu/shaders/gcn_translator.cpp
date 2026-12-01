@@ -168,6 +168,318 @@ std::pair<u32, u32> VWrites(const Inst& i) {
     }
 }
 constexpr u32 kConstBytes = 4096;  // a program's constants in its draw table, at most (the prelude's Table0/Table1 hold 4096 dwords)
+constexpr u8 kCandCap = 8;
+
+struct Cand {
+    Path p;
+    u32 delta = 0;
+    bool hi = false;
+    bool operator==(const Cand&) const = default;
+};
+struct CandSet {
+    std::array<Cand, kCandCap> v{};
+    u8 n = 0;
+    bool Add(const Cand& c) {
+        for (u8 k = 0; k < n; ++k)
+            if (v[k] == c) return false;
+        if (n >= kCandCap) return false;
+        v[n++] = c;
+        return true;
+    }
+    bool Merge(const CandSet& o) {
+        bool ch = false;
+        for (u8 k = 0; k < o.n; ++k) ch |= Add(o.v[k]);
+        return ch;
+    }
+    bool Has(const Cand& c) const {
+        for (u8 k = 0; k < n; ++k)
+            if (v[k] == c) return true;
+        return false;
+    }
+};
+struct CarryItem {
+    Path p;
+    u32 old_delta = 0, new_delta = 0;
+    bool operator==(const CarryItem&) const = default;
+};
+struct CarrySet {
+    std::array<CarryItem, kCandCap> v{};
+    u8 n = 0;
+    bool Add(const CarryItem& c) {
+        for (u8 k = 0; k < n; ++k)
+            if (v[k] == c) return false;
+        if (n >= kCandCap) return false;
+        v[n++] = c;
+        return true;
+    }
+    bool Merge(const CarrySet& o) {
+        bool ch = false;
+        for (u8 k = 0; k < o.n; ++k) ch |= Add(o.v[k]);
+        return ch;
+    }
+};
+struct ProvenanceState {
+    std::array<CandSet, 104> sgpr{};
+    CarrySet carry{};
+    std::map<u32, CandSet> lanes;
+};
+
+// Propagates user-data descriptor and pointer provenance across the full CFG (branches, loops, cmov/cselect, VGPR lanes,
+// and 64-bit constant pointer offsets) so every buffer V# and mirror s_load_dword* reaches `Track()`.
+void CollectMirrorProvenance(const Program& p, Analysis& a) {
+    if (p.insts.empty()) return;
+    struct Block {
+        size_t from = 0, to = 0;
+        u32 succ[2]{};
+        u8 nsucc = 0;
+    };
+    const size_t n_inst = p.insts.size();
+    std::vector<u8> leader(n_inst, 0);
+    leader[0] = 1;
+    for (size_t k = 0; k < n_inst; ++k) {
+        const Inst& i = p.insts[k];
+        if (p.labels.contains(i.pc)) leader[k] = 1;
+        if ((IsBranch(i) || (i.enc == SOPP && i.op == 1)) && k + 1 < n_inst) leader[k + 1] = 1;
+    }
+    std::vector<Block> blocks;
+    std::unordered_map<u32, u32> pc_block;
+    for (size_t k = 0; k < n_inst;) {
+        const u32 bi = u32(blocks.size());
+        pc_block[p.insts[k].pc] = bi;
+        size_t end = k + 1;
+        while (end < n_inst && !leader[end]) ++end;
+        blocks.push_back({k, end});
+        k = end;
+    }
+    for (u32 b = 0; b < blocks.size(); ++b) {
+        const Inst& last = p.insts[blocks[b].to - 1];
+        const bool no_fallthrough = last.enc == SOPP && (last.op == 1 || last.op == 2);
+        if (!no_fallthrough && b + 1 < blocks.size()) blocks[b].succ[blocks[b].nsucc++] = b + 1;
+        if (IsBranch(last)) {
+            if (const auto it = pc_block.find(Target(last)); it != pc_block.end()) {
+                const u32 tgt = it->second;
+                if (blocks[b].nsucc == 0 || blocks[b].succ[0] != tgt) blocks[b].succ[blocks[b].nsucc++] = tgt;
+            }
+        }
+    }
+
+    auto add_buf = [&](const Path& path) {
+        if (std::find(a.buffers.begin(), a.buffers.end(), path) == a.buffers.end()) a.buffers.push_back(path);
+    };
+    auto add_ptr = [&](const Path& path, u32 lo, u32 hi) {
+        if (hi <= lo) return;
+        a.ptrs.push_back({path, lo, hi});
+    };
+    auto add_untracked = [&](u32 pc) {
+        if (std::find(a.untracked.begin(), a.untracked.end(), pc) == a.untracked.end()) a.untracked.push_back(pc);
+    };
+
+    auto step = [&](ProvenanceState& st, const Inst& i, bool collect) {
+        auto kill_s = [&](u32 r, u32 n) {
+            for (u32 k = 0; k < n && r + k < 104; ++k) st.sgpr[r + k].n = 0;
+        };
+        auto imm_u32 = [&](u32 s, u32& out) {
+            if (s >= 128 && s <= 192) return out = s - 128, true;
+            if (s == 255) return out = i.lit, true;
+            return false;
+        };
+        auto runs4 = [&](u32 r, auto&& fn) {
+            if (r + 4 > 104) return;
+            for (u8 k = 0; k < st.sgpr[r].n; ++k) {
+                const Cand& c = st.sgpr[r].v[k];
+                if (c.delta || c.hi) continue;
+                if (st.sgpr[r + 1].Has({Next(c.p, 1), 0, false}) && st.sgpr[r + 2].Has({Next(c.p, 2), 0, false}) &&
+                    st.sgpr[r + 3].Has({Next(c.p, 3), 0, false}))
+                    fn(c.p);
+            }
+        };
+        auto runs2_ptr = [&](u32 r, auto&& fn) {
+            if (r + 2 > 104) return;
+            for (u8 k = 0; k < st.sgpr[r].n; ++k) {
+                const Cand& c = st.sgpr[r].v[k];
+                if (!c.hi && st.sgpr[r + 1].Has({Next(c.p, 1), c.delta, c.delta != 0})) fn(c.p, c.delta);
+            }
+        };
+        if (!(i.enc == VALU && i.op == 258))
+            for (auto [r, n] = VWrites(i); n; --n, ++r)
+                std::erase_if(st.lanes, [&](const auto& l) { return (l.first >> 6) == r; });
+        const bool clobbers_scc = (i.enc == SOP1 && !(i.op >= 3 && i.op <= 6) && i.op != 32 && i.op != 33) ||
+                                  (i.enc == SOP2 && i.op != 0 && i.op != 10 && i.op != 11) ||
+                                  (i.enc == SOPK && i.op != 0 && i.op != 2 && i.op != 16) || i.enc == SOPC;
+        switch (i.enc) {
+        case SOP1:
+            if (i.op == 3) {
+                const CandSet t = i.src[0] < 104 ? st.sgpr[i.src[0]] : CandSet{};
+                if (i.dst < 104) st.sgpr[i.dst] = t;
+            } else if (i.op == 4) {
+                const CandSet t0 = i.src[0] < 103 ? st.sgpr[i.src[0]] : CandSet{};
+                const CandSet t1 = i.src[0] < 103 ? st.sgpr[i.src[0] + 1] : CandSet{};
+                if (i.dst < 103) st.sgpr[i.dst] = t0, st.sgpr[i.dst + 1] = t1;
+                else kill_s(i.dst, 2);
+            } else if (i.op == 5) {
+                if (i.src[0] < 104 && i.dst < 104) st.sgpr[i.dst].Merge(st.sgpr[i.src[0]]);
+            } else if (i.op == 6) {
+                if (i.src[0] < 103 && i.dst < 103) {
+                    const CandSet t0 = st.sgpr[i.src[0]], t1 = st.sgpr[i.src[0] + 1];
+                    st.sgpr[i.dst].Merge(t0), st.sgpr[i.dst + 1].Merge(t1);
+                }
+            } else {
+                kill_s(i.dst, Is64(i) ? 2 : 1);
+            }
+            break;
+        case SOP2:
+            if (i.op == 0) {
+                st.carry.n = 0;
+                CandSet out;
+                u32 s_reg = ~0u, imm = 0;
+                if (i.src[0] < 104 && imm_u32(i.src[1], imm)) s_reg = i.src[0];
+                else if (i.src[1] < 104 && imm_u32(i.src[0], imm)) s_reg = i.src[1];
+                if (s_reg != ~0u) {
+                    for (u8 k = 0; k < st.sgpr[s_reg].n; ++k) {
+                        const Cand& c = st.sgpr[s_reg].v[k];
+                        if (!c.hi && imm <= 0xFFFFFFFFu - c.delta)
+                            out.Add({c.p, c.delta + imm, false}), st.carry.Add({c.p, c.delta, c.delta + imm});
+                    }
+                }
+                if (i.dst < 104) st.sgpr[i.dst] = out;
+            } else if (i.op == 4) {
+                CandSet out;
+                u32 s_reg = ~0u, imm = ~0u;
+                if (i.src[0] < 104 && imm_u32(i.src[1], imm) && imm == 0) s_reg = i.src[0];
+                else if (i.src[1] < 104 && imm_u32(i.src[0], imm) && imm == 0) s_reg = i.src[1];
+                if (s_reg != ~0u && st.carry.n) {
+                    for (u8 k = 0; k < st.carry.n; ++k) {
+                        const CarryItem& ci = st.carry.v[k];
+                        const Path hi_p = Next(ci.p, 1);
+                        if (st.sgpr[s_reg].Has({hi_p, ci.old_delta, ci.old_delta != 0})) out.Add({hi_p, ci.new_delta, ci.new_delta != 0});
+                    }
+                }
+                if (i.dst < 104) st.sgpr[i.dst] = out;
+            } else if (i.op == 10) {
+                CandSet out;
+                if (i.src[0] < 104) out.Merge(st.sgpr[i.src[0]]);
+                if (i.src[1] < 104) out.Merge(st.sgpr[i.src[1]]);
+                if (i.dst < 104) st.sgpr[i.dst] = out;
+            } else if (i.op == 11) {
+                CandSet t0, t1;
+                if (i.src[0] < 103) t0.Merge(st.sgpr[i.src[0]]), t1.Merge(st.sgpr[i.src[0] + 1]);
+                if (i.src[1] < 103) t0.Merge(st.sgpr[i.src[1]]), t1.Merge(st.sgpr[i.src[1] + 1]);
+                if (i.dst < 103) st.sgpr[i.dst] = t0, st.sgpr[i.dst + 1] = t1;
+                else kill_s(i.dst, 2);
+            } else {
+                kill_s(i.dst, Is64(i) ? 2 : 1);
+            }
+            break;
+        case SOPK:
+            if (i.op < 3 || i.op > 14) kill_s(i.dst, 1);
+            break;
+        case SMRD: {
+            const u32 n = Sdst(i).second, off = (i.imm ? i.src[1] : i.lit) * 4;
+            const bool fixed = i.imm || i.src[1] == 255, buf = i.op >= 8 && i.op <= 12;
+            bool matched = false;
+            if (buf) {
+                runs4(i.src[0], [&](const Path& path) {
+                    matched = true;
+                    if (collect) add_buf(path);
+                });
+                if (collect && !matched && i.tex < 0) add_untracked(i.pc);
+            } else if (i.op <= 4 && i.tex < 0 && collect) {
+                if (fixed) {
+                    runs2_ptr(i.src[0], [&](const Path& base, u32 delta) {
+                        if (std::uint64_t(delta) + off + 4ull * n <= 0xFFFFFFFFull)
+                            matched = true, add_ptr(base, delta + off, delta + off + 4 * n);
+                    });
+                }
+                if (!matched) add_untracked(i.pc);
+            }
+            if (i.op <= 4 && fixed) {
+                CandSet dst_vals[16]{};
+                runs2_ptr(i.src[0], [&](const Path& base, u32 delta) {
+                    if (base.depth < 3 && std::uint64_t(delta) + off + 4ull * n <= 0xFFFFFFFFull) {
+                        for (u32 k = 0; k < n && i.dst + k < 104; ++k) {
+                            Path q = base;
+                            q.offset[q.depth++] = delta + off + 4 * k;
+                            dst_vals[k].Add({q, 0, false});
+                        }
+                    }
+                });
+                for (u32 k = 0; k < n && i.dst + k < 104; ++k) st.sgpr[i.dst + k] = dst_vals[k];
+            } else {
+                kill_s(i.dst, n);
+            }
+            break;
+        }
+        case VALU:
+            if (i.op < 256 || (i.op >= 293 && i.op <= 298)) kill_s(i.sdst, 2);
+            if (const bool lane = i.src[1] >= 128 && i.src[1] < 192; i.op == 258) {
+                if (lane) st.lanes[i.dst << 6 | (i.src[1] - 128)] = i.src[0] < 104 ? st.sgpr[i.src[0]] : CandSet{};
+                else std::erase_if(st.lanes, [&](const auto& l) { return (l.first >> 6) == i.dst; });
+            } else if (i.op == 257) {
+                const auto it = lane && i.src[0] >= 256 ? st.lanes.find((i.src[0] - 256) << 6 | (i.src[1] - 128)) : st.lanes.end();
+                if (i.dst < 104) st.sgpr[i.dst] = it != st.lanes.end() ? it->second : CandSet{};
+            } else if (i.op == 386) {
+                kill_s(i.dst, 1);
+            }
+            break;
+        case MUBUF: case MTBUF: {
+            const bool mem_op = i.op < 8 || (i.enc == MUBUF && i.op >= 12 && i.op <= 15);
+            bool matched = false;
+            runs4((i.w1 >> 16 & 0x1F) * 4, [&](const Path& path) {
+                matched = true;
+                if (collect) add_buf(path);
+            });
+            if (collect && !matched && mem_op) add_untracked(i.pc);
+            break;
+        }
+        default: break;
+        }
+        if (clobbers_scc) st.carry.n = 0;
+    };
+
+    std::vector<ProvenanceState> in(blocks.size());
+    std::vector<u8> visited(blocks.size(), 0), queued(blocks.size(), 0);
+    std::vector<u32> worklist;
+    for (u32 r = 0; r < p.user_sgprs && r < 16; ++r) in[0].sgpr[r].Add({{u8(r), 0, {}}, 0, false});
+    visited[0] = 1, queued[0] = 1, worklist.push_back(0);
+
+    ProvenanceState cur;
+    for (size_t head = 0; head < worklist.size(); ++head) {
+        const u32 b = worklist[head];
+        queued[b] = 0;
+        cur = in[b];
+        for (size_t k = blocks[b].from; k < blocks[b].to; ++k) step(cur, p.insts[k], false);
+        for (u8 s_idx = 0; s_idx < blocks[b].nsucc; ++s_idx) {
+            const u32 s = blocks[b].succ[s_idx];
+            bool ch = false;
+            if (!visited[s]) {
+                in[s] = cur, visited[s] = 1, ch = true;
+            } else {
+                for (u32 r = 0; r < 104; ++r) ch |= in[s].sgpr[r].Merge(cur.sgpr[r]);
+                ch |= in[s].carry.Merge(cur.carry);
+                for (const auto& [k, cs] : cur.lanes) ch |= in[s].lanes[k].Merge(cs);
+            }
+            if (ch && !queued[s]) queued[s] = 1, worklist.push_back(s);
+        }
+    }
+    for (u32 b = 0; b < blocks.size(); ++b) {
+        if (!visited[b]) continue;
+        cur = in[b];
+        for (size_t k = blocks[b].from; k < blocks[b].to; ++k) step(cur, p.insts[k], true);
+    }
+    // Coalesce overlapping/adjacent pointer ranges per Path.
+    std::sort(a.ptrs.begin(), a.ptrs.end(), [](const PtrRead& x, const PtrRead& y) {
+        return std::tie(x.path.reg, x.path.depth, x.path.offset[0], x.path.offset[1], x.path.offset[2], x.lo, x.hi) <
+               std::tie(y.path.reg, y.path.depth, y.path.offset[0], y.path.offset[1], y.path.offset[2], y.lo, y.hi);
+    });
+    size_t keep = 0;
+    for (const PtrRead& pr : a.ptrs) {
+        if (keep && a.ptrs[keep - 1].path == pr.path && pr.lo <= a.ptrs[keep - 1].hi)
+            a.ptrs[keep - 1].hi = std::max(a.ptrs[keep - 1].hi, pr.hi);
+        else
+            a.ptrs[keep++] = pr;
+    }
+    a.ptrs.resize(keep);
+}
 } // namespace
 
 // A straight-line depth resolve: the same texel's samples 0 and 1 feed a float maximum exported as depth.
@@ -332,9 +644,6 @@ Analysis Analyze(const Input& in) {
         a.slots.push_back({kind, path});
         return s16(a.slots.size() - 1);
     };
-    auto buffer = [&](u32 r) {
-        if (Path path; run(r, 4, path) && std::find(a.buffers.begin(), a.buffers.end(), path) == a.buffers.end()) a.buffers.push_back(path);
-    };
     for (auto& i : p->insts) {
         if (auto j = joins.find(i.pc); j != joins.end())
             for (u32 r = 0; r < 104; ++r) sv[r].same &= !j->second[r];
@@ -355,7 +664,6 @@ Analysis Analyze(const Input& in) {
         case SMRD: {
             const u32 n = Sdst(i).second, off = (i.imm ? i.src[1] : i.lit) * 4;
             const bool fixed = i.imm || i.src[1] == 255, buf = i.op >= 8 && i.op <= 12;
-            if (buf) buffer(i.src[0]);
             Path base;
             if (fixed && (buf || i.op <= 4) && run(i.src[0], buf ? 4 : 2, base) && same(i.src[0], buf ? 4 : 2)) i.tex = group(base, buf, off, n);
             if (i.op <= 4 && fixed && run(i.src[0], 2, base) && base.depth < 3) {
@@ -408,13 +716,13 @@ Analysis Analyze(const Input& in) {
             } else if (store) {
                 return a.error = std::format("buffer store through a descriptor not from user data at {:#x}", i.pc), a;
             }
-            buffer((i.w1 >> 16 & 0x1F) * 4);
             break;
         }
         case VINTRP: a.attrs |= 1ull << (i.w0 >> 10 & 0x3F); break;
         default: break;
         }
     }
+    CollectMirrorProvenance(*p, a);
     // Table places: the groups in order; each load's first dword.
     std::vector<u32> first;
     for (auto& c : a.consts) first.push_back(a.const_dwords), a.const_dwords += (c.hi - c.lo) / 4;
