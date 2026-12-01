@@ -117,39 +117,179 @@ void PS4_SYSV_ABI FlipArenas() {
 }
 
 // 011A5840 (a worker takes a job and returns its node) and 011A5D00 (enqueue) guard the job queue with a bare
-// `lock cmpxchg` loop on DAT_024ba6e0. On the console each of these threads owns a core; here the holder can lose its CPU
-// and the others spin until it runs again. The loops call this instead: test before the exchange, pause between tries
-// and, every ~16 us still held, hand the CPU to whatever is ready on it.
-void PS4_SYSV_ABI LockJobQueue() {
-    const std::atomic_ref lock(*Guest<u64*>(0x14ba6e0));
+// `lock cmpxchg` loop on DAT_024ba6e0, and allocators/workers elsewhere use the same pattern or empty flag spin loops.
+// On the console each of these threads owns a core; here the holder can lose its CPU and the others spin until it runs
+// again. The loops call these instead: pause between tries and, every ~16 us still held, hand the CPU to whatever is ready.
+inline void YieldSpin() {
+#ifdef _WIN32
+    if (!SwitchToThread()) Sleep(0);
+#else
+    std::this_thread::yield();
+#endif
+}
+
+void PS4_SYSV_ABI LockSpin64(u64* raw) {
+    const std::atomic_ref lock(*raw);
     for (u64 start = __rdtsc();;) {
         if (u64 free = 0; !lock.load(std::memory_order_relaxed) && lock.compare_exchange_strong(free, 1)) return;
         _mm_pause();
-        if (__rdtsc() - start > 0x10000) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            std::this_thread::yield();
-#endif
-            start = __rdtsc();
-        }
+        if (__rdtsc() - start > 0x10000) YieldSpin(), start = __rdtsc();
     }
 }
 
-// 011A5E30 waits for a job group's count to reach zero in a bare loop, on a core of its own on the console. Here the
-// waiting thread would keep a processor from the workers it waits for: the same pacing as the lock.
-void PS4_SYSV_ABI WaitJobs(const std::atomic<s32>* pending) {
-    for (u64 start = __rdtsc(); pending->load(std::memory_order_relaxed);) {
+void PS4_SYSV_ABI LockJobQueue() { LockSpin64(Guest<u64*>(0x14ba6e0)); }
+
+void PS4_SYSV_ABI WaitSpinFlag(const std::atomic<s32>* flag, u32 want_nonzero) {
+    for (u64 start = __rdtsc(); (flag->load(std::memory_order_relaxed) != 0) != (want_nonzero != 0);) {
         _mm_pause();
-        if (__rdtsc() - start > 0x10000) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            std::this_thread::yield();
-#endif
-            start = __rdtsc();
-        }
+        if (__rdtsc() - start > 0x10000) YieldSpin(), start = __rdtsc();
     }
+}
+
+void PS4_SYSV_ABI WaitJobs(const std::atomic<s32>* pending) { WaitSpinFlag(pending, 0); }
+
+void AddSpinPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches) {
+    void* page{};
+    if (eboot.memory->MapMemory(&page, guest_base, 0x4000, Core::MemoryProt::CpuReadWrite, Core::MemoryMapFlags::NoFlags,
+                                Core::VMAType::System, "gow3 spin waits"))
+        throw std::runtime_error("Map spin wait stubs");
+    auto* const base = static_cast<u8*>(page);
+    size_t at = 0;
+    auto push = [&](std::span<const u8> b) {
+        std::memcpy(base + at, b.data(), b.size());
+        at += b.size();
+    };
+    auto push_u64 = [&](u64 v) {
+        std::memcpy(base + at, &v, sizeof(v));
+        at += sizeof(v);
+    };
+    auto rel32 = [](uintptr_t end, uintptr_t target) {
+        const auto d = s64(target) - s64(end);
+        if (!std::in_range<s32>(d)) throw std::runtime_error("Spin wait stub out of rel32 range");
+        return s32(d);
+    };
+    auto emit_slow = [&](uintptr_t target) {
+        const u8* const entry = base + at;
+        constexpr u8 pro[]{0x55, 0x48, 0x89, 0xe5, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x48,
+                           0x83, 0xe4, 0xf0, 0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00};
+        push(pro);
+        auto xmm_op = [&](u8 opcode) {
+            for (u32 k = 0; k < 16; ++k) {
+                const u8 reg = u8(k & 7);
+                const u32 off = k * 16;
+                if (k >= 8) base[at++] = 0x44;
+                base[at++] = 0x0f, base[at++] = opcode;
+                if (off == 0) base[at++] = u8((reg << 3) | 4), base[at++] = 0x24;
+                else if (off < 128) base[at++] = u8(0x40 | (reg << 3) | 4), base[at++] = 0x24, base[at++] = u8(off);
+                else base[at++] = u8(0x80 | (reg << 3) | 4), base[at++] = 0x24, std::memcpy(base + at, &off, 4), at += 4;
+            }
+        };
+        xmm_op(0x29);  // movaps [rsp + k*16], xmmk
+        base[at++] = 0x48, base[at++] = 0xb8, push_u64(target), base[at++] = 0xff, base[at++] = 0xd0;
+        xmm_op(0x28);  // movaps xmmk, [rsp + k*16]
+        constexpr u8 epi[]{0x48, 0x8d, 0x65, 0xc8, 0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58, 0x5d, 0xc3};
+        push(epi);
+        return reinterpret_cast<uintptr_t>(entry);
+    };
+    const uintptr_t slow_wait = emit_slow(reinterpret_cast<uintptr_t>(&WaitSpinFlag));
+    const uintptr_t slow_lock = emit_slow(reinterpret_cast<uintptr_t>(&LockSpin64));
+
+    auto patch_call = [&](u64 rva, std::vector<u8> orig, uintptr_t stub) {
+        std::vector<u8> rep(orig.size(), 0x90);
+        const s32 rel = rel32(guest_base + rva + 5, stub);
+        rep[0] = 0xe8, std::memcpy(rep.data() + 1, &rel, sizeof(rel));
+        patches.push_back({rva, std::move(orig), std::move(rep)});
+    };
+
+    // 7 fast-check entry stubs for the 21 worker-completion spin loops: stay in native code when already signaled.
+    struct WaitForm {
+        std::vector<u8> cmp, load_rdi;
+        u8 jcc;
+        bool want_nz;
+    };
+    const WaitForm wait_forms[]{
+        {{0x41, 0x83, 0x7e, 0x0c, 0x00}, {0x49, 0x8d, 0x7e, 0x0c}, 0x75, true},        // 0: [r14+0xc] != 0
+        {{0x41, 0x83, 0x7c, 0x24, 0x0c, 0x00}, {0x49, 0x8d, 0x7c, 0x24, 0x0c}, 0x75, true},  // 1: [r12+0xc] != 0
+        {{0x83, 0x3b, 0x00}, {0x48, 0x89, 0xdf}, 0x75, true},                          // 2: [rbx] != 0
+        {{0x41, 0x83, 0x7d, 0x00, 0x00}, {0x4c, 0x89, 0xef}, 0x75, true},              // 3: [r13] != 0
+        {{0x41, 0x83, 0x3f, 0x00}, {0x4c, 0x89, 0xff}, 0x75, true},                    // 4: [r15] != 0
+        {{0x41, 0x83, 0x3f, 0x00}, {0x4c, 0x89, 0xff}, 0x74, false},                   // 5: [r15] == 0
+        {{0x41, 0x83, 0x3e, 0x00}, {0x4c, 0x89, 0xf7}, 0x74, false},                   // 6: [r14] == 0
+    };
+    uintptr_t wait_stubs[std::size(wait_forms)]{};
+    for (size_t k = 0; k < std::size(wait_forms); ++k) {
+        wait_stubs[k] = reinterpret_cast<uintptr_t>(base + at);
+        const auto& f = wait_forms[k];
+        const u8 slow_len = u8(2 + f.load_rdi.size() + (f.want_nz ? 5 : 2) + 7);
+        push(f.cmp);
+        base[at++] = f.jcc, base[at++] = slow_len;
+        base[at++] = 0x57, base[at++] = 0x56;  // push rdi; push rsi
+        push(f.load_rdi);
+        if (f.want_nz) push(std::initializer_list<u8>{0xbe, 1, 0, 0, 0});
+        else push(std::initializer_list<u8>{0x31, 0xf6});
+        const s32 rel = rel32(reinterpret_cast<uintptr_t>(base + at + 5), slow_wait);
+        base[at++] = 0xe8, std::memcpy(base + at, &rel, sizeof(rel)), at += 4;
+        base[at++] = 0x5e, base[at++] = 0x5f, base[at++] = 0xc3;  // pop rsi; pop rdi; ret
+    }
+    struct WaitSite {
+        u64 rva;
+        std::vector<u8> orig;
+        size_t form;
+    };
+    const WaitSite wait_sites[]{
+        {0x166130, {0x41, 0x83, 0x7e, 0x0c, 0x00, 0x74, 0xf9}, 0},
+        {0x19b650, {0x41, 0x83, 0x7e, 0x0c, 0x00, 0x74, 0xf9}, 0},
+        {0x19c1b0, {0x41, 0x83, 0x7e, 0x0c, 0x00, 0x74, 0xf9}, 0},
+        {0x1bda60, {0x41, 0x83, 0x7e, 0x0c, 0x00, 0x74, 0xf9}, 0},
+        {0x1c33f0, {0x41, 0x83, 0x7e, 0x0c, 0x00, 0x74, 0xf9}, 0},
+        {0x1c3c20, {0x41, 0x83, 0x7c, 0x24, 0x0c, 0x00, 0x74, 0xf8}, 1},
+        {0x1c3fd0, {0x41, 0x83, 0x7c, 0x24, 0x0c, 0x00, 0x74, 0xf8}, 1},
+        {0x2c62a0, {0x83, 0x3b, 0x00, 0x74, 0xfb}, 2},
+        {0x2c62b0, {0x41, 0x83, 0x3f, 0x00, 0x75, 0xfa}, 5},
+        {0x2c89e0, {0x41, 0x83, 0x3e, 0x00, 0x75, 0xfa}, 6},
+        {0x2c8be0, {0x41, 0x83, 0x3f, 0x00, 0x74, 0xfa}, 4},
+        {0x2d47e0, {0x83, 0x3b, 0x00, 0x74, 0xfb}, 2},
+        {0x2d47f0, {0x41, 0x83, 0x3f, 0x00, 0x75, 0xfa}, 5},
+        {0x2d88f0, {0x41, 0x83, 0x7d, 0x00, 0x00, 0x74, 0xf9}, 3},
+        {0x2d8900, {0x41, 0x83, 0x3f, 0x00, 0x75, 0xfa}, 5},
+        {0x2d93f0, {0x83, 0x3b, 0x00, 0x74, 0xfb}, 2},
+        {0x2d9400, {0x41, 0x83, 0x3f, 0x00, 0x75, 0xfa}, 5},
+        {0x2d9550, {0x83, 0x3b, 0x00, 0x74, 0xfb}, 2},
+        {0x2d9560, {0x41, 0x83, 0x3f, 0x00, 0x75, 0xfa}, 5},
+        {0x2d96b0, {0x83, 0x3b, 0x00, 0x74, 0xfb}, 2},
+        {0x2d96c0, {0x41, 0x83, 0x3f, 0x00, 0x75, 0xfa}, 5},
+    };
+    for (const auto& s : wait_sites) patch_call(s.rva, s.orig, wait_stubs[s.form]);
+
+    // 8 heap/allocator spinlocks: uncontended fast path executes `lock cmpxchg` inline without touching XMM/stack.
+    struct LockSite {
+        u64 rva;
+        std::vector<u8> orig, load_rdi;
+    };
+    const LockSite lock_sites[]{
+        {0x18cf80, {0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x48, 0x89, 0xcf}},
+        {0x18dac0, {0x31, 0xc0, 0xf0, 0x49, 0x0f, 0xb1, 0x0a, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x4c, 0x89, 0xd7}},
+        {0x18dc80, {0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x0b, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x48, 0x89, 0xdf}},
+        {0x18dda0, {0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x48, 0x89, 0xcf}},
+        {0x18de80, {0x31, 0xc0, 0xf0, 0x49, 0x0f, 0xb1, 0x3b, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x4c, 0x89, 0xdf}},
+        {0x18e180, {0x31, 0xc0, 0xf0, 0x49, 0x0f, 0xb1, 0x10, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x4c, 0x89, 0xc7}},
+        {0x18e9a0, {0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x19, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x48, 0x89, 0xcf}},
+        {0x18eb60, {0x31, 0xc0, 0xf0, 0x49, 0x0f, 0xb1, 0x09, 0x48, 0x85, 0xc0, 0x75, 0xf4}, {0x4c, 0x89, 0xcf}},
+    };
+    for (const auto& s : lock_sites) {
+        const uintptr_t stub = reinterpret_cast<uintptr_t>(base + at);
+        push(std::span(s.orig).first(7));
+        base[at++] = 0x74, base[at++] = u8(2 + s.load_rdi.size() + 5 + 4);
+        // push rdi; push rsi: scratch to LockSpin64 (SysV, keeps 1 in esi) and live past 7 of the 8 sites (0118DD90's node).
+        base[at++] = 0x57, base[at++] = 0x56;
+        push(s.load_rdi);
+        const s32 rel = rel32(reinterpret_cast<uintptr_t>(base + at + 5), slow_lock);
+        base[at++] = 0xe8, std::memcpy(base + at, &rel, sizeof(rel)), at += 4;
+        base[at++] = 0x5e, base[at++] = 0x5f, base[at++] = 0x31, base[at++] = 0xc0, base[at++] = 0xc3;  // pop rsi; pop rdi; xor eax, eax; ret
+        patch_call(s.rva, s.orig, stub);
+    }
+    if (eboot.memory->Protect(reinterpret_cast<uintptr_t>(page), 0x4000, Core::MemoryProt::CpuRead | Core::MemoryProt::CpuExec))
+        throw std::runtime_error("Protect spin wait stubs");
 }
 
 // Motion sounds compare per-frame movement with cutoffs authored for 59.94 Hz; above it they never start (#9).
@@ -307,6 +447,7 @@ void AddFrameHooks(Detours& detours, const Config& config) {
 
 void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, const Config& config) {
     if (config.fps > 60) AddMotionSoundPatches(eboot, patches);
+    AddSpinPatches(eboot, patches);
     // The job queue's three spin loops ([mov ecx, 1;] xor eax, eax; lock cmpxchg [DAT_024ba6e0], rcx; test rax, rax; jnz),
     // each replaced whole by `mov rax, LockJobQueue; call rax`: only callee-saved registers are live past them.
     for (const auto& [rva, loop] : std::initializer_list<std::pair<u64, std::vector<u8>>>{
