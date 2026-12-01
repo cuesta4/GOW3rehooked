@@ -280,11 +280,11 @@ struct Renderer::Impl {
     std::function<bool(u64, u64)> track;                  // live: makes guest ranges the GPU reads resident (SetTracker), thread-safe
     std::function<u64(u64, const void*, u64)> readback;   // live: GPU-written ranges back to guest memory
     void (*read_observer)(u64, u64) = nullptr;            // live diagnostic observer: unrounded [lo, hi) before page/block align
-    // Submit's deferred spans (both frame half-arenas + 1 MB arena), each with its first word in the bitmaps every recording
-    // thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
+    // Submit's deferred spans (the prepared arenas: the GPU reads about a third of their bytes), each with its first word in
+    // the bitmaps every recording thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
     struct Deferred { u64 lo, hi, word; };
-    static constexpr u64 kDeferredWords = (33ull << 20 >> 15) + 3;  // 33 MB of pages in three spans (both halves + 1 MB)
-    Deferred deferred[3]{};
+    static constexpr u64 kDeferredWords = (17ull << 20 >> 15) + 2;  // 17 MB of pages in two spans
+    Deferred deferred[2]{};
     u32 deferred_n = 0;
     u64 marked_lo = 0, marked_hi = 0;  // the spans' bounds (none: 0, 0)
     static inline std::mutex deferred_lock;
@@ -1032,10 +1032,7 @@ struct Renderer::Impl {
         u32 temp_quiet = 0, scratch_quiet = 0, stage_quiet = 0, rb_quiet = 0;
         std::vector<VkBufferCopy> back;
         std::vector<std::pair<u64, u64>> back_ranges;
-        std::vector<u64> query_blocks;
         bool busy = false;
-        bool replay = false;
-        std::function<void()> on_retired;
         u64 frame = 0;              // its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
         u32 prof_base = kProfQueries, prof_n = 0;  // profile

@@ -142,47 +142,19 @@ bool TestVal(const u32* p, u32 raw) {
     }
 }
 
-struct DeferredFence {
-    u64 address;
-    u32 data_sel;
-    u64 data;
-};
-
-void FlushDeferredFor(std::vector<DeferredFence>* deferred, u64 addr) {
-    if (!deferred || deferred->empty()) return;
-    size_t keep = 0;
-    for (size_t i = 0; i < deferred->size(); ++i) {
-        const DeferredFence& f = (*deferred)[i];
-        const u64 hi = f.address + (f.data_sel == 1 ? 4ull : 8ull);
-        if (addr < hi && f.address < addr + 4) Fence(f.address, f.data_sel, 0, f.data);
-        else (*deferred)[keep++] = f;
-    }
-    deferred->resize(keep);
-}
-
-void Process(const u32* cmd, u64 dwords, std::vector<DeferredFence>* deferred = nullptr);
+void Process(const u32* cmd, u64 dwords);
 // One type-3 packet's effect outside the GPU; true: the rest of its buffer is not executed (a chained INDIRECT_BUFFER).
-bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* deferred = nullptr) {
+bool Execute(u32 header, const u32* p, u32 payload) {
     switch (header >> 8 & 0xff) {
     case IndirectBuffer:
-        Process(reinterpret_cast<const u32*>(u64(p[0]) | u64(p[1] & 0xffff) << 32), p[2] & 0xfffff, deferred);
+        Process(reinterpret_cast<const u32*>(u64(p[0]) | u64(p[1] & 0xffff) << 32), p[2] & 0xfffff);
         return p[2] >> 20 & 1;
-    case EventWriteEop: {
-        const u64 addr = u64(p[1]) | u64(p[2] & 0xffff) << 32;
-        const u32 data_sel = p[2] >> 29, int_sel = p[2] >> 24 & 3;
-        const u64 data = u64(p[3]) | u64(p[4]) << 32;
-        if (deferred && !int_sel) deferred->push_back({addr, data_sel, data});
-        else Fence(addr, data_sel, int_sel, data);
+    case EventWriteEop:
+        Fence(u64(p[1]) | u64(p[2] & 0xffff) << 32, p[2] >> 29, p[2] >> 24 & 3, u64(p[3]) | u64(p[4]) << 32);
         break;
-    }
-    case ReleaseMem: {
-        const u64 addr = u64(p[2]) | u64(p[3]) << 32;
-        const u32 data_sel = p[1] >> 29, int_sel = p[1] >> 24 & 7;
-        const u64 data = u64(p[4]) | u64(p[5]) << 32;
-        if (deferred && !int_sel) deferred->push_back({addr, data_sel, data});
-        else Fence(addr, data_sel, int_sel, data);
+    case ReleaseMem:
+        Fence(u64(p[2]) | u64(p[3]) << 32, p[1] >> 29, p[1] >> 24 & 7, u64(p[4]) | u64(p[5]) << 32);
         break;
-    }
     case EventWriteEos:
         if ((p[2] >> 29) == 2) {
             Store<u32>(u64(p[1]) | u64(p[2] & 0xffff) << 32, p[3]);
@@ -198,7 +170,6 @@ bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* 
     case WaitRegMem:
         if (p[0] >> 4 & 1) {
             const u64 addr = u64(p[1] & ~3u) | u64(p[2]) << 32;
-            FlushDeferredFor(deferred, addr);
             u32 cur = Load(addr);
             if (!TestVal(p, cur)) {
                 const auto t_wait = DiagNow();
@@ -243,7 +214,7 @@ bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* 
     return false;
 }
 
-void Process(const u32* cmd, u64 dwords, std::vector<DeferredFence>* deferred) {
+void Process(const u32* cmd, u64 dwords) {
     for (const u32* end = cmd + dwords; cmd < end;) {
         const u32 header = *cmd, type = header >> 30, payload = (header >> 16 & 0x3fff) + 1;
         if (type == 2) {
@@ -254,7 +225,7 @@ void Process(const u32* cmd, u64 dwords, std::vector<DeferredFence>* deferred) {
         cmd += payload + 1;
         if (type != 3) continue;  // type 0 register writes
         if (S4::enabled) S4::Packet(header, p, payload);
-        if (Execute(header, p, payload, deferred)) return;
+        if (Execute(header, p, payload)) return;
     }
 }
 
@@ -294,8 +265,8 @@ Gpu::Renderer* Renderer() {
 }
 
 // Guest memory a frame's GPU work reads that the CPU rewrites every frame, read at submit (Ghidra VAs, live = VA - 0x01000000
-// + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and both half-arenas + the 1 MB
-// arena, deferred: staged after recording only where the frame's work reads them.
+// + EBOOT base): the data ring slice up to its cursor (+64 KB), offered before recording, and the prepared CPU arenas,
+// deferred: staged after recording, only where the frame's work reads them (a third of the half, none of the 1 MB one).
 struct FrameMemory {
     std::vector<GuestMemory::Range> offer, regions, deferred, guard_arenas, resting_arenas, other_half_arenas;
     u64 rays = 0;  // fxGodRays' occlusion query blocks (2 frame sets of 32 lights, 128 B each), read two frames later
@@ -325,9 +296,11 @@ FrameMemory CaptureFrameMemory() {
         const u64 lo = ring[3 + s * 2], hi = ring[4 + s * 2], cursor = ring[13];
         f.offer.push_back({lo, cursor >= lo && cursor < hi ? std::min(hi, cursor + 0x10000) : hi});
     }
-    // Both half-arenas and the 1 MB arena, deferred (offered when their pages do not fit Submit's 33 MB). Only the spares
-    // retain resting snapshots. All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
+    // Only the prepared half and the 1 MB arena, deferred (offered when their pages do not fit Submit's 17 MB). The other
+    // half and spares retain their snapshots: no draw of the next submit reads what this one did not.
+    // All of them stay regions (never write-protected). Descriptor {u32 front, u32 back offset, u64 base, u64 end}.
     const u64* arenas = reinterpret_cast<const u64*>(delta + kArenaPtrs);
+    const u32 arena_index = *reinterpret_cast<const u32*>(delta + kArenaPtrs - 4) & 1;
     const u64 descs[]{arenas[0], arenas[1], arenas[2], resting[0], resting[1], resting[2], resting[3]};
     for (u64 i = 0, deferred = 0; i < 7; ++i) {
         const auto* desc = reinterpret_cast<const u8*>(descs[i]);
@@ -336,15 +309,18 @@ FrameMemory CaptureFrameMemory() {
         const u64 base = *reinterpret_cast<const u64*>(desc + 8), end = *reinterpret_cast<const u64*>(desc + 16);
         if (!base || end <= base || end - base > (64u << 20)) continue;
         f.regions.push_back({base, end});
-        if (i >= 3) {
-            if (LiveBoom::Wanted(LiveBoom::kEnabled)) f.resting_arenas.push_back({base, end});
+        if (i != arena_index && i != 2) {
+            if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
+                if (i == (1u - arena_index)) f.other_half_arenas.push_back({base, end});
+                else if (i >= 3) f.resting_arenas.push_back({base, end});
+            }
             continue;
         }
         if (LiveBoom::Wanted(LiveBoom::kEnabled)) {
             if (used > 0) f.guard_arenas.push_back({base, base + std::min<u64>(used, cap)});
             if (base + cap < end) f.guard_arenas.push_back({base + cap, end});
         }
-        if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (33u << 20) && GuestMemory::Readable(lo, hi - lo)) {
+        if (const u64 lo = base & ~0xFFFull, hi = (end + 0xFFF) & ~0xFFFull; deferred + (hi - lo) <= (17u << 20) && GuestMemory::Readable(lo, hi - lo)) {
             f.deferred.push_back({base, end}), deferred += hi - lo;
         } else {
             f.offer.push_back({base, base + std::min(used, cap)});
@@ -466,9 +442,7 @@ void Run(const std::stop_token& token) {
                 lock.lock();
             }
             if (!queue_cv.wait(lock, token, ready)) {
-                gpu_stopped.store(true, std::memory_order_release); // under queue_mutex: no submit can be queued after this
-                lock.unlock();
-                if (cur_r) cur_r->Retired();
+                gpu_stopped.store(true, std::memory_order_release);
                 LiveFrame::Shutdown();
                 LiveBoom::Shutdown();
                 return;
@@ -574,9 +548,8 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
               if (submitted.load(std::memory_order_relaxed) > n) temp_late.fetch_add(1, std::memory_order_relaxed);
           }
           Presenter::BeginRender(reflex_frame);
-          Gpu::Renderer* const r = Renderer();
           const std::vector<const u32*>* effects = nullptr;  // the renderer's walk collected the packets Process executes
-          if (r) {
+          if (auto* r = Renderer()) {
               Render(*r, copy, mem, rec, n, false, dump_requested);
               effects = S4::enabled ? nullptr : r->Effects();
               GOW3_DIAG {
@@ -610,17 +583,10 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
           const auto t1 = DiagNow();
           GOW3_DIAG rec.rendered = Clock();
           const auto waits = temp_waits;
-          std::vector<DeferredFence> deferred_fences;
-          auto* const defer = r ? &deferred_fences : nullptr;
           if (effects)
-              for (const u32* h : *effects) Execute(*h, h + 1, (*h >> 16 & 0x3fff) + 1, defer);
+              for (const u32* h : *effects) Execute(*h, h + 1, (*h >> 16 & 0x3fff) + 1);
           else
-              for (auto [dcb, size] : copy) Process(dcb, size, defer);
-          if (r && !deferred_fences.empty()) {
-              r->DeferRetirement([fences = std::move(deferred_fences)] {
-                  for (const DeferredFence& f : fences) Fence(f.address, f.data_sel, 0, f.data);
-              });
-          }
+              for (auto [dcb, size] : copy) Process(dcb, size);
           GOW3_DIAG {
               rec.label_waits = u32(temp_waits.n - waits.n), rec.label_wait_ms = float(temp_waits.ms - waits.ms), rec.processed = Clock();
               Recorder::frames.Commit();

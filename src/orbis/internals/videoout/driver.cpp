@@ -37,21 +37,13 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
 }
 
 #ifdef _WIN32
-VideoOutDriver::~VideoOutDriver() {
-    vblank_thread.request_stop();
-    Common::InterruptSleep(vblank_thread.native_handle());
-    if (vblank_thread.joinable()) vblank_thread.join();
-    std::scoped_lock lk(complete_gate->m);
-    complete_gate->alive = false;
-}
+VideoOutDriver::~VideoOutDriver() = default;
 #else
 VideoOutDriver::~VideoOutDriver() {
     vblank_thread.request_stop();
     flip_notifications.fetch_add(1, std::memory_order_release);
     Common::FutexWakeAll(&flip_notifications);
-    if (vblank_thread.joinable()) vblank_thread.join();
-    std::scoped_lock lk(complete_gate->m);
-    complete_gate->alive = false;
+    vblank_thread.join();
 }
 #endif
 
@@ -64,7 +56,6 @@ int VideoOutDriver::Open(const ServiceThreadParams* /*params*/) {
 }
 
 void VideoOutDriver::Close(s32 /*handle*/) {
-    std::scoped_lock gate_lock{complete_gate->m};
     std::scoped_lock lock{mutex};
 
     // Mark as closed
@@ -238,9 +229,6 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 
 void VideoOutDriver::CompleteFlip(const Request& req) {
     auto* port = req.port;
-    if (!port->is_open.load(std::memory_order_acquire)) {
-        return;
-    }
     {
         std::unique_lock lock{port->port_mutex};
         auto& flip_status = port->flip_status;
@@ -386,18 +374,15 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
                 Gow3::GpuThread::RecordFlip(duration_cast<nanoseconds>(now - wake).count(), pending, planned > wake ? us(wake, planned) : 0, flip_us, event_us);
                 temp_vblank_flips.fetch_add(1, std::memory_order_relaxed);  // TEMP perf
                 const auto flip_start = Gow3::DiagNow();
-                auto complete = [this, gate = complete_gate, request] {
-                    std::scoped_lock lk(gate->m);
-                    if (gate->alive) CompleteFlip(request);
-                };
+                CompleteFlip(request);
                 if (request.index >= 0) {
                     const auto& slot = request.port->buffer_slots[request.index];
                     // A8R8G8B8: bytes B, G, R, A in memory, the order the renderer's image holds.
                     Gow3::Presenter::Flipped(slot.address_left, slot.group_index >= 0 &&
                         request.port->groups[slot.group_index].attrib.pixel_format == PixelFormat::A8R8G8B8Srgb,
-                        request.frame_id, request.cinematic, std::move(complete));
+                        request.frame_id, request.cinematic);
                 } else {
-                    Gow3::Presenter::Flipped(0, false, request.frame_id, false, std::move(complete));
+                    Gow3::Presenter::Flipped(0, false, request.frame_id, false);
                 }
                 FRAME_END;
                 flip_us = us(flip_start, Gow3::DiagNow());

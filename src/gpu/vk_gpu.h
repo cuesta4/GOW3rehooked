@@ -178,7 +178,7 @@ public:
 
     // ---- Frame submission and retirement ----
     // Runs one frame: segments in chain order, registers carried over from the previous frame.
-    // Live: `deferred` guest spans (33 MB in all, out to whole pages) are staged after recording, only in the 512-byte blocks the
+    // Live: `deferred` guest spans (17 MB in all, out to whole pages) are staged after recording, only in the 512-byte blocks the
     // frame's work gave Track; `staged` runs once they are read (the caller may let them change from then on).
     void Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<std::uint64_t, std::uint64_t>> deferred = {},
                 const std::function<void()>& staged = {});
@@ -194,9 +194,6 @@ public:
     // (must only wake waiters; never accesses Renderer state directly).
     void SetFenceReady(std::function<void()> on_ready);
     bool HasTimelineWaiter() const;
-    // Runs `on_retired` on the GPU thread inside Retire(), strictly after the frame's fence, occlusion query results, and
-    // linear readbacks have been written to guest RAM (or immediately if no frame is currently in flight).
-    void DeferRetirement(std::function<void()> on_retired);
 
     // ---- Inspection and diagnostics ----
     std::vector<Image> ReadTargets();  // every render target, after the last Submit
