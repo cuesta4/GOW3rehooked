@@ -281,7 +281,7 @@ jobs:
             glslc libshaderc-dev glslang-dev glslang-tools spirv-tools libvulkan-dev libunwind-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
-            libxkbcommon-dev libwayland-dev wayland-protocols desktop-file-utils zip golang-go
+            libxkbcommon-dev libwayland-dev libegl-dev wayland-protocols desktop-file-utils zip golang-go
           headers="$RUNNER_TEMP/vulkan-headers"
           mkdir -p "$headers"
           curl --fail --silent --show-error --location --retry 3 \
@@ -314,6 +314,13 @@ jobs:
           build=build-fast/Linux/Release
           zip=build/GOW3rehooked-Linux-x86_64
           if [[ "$VARIANT" == ivybridge ]]; then build+=-ivybridge; zip+=-AVX1; fi
+          sdl_config="$build/src/externals/sdl3/include-config-release/build_config/SDL_build_config.h"
+          for driver in WAYLAND X11; do
+            grep -Fxq "#define SDL_VIDEO_DRIVER_$driver 1" "$sdl_config" || {
+              echo "::error::SDL was built without the $driver video driver"
+              exit 1
+            }
+          done
           mkdir -p build
           tag=
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag=$GITHUB_REF_NAME; fi

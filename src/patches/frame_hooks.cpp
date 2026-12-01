@@ -49,6 +49,7 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
 #endif
     GpuThread::AwaitCopies();
     HoldSlowMotionOnset();
+    GuardPushKickStall();
     PromptModels::Update();
     original_frame_loop(mode);
 }
