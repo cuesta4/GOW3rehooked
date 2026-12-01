@@ -261,6 +261,54 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                 }
             }
         }
+        if (const_patches && n && base < mirror_size) {
+            const u64 end = std::min(base + n * 4, mirror_size);
+            const bool maybe = disp_pending || !lazy_writes.empty() ||
+                               (base < last_writes_hi && end > last_writes_lo) ||
+                               (horizon && base < gpu_writes_hi && end > gpu_writes_lo) ||
+                               (base < own_writes_hi && end > own_writes_lo);
+            if (maybe) {
+                FlushPendingRange(base, end);
+                static thread_local std::vector<std::pair<u64, u64>> ov;
+                ov.clear();
+                auto add_minus_dirty = [&](u64 lo, u64 hi) {
+                    auto it = std::upper_bound(dirty.begin(), dirty.end(), std::pair{lo, ~0ull});
+                    if (it != dirty.begin() && std::prev(it)->second > lo) --it;
+                    u64 cur = lo;
+                    for (; it != dirty.end() && it->first < hi; ++it) {
+                        if (cur < it->first) ov.push_back({cur, it->first});
+                        cur = std::max(cur, it->second);
+                    }
+                    if (cur < hi) ov.push_back({cur, hi});
+                };
+                for (const GpuWrite& w : lazy_writes)
+                    if (w.by && w.lo < end && w.hi > base && !OverlapsRanges(dirty, w.lo, w.hi))
+                        ov.push_back({std::max(base, w.lo), std::min(end, w.hi)});
+                if (base < last_writes_hi && end > last_writes_lo)
+                    for (const GpuWrite& w : last_writes)
+                        if (!w.lazy && !w.guest_synced && w.lo < end && w.hi > base)
+                            add_minus_dirty(std::max(base, w.lo), std::min(end, w.hi));
+                if (horizon && base < gpu_writes_hi && end > gpu_writes_lo)
+                    for (size_t k = 0, n_gpu = std::min(horizon, gpu_writes.size()); k < n_gpu; ++k)
+                        if (const GpuWrite& w = gpu_writes[k]; w.lo < end && w.hi > base)
+                            ov.push_back({std::max(base, w.lo), std::min(end, w.hi)});
+                if (base < own_writes_hi && end > own_writes_lo)
+                    for (const GpuWrite& w : own_writes)
+                        if (w.lo < end && w.hi > base)
+                            ov.push_back({std::max(base, w.lo), std::min(end, w.hi)});
+                if (!ov.empty()) {
+                    std::sort(ov.begin(), ov.end());
+                    size_t m = 0;
+                    for (const auto& r : ov)
+                        if (m && r.first <= ov[m - 1].second) ov[m - 1].second = std::max(ov[m - 1].second, r.second);
+                        else ov[m++] = r;
+                    ov.resize(m);
+                    MaterializeBufferRange(base, end);
+                    for (const auto& [lo, hi] : ov)
+                        const_patches->push_back({u32(at * 4 + (lo - base)), lo, hi - lo});
+                }
+            }
+        }
         if (stats.trace && n)  // TEMP: constants the GPU wrote (the CPU's copy would be stale)
             for (auto* list : {&gpu_writes, &last_writes})
                 for (auto& g : *list)
