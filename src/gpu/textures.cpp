@@ -2249,15 +2249,7 @@ void Renderer::Impl::WriteBackTarget(const Target& t, u32 pitch, VkRect2D area) 
     if (temp_copylog) std::fprintf(stderr, "COPY WBT %llx %ux%u rect %ux%u\n", (unsigned long long)t.base, t.w, t.h, x1 - x0, y1 - y0);
     Barrier(cmd, true);  // as in WriteBack
     const u64 seq = std::atomic_ref(write_seq).fetch_add(1) + 1;
-    if (y1 - y0 == 1 || x1 - x0 == pitch) {
-        PushWrite({lo, hi, seq, nullptr});
-    } else {
-        const u64 row_bytes = (u64)(x1 - x0) * tb;
-        for (u32 y = y0; y < y1; ++y) {
-            const u64 row_lo = t.base + ((u64)y * pitch + x0) * tb;
-            PushWrite({row_lo, row_lo + row_bytes, seq, nullptr});
-        }
-    }
+    PushWrite({lo, hi, seq, nullptr});
 }
 
 bool Renderer::FindTarget(std::uint64_t base, Surface& out) {

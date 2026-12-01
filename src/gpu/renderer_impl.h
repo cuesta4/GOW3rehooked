@@ -280,11 +280,11 @@ struct Renderer::Impl {
     std::function<bool(u64, u64)> track;                  // live: makes guest ranges the GPU reads resident (SetTracker), thread-safe
     std::function<u64(u64, const void*, u64)> readback;   // live: GPU-written ranges back to guest memory
     void (*read_observer)(u64, u64) = nullptr;            // live diagnostic observer: unrounded [lo, hi) before page/block align
-    // Submit's deferred spans (both frame half-arenas + 1 MB arena), each with its first word in the bitmaps every recording
-    // thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
+    // Submit's deferred spans (the prepared arenas: the GPU reads about a third of their bytes), each with its first word in
+    // the bitmaps every recording thread marks the 512-byte blocks of Track's ranges in; merged and staged after recording.
     struct Deferred { u64 lo, hi, word; };
-    static constexpr u64 kDeferredWords = (33ull << 20 >> 15) + 3;  // 33 MB of pages in three spans (both halves + 1 MB)
-    Deferred deferred[3]{};
+    static constexpr u64 kDeferredWords = (17ull << 20 >> 15) + 2;  // 17 MB of pages in two spans
+    Deferred deferred[2]{};
     u32 deferred_n = 0;
     u64 marked_lo = 0, marked_hi = 0;  // the spans' bounds (none: 0, 0)
     static inline std::mutex deferred_lock;
@@ -364,7 +364,7 @@ struct Renderer::Impl {
     u64& WrittenSlot(u64 a, u64 n) {
         static thread_local u64 beyond;
         if (n == 0x1000 && a >> 12 < kPieces) return written[a >> 12];
-        return a >> 12 < kPieces ? written_partial[(a << 12) | n] : (beyond = 0);
+        return a >> 12 < kPieces ? written_partial[a] : (beyond = 0);
     }
 
     // Guest bytes for the mirror, copied once into host-visible staging chunks (reused after the frame's fence).
@@ -856,7 +856,6 @@ struct Renderer::Impl {
         const std::vector<Gcn::Slot>* slots = nullptr;
         const std::vector<Gcn::Path>* paths = nullptr;
         const std::vector<Gcn::Const>* consts = nullptr;
-        const std::vector<Gcn::PtrRead>* ptrs = nullptr;
         ProgUse* use = nullptr;  // until the thread's next new program key
         u64 pkey = 0, key = 0;
         u64 stored = 0;  // bit k: the buffer of format V# k is written by the program
