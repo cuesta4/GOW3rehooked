@@ -59,6 +59,8 @@ std::atomic<u64> copied{0};  // the last submit whose memory the renderer has st
 std::atomic<bool> gpu_stopped{false};
 u64 resting[2];              // SetSpareArenas (game main thread, like Submit and AwaitCopies)
 std::atomic<bool> cinematic_active{false};
+std::atomic<bool> retire_pending{false};
+std::atomic<u64> wait_reg_mem_addr{0};
 
 // The renderer, created on the GPU thread at the first submit after the window's device exists. GOW3_NULL_GPU=1 keeps
 // the GPU null (fences only). Never destroyed: process exit tears the device down.
@@ -140,19 +142,47 @@ bool TestVal(const u32* p, u32 raw) {
     }
 }
 
-void Process(const u32* cmd, u64 dwords);
+struct DeferredFence {
+    u64 address;
+    u32 data_sel;
+    u64 data;
+};
+
+void FlushDeferredFor(std::vector<DeferredFence>* deferred, u64 addr) {
+    if (!deferred || deferred->empty()) return;
+    size_t keep = 0;
+    for (size_t i = 0; i < deferred->size(); ++i) {
+        const DeferredFence& f = (*deferred)[i];
+        const u64 hi = f.address + (f.data_sel == 1 ? 4ull : 8ull);
+        if (addr < hi && f.address < addr + 4) Fence(f.address, f.data_sel, 0, f.data);
+        else (*deferred)[keep++] = f;
+    }
+    deferred->resize(keep);
+}
+
+void Process(const u32* cmd, u64 dwords, std::vector<DeferredFence>* deferred = nullptr);
 // One type-3 packet's effect outside the GPU; true: the rest of its buffer is not executed (a chained INDIRECT_BUFFER).
-bool Execute(u32 header, const u32* p, u32 payload) {
+bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* deferred = nullptr) {
     switch (header >> 8 & 0xff) {
     case IndirectBuffer:
-        Process(reinterpret_cast<const u32*>(u64(p[0]) | u64(p[1] & 0xffff) << 32), p[2] & 0xfffff);
+        Process(reinterpret_cast<const u32*>(u64(p[0]) | u64(p[1] & 0xffff) << 32), p[2] & 0xfffff, deferred);
         return p[2] >> 20 & 1;
-    case EventWriteEop:
-        Fence(u64(p[1]) | u64(p[2] & 0xffff) << 32, p[2] >> 29, p[2] >> 24 & 3, u64(p[3]) | u64(p[4]) << 32);
+    case EventWriteEop: {
+        const u64 addr = u64(p[1]) | u64(p[2] & 0xffff) << 32;
+        const u32 data_sel = p[2] >> 29, int_sel = p[2] >> 24 & 3;
+        const u64 data = u64(p[3]) | u64(p[4]) << 32;
+        if (deferred && !int_sel) deferred->push_back({addr, data_sel, data});
+        else Fence(addr, data_sel, int_sel, data);
         break;
-    case ReleaseMem:
-        Fence(u64(p[2]) | u64(p[3]) << 32, p[1] >> 29, p[1] >> 24 & 7, u64(p[4]) | u64(p[5]) << 32);
+    }
+    case ReleaseMem: {
+        const u64 addr = u64(p[2]) | u64(p[3]) << 32;
+        const u32 data_sel = p[1] >> 29, int_sel = p[1] >> 24 & 7;
+        const u64 data = u64(p[4]) | u64(p[5]) << 32;
+        if (deferred && !int_sel) deferred->push_back({addr, data_sel, data});
+        else Fence(addr, data_sel, int_sel, data);
         break;
+    }
     case EventWriteEos:
         if ((p[2] >> 29) == 2) {
             Store<u32>(u64(p[1]) | u64(p[2] & 0xffff) << 32, p[3]);
@@ -168,15 +198,22 @@ bool Execute(u32 header, const u32* p, u32 payload) {
     case WaitRegMem:
         if (p[0] >> 4 & 1) {
             const u64 addr = u64(p[1] & ~3u) | u64(p[2]) << 32;
+            FlushDeferredFor(deferred, addr);
             u32 cur = Load(addr);
             if (!TestVal(p, cur)) {
                 const auto t_wait = DiagNow();
                 auto* const r = live.load(std::memory_order_acquire);
-                // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem; short wait keeps Retired()
-                // responsive while the frame in flight is still busy on the GPU.
+                const bool has_tl = r && r->HasTimelineWaiter();
+                wait_reg_mem_addr.store(addr, std::memory_order_release);
+                // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem, and frame fences via
+                // the timeline waiter; short fallback timeout handles sub-ns races or devices without timeline semaphores.
                 do {
+                    retire_pending.store(false, std::memory_order_release);
                     const bool busy = r && !r->Retired();
-                    const u32 timeout_ms = busy ? 1u : 2u;
+                    cur = Load(addr);
+                    if (TestVal(p, cur)) break;
+                    if (retire_pending.exchange(false, std::memory_order_acq_rel)) continue;
+                    const u32 timeout_ms = (busy && !has_tl) ? 1u : 5u;
 #ifdef _WIN32
                     WaitOnAddress(reinterpret_cast<void*>(addr), &cur, sizeof(cur), timeout_ms);
 #else
@@ -184,6 +221,7 @@ bool Execute(u32 header, const u32* p, u32 payload) {
 #endif
                     cur = Load(addr);
                 } while (!TestVal(p, cur));
+                wait_reg_mem_addr.store(0, std::memory_order_release);
                 GOW3_DIAG {
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait).count();
                     temp_waits.n++, temp_waits.ms += ms;
@@ -206,7 +244,7 @@ bool Execute(u32 header, const u32* p, u32 payload) {
     return false;
 }
 
-void Process(const u32* cmd, u64 dwords) {
+void Process(const u32* cmd, u64 dwords, std::vector<DeferredFence>* deferred) {
     for (const u32* end = cmd + dwords; cmd < end;) {
         const u32 header = *cmd, type = header >> 30, payload = (header >> 16 & 0x3fff) + 1;
         if (type == 2) {
@@ -217,7 +255,7 @@ void Process(const u32* cmd, u64 dwords) {
         cmd += payload + 1;
         if (type != 3) continue;  // type 0 register writes
         if (S4::enabled) S4::Packet(header, p, payload);
-        if (Execute(header, p, payload)) return;
+        if (Execute(header, p, payload, deferred)) return;
     }
 }
 
@@ -244,6 +282,14 @@ Gpu::Renderer* Renderer() {
             if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::NoteGpuRead(lo, hi);
         });
     r->SetReadback(GuestMemory::Store);
+    r->SetFenceReady([] {
+        {
+            std::scoped_lock lk(queue_mutex);
+            retire_pending.store(true, std::memory_order_relaxed);
+        }
+        queue_cv.notify_one();
+        if (const u64 addr = wait_reg_mem_addr.load(std::memory_order_acquire)) NotifyWaitRegMem(addr);
+    });
     live.store(r.get(), std::memory_order_release);
     return r.release();
 }
@@ -407,27 +453,40 @@ void Run(const std::stop_token& token) {
     bool in_flight = false;  // the GPU may still run the last frame submitted
     for (;;) {
         std::function<void()> submit;
+        bool do_retire = false;
         const auto t_wait = DiagNow();
         {
             std::unique_lock lock(queue_mutex);
-            const auto ready = [] { return !submits.empty(); };
-            // Between submits, the frame in flight retires as soon as the GPU is done with it (looked at every millisecond):
-            // the game reads its luminance back for the exposure, which pulses when it arrives a frame late.
-            while (in_flight && !queue_cv.wait_for(lock, token, std::chrono::milliseconds(1), ready) && !token.stop_requested()) {
+            const auto ready = [] { return !submits.empty() || retire_pending.load(std::memory_order_acquire); };
+            auto* const cur_r = live.load(std::memory_order_acquire);
+            // Event-driven via the Vulkan timeline waiter when supported; 1 ms poll fallback otherwise.
+            while (in_flight && cur_r && !cur_r->HasTimelineWaiter() &&
+                   !queue_cv.wait_for(lock, token, std::chrono::milliseconds(1), ready) && !token.stop_requested()) {
                 lock.unlock();
-                in_flight = !live.load(std::memory_order_acquire)->Retired();
+                in_flight = !cur_r->Retired();
                 lock.lock();
             }
             if (!queue_cv.wait(lock, token, ready)) {
+                lock.unlock();
+                if (cur_r) cur_r->Retired();
                 gpu_stopped.store(true, std::memory_order_release);
                 LiveFrame::Shutdown();
                 LiveBoom::Shutdown();
                 return;
             }
-            submit = std::move(submits.front());
-            submits.pop_front();
+            if (!submits.empty()) {
+                submit = std::move(submits.front());
+                submits.pop_front();
+                retire_pending.store(false, std::memory_order_relaxed);
+            } else {
+                do_retire = retire_pending.exchange(false, std::memory_order_acq_rel);
+            }
         }
         GOW3_DIAG temp_t.idle += DiagMs(t_wait, std::chrono::steady_clock::now());
+        if (do_retire) {
+            if (auto* const r = live.load(std::memory_order_acquire)) in_flight = !r->Retired();
+            continue;
+        }
         submit();
         in_flight = live.load(std::memory_order_acquire) != nullptr;
         LogTempStats();
@@ -514,8 +573,9 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
               if (submitted.load(std::memory_order_relaxed) > n) temp_late.fetch_add(1, std::memory_order_relaxed);
           }
           Presenter::BeginRender(reflex_frame);
+          Gpu::Renderer* const r = Renderer();
           const std::vector<const u32*>* effects = nullptr;  // the renderer's walk collected the packets Process executes
-          if (auto* r = Renderer()) {
+          if (r) {
               Render(*r, copy, mem, rec, n, false, dump_requested);
               effects = S4::enabled ? nullptr : r->Effects();
               GOW3_DIAG {
@@ -549,10 +609,17 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
           const auto t1 = DiagNow();
           GOW3_DIAG rec.rendered = Clock();
           const auto waits = temp_waits;
+          std::vector<DeferredFence> deferred_fences;
+          auto* const defer = r ? &deferred_fences : nullptr;
           if (effects)
-              for (const u32* h : *effects) Execute(*h, h + 1, (*h >> 16 & 0x3fff) + 1);
+              for (const u32* h : *effects) Execute(*h, h + 1, (*h >> 16 & 0x3fff) + 1, defer);
           else
-              for (auto [dcb, size] : copy) Process(dcb, size);
+              for (auto [dcb, size] : copy) Process(dcb, size, defer);
+          if (r && !deferred_fences.empty()) {
+              r->DeferRetirement([fences = std::move(deferred_fences)] {
+                  for (const DeferredFence& f : fences) Fence(f.address, f.data_sel, 0, f.data);
+              });
+          }
           GOW3_DIAG {
               rec.label_waits = u32(temp_waits.n - waits.n), rec.label_wait_ms = float(temp_waits.ms - waits.ms), rec.processed = Clock();
               Recorder::frames.Commit();

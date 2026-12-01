@@ -1032,7 +1032,10 @@ struct Renderer::Impl {
         u32 temp_quiet = 0, scratch_quiet = 0, stage_quiet = 0, rb_quiet = 0;
         std::vector<VkBufferCopy> back;
         std::vector<std::pair<u64, u64>> back_ranges;
+        std::vector<u64> query_blocks;
         bool busy = false;
+        bool replay = false;
+        std::function<void()> on_retired;
         u64 frame = 0;              // its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
         u32 prof_base = kProfQueries, prof_n = 0;  // profile
@@ -1049,6 +1052,14 @@ struct Renderer::Impl {
         prof_n = 0, prof_label.clear();
     }
     void Retire();  // waits for the frame in flight and hands its GPU writes to the caller
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    u64 timeline_value = 0;
+    std::mutex retire_lock;
+    std::condition_variable_any retire_cv;
+    u64 retire_target = 0;
+    std::function<void()> fence_ready;
+    std::jthread retire_waiter;
+    void RetireWaitLoop(const std::stop_token& stop);
 
     // ---- Occlusion queries, predication and GPU timestamps (vk_gpu.cpp) ----
     // Occlusion queries (PIXEL_PIPE_STAT_DUMP events into 128-byte blocks, the begin at +0, the end at +8), kQueries per

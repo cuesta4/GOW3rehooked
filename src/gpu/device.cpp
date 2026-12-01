@@ -519,6 +519,7 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     f12.samplerFilterMinmax = sup12.samplerFilterMinmax;
     f12.samplerMirrorClampToEdge = sup12.samplerMirrorClampToEdge;  // tiling.comp, S#
     f12.hostQueryReset = sup12.hostQueryReset;                      // trace probes
+    f12.timelineSemaphore = sup12.timelineSemaphore;                // event-driven frame retirement
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = sup11.storageBuffer16BitAccess;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
