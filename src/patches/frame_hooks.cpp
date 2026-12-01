@@ -290,12 +290,13 @@ void AddSpinPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches) {
     for (const auto& s : lock_sites) {
         const uintptr_t stub = reinterpret_cast<uintptr_t>(base + at);
         push(std::span(s.orig).first(7));
-        base[at++] = 0x74, base[at++] = u8(1 + s.load_rdi.size() + 5 + 3);
-        base[at++] = 0x57;  // push rdi
+        base[at++] = 0x74, base[at++] = u8(2 + s.load_rdi.size() + 5 + 4);
+        // push rdi; push rsi: scratch to LockSpin64 (SysV, keeps 1 in esi) and live past 7 of the 8 sites (0118DD90's node).
+        base[at++] = 0x57, base[at++] = 0x56;
         push(s.load_rdi);
         const s32 rel = rel32(reinterpret_cast<uintptr_t>(base + at + 5), slow_lock);
         base[at++] = 0xe8, std::memcpy(base + at, &rel, sizeof(rel)), at += 4;
-        base[at++] = 0x5f, base[at++] = 0x31, base[at++] = 0xc0, base[at++] = 0xc3;  // pop rdi; xor eax, eax; ret
+        base[at++] = 0x5e, base[at++] = 0x5f, base[at++] = 0x31, base[at++] = 0xc0, base[at++] = 0xc3;  // pop rsi; pop rdi; xor eax, eax; ret
         patch_call(s.rva, s.orig, stub);
     }
     if (eboot.memory->Protect(reinterpret_cast<uintptr_t>(page), 0x4000, Core::MemoryProt::CpuRead | Core::MemoryProt::CpuExec))
