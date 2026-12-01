@@ -6,7 +6,6 @@
 #include <ctime>
 #include <filesystem>
 #include <string>
-#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -55,11 +54,4 @@ std::string HostError(std::string_view action);
 // Log for the crash handler: gives up after ~50 ms instead of waiting on a lock the crashed thread may hold itself.
 [[gnu::cold]] void TryLog(std::string_view message);
 [[gnu::cold]] void FlushLog(const std::filesystem::path& path);
-// Persists the failure reason and captures a Windows dump under the graphics shutdown watchdog.
-[[gnu::cold]] void ReportGraphicsFailure(std::string_view kind, std::string_view reason);
-#ifdef _WIN32
-// On a guest thread, a fault nothing handled: if it is in guest code, dump, log and dialog, then ends the process. Guest frames
-// carry no unwind data, so the dispatcher never reaches the unhandled exception filter from them (silent exit, log unflushed).
-[[gnu::cold]] void ReportGuestCrash(EXCEPTION_POINTERS* info);
-#endif
 }

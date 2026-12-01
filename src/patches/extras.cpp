@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/extras.h"
-#include "orbis/internals/audio/audioout.h"
 
 #include <algorithm>
 #include <array>
@@ -398,7 +397,6 @@ constexpr ToggleBinding kBindings[]{
 
 void LoadFromConfig(const Config& config) {
     SetVibration(config.vibration);
-    Libraries::AudioOut::SetMuteInBackground(config.mute_in_background);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
     ImGui::Core::SetKeepMouseCursorHidden(config.keep_mouse_cursor_hidden);
     for (const auto& b : kBindings) {
@@ -408,7 +406,6 @@ void LoadFromConfig(const Config& config) {
 
 void WriteToConfig(Config& config) {
     config.vibration = Vibration();
-    config.mute_in_background = Libraries::AudioOut::MuteInBackground();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
     config.keep_mouse_cursor_hidden = ImGui::Core::KeepMouseCursorHidden();
     for (const auto& b : kBindings) {

@@ -8,7 +8,6 @@
 // shells are subdivided sparingly.
 #include "patches/prompt_wad.h"
 #include "main/host.h"
-#include "main/image_resize.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -323,8 +322,7 @@ Bytes Variant(const Mesh& m, const Replace& replace) {
 
 // ---- Surfaces ----
 
-// Texcoords, color (0x0c), the shader's light color (0x13) and position (0x12), and the native normal.
-using Carried = std::array<double, 14>;
+using Carried = std::array<double, 5>;  // texcoords and color
 struct Shell { std::vector<V3> pos, normals; std::vector<Carried> carried; std::vector<u32> indices; };
 
 // Loop subdivision of the welded control mesh (one vertex per position); the carried values stay independent on either
@@ -591,9 +589,7 @@ std::pair<Surface, Surface> XboxCap(const std::vector<V3>& native, char letter, 
     const u32 first = u32(body.pos.size()) - seg;
     body.pos.push_back({cx, cy, back}), body.normals.push_back({0, 0, -1});
     for (u32 i = 0; i < seg; ++i) body.indices.insert(body.indices.end(), {first + seg, first + (i + 1) % seg, first + i});
-    // the letter about as tall as the PlayStation symbols (~0.77 units; the outline at the cap's full radius is 0.86)
-    constexpr double kLetter = 0.9;
-    return {std::move(body), XboxInlay(letter, cx, cy, radius * kLetter, front - sphere * std::cos(angle), sphere, curve)};
+    return {std::move(body), XboxInlay(letter, cx, cy, radius, front - sphere * std::cos(angle), sphere, curve)};
 }
 
 // ---- The prompt parts ----
@@ -615,19 +611,6 @@ std::vector<V3> Colors(const Shell& s) {
     for (const Carried& c : s.carried) out.push_back({c[2], c[3], c[4]});
     return out;
 }
-std::vector<V3> NativeNormals(const Shell& s) {
-    std::vector<V3> out;
-    for (const Carried& c : s.carried) out.push_back(Normalized({c[11], c[12], c[13]}));
-    return out;
-}
-// The native shell's light (0x12 position, 0x13 color) on its subdivision, so the shading falls where the native's does.
-Attributes NativeLight(Attributes a, const Shell& s) {
-    for (size_t i = 0; i < s.carried.size(); ++i) {
-        const Carried& c = s.carried[i];
-        a[0x12][i] = {c[8], c[9], c[10], 0}, a[0x13][i] = {c[5], c[6], c[7], 0};
-    }
-    return a;
-}
 
 // The native shell subdivided like the review models, keeping its texcoords and vertex colors.
 Shell Subdivided(const Mesh& m, const Part& part, V3 (*transform)(V3) = nullptr) {
@@ -635,9 +618,9 @@ Shell Subdivided(const Mesh& m, const Part& part, V3 (*transform)(V3) = nullptr)
     std::vector<V3> pos;
     std::vector<Carried> carried;
     for (u32 i = 0; i < part.vertices; ++i) {
-        const V4 &p = a.at(0x01)[i], &uv = a.at(0x0f)[i], &c = a.at(0x0c)[i], &l = a.at(0x13)[i], &lp = a.at(0x12)[i], &n = a.at(0x02)[i];
+        const V4 &p = a.at(0x01)[i], &uv = a.at(0x0f)[i], &c = a.at(0x0c)[i];
         pos.push_back(transform ? transform(Xyz(p)) : Xyz(p));
-        carried.push_back({uv[0], uv[1], c[0], c[1], c[2], l[0], l[1], l[2], lp[0], lp[1], lp[2], n[0], n[1], n[2]});
+        carried.push_back({uv[0], uv[1], c[0], c[1], c[2]});
     }
     Shell s = Subdivide(std::move(pos), std::move(carried), Flip(m.Triangles(part)), 2);
     s.indices = Flip(std::move(s.indices));
@@ -680,7 +663,7 @@ Geometry Keycap(const Mesh& m, const Part& part, std::array<double, 4> region) {
     for (const V3& p : s.pos)
         uv.push_back({region[0] + (region[2] - region[0]) * (p[0] - b[0].first) / (b[0].second - b[0].first),
                       region[1] + (region[3] - region[1]) * (p[2] - b[2].first) / (b[2].second - b[2].first)});
-    return {NativeLight(ButtonAttributes(s.pos, s.normals, uv, Colors(s)), s), std::move(s.indices)};
+    return {ButtonAttributes(s.pos, s.normals, uv, std::vector<V3>(s.pos.size(), kWhite)), std::move(s.indices)};
 }
 
 // The minigamebutton shader's rounded normal (half4 0x12) for a key, as the native round cap has it: xy twice and a bit its
@@ -727,7 +710,7 @@ Geometry Bumper(const Mesh& m, const Part& part) {
     Shell s = Subdivided(m, part);
     std::vector<V2> uv;
     for (const V3& p : s.pos) uv.push_back({0.5 + p[0] / 2.55, 0.705 + p[2] / 2.55});
-    return {NativeLight(ButtonAttributes(s.pos, NativeNormals(s), uv, Colors(s)), s), std::move(s.indices)};
+    return {ButtonAttributes(s.pos, s.normals, uv, Colors(s)), std::move(s.indices)};
 }
 
 // RT/LT: the subdivided trigger with its legend projected on the printed patch, which faces about (0, 3, 1).
@@ -739,30 +722,21 @@ Geometry Trigger(const Mesh& m, const Part& part) {
         const Carried& c = s.carried[i];
         uv.push_back(c[1] < .7 && (c[0] != 0 || c[1] != 0) ? V2{.5 - x / 2.15, .295 + (y - .28 - 3 * (z - .65)) / (std::sqrt(10.) * 2.15)} : V2{});
     }
-    return {NativeLight(ButtonAttributes(s.pos, NativeNormals(s), uv, Colors(s)), s), std::move(s.indices)};
+    return {ButtonAttributes(s.pos, s.normals, uv, Colors(s)), std::move(s.indices)};
 }
 
-// The trigger prompt's camera: the fire's plane normal; screen right is +x and screen down kTriggerDown.
-const V3 kTriggerView{0, 0.83 / std::hypot(0.83, 0.56), 0.56 / std::hypot(0.83, 0.56)}, kTriggerDown{0, -kTriggerView[2], kTriggerView[1]};
-
-// The centre of a trigger shell's face as the camera sees it (the shell's space: the trigger's hinge is its origin).
-V3 TriggerFace(const Mesh& m, const Part& part) {
+// The square R1 key where a trigger is, turned to the trigger prompt's camera (the fire's plane normal; screen right is +x
+// and screen down kDown, the legend's rows growing with -z). Its legend fills the trigger's atlas region, which the native
+// UVs read upside down.
+Geometry TriggerKey(const Mesh& m, const Part& part, const Shell& key) {
+    const V3 view{0, 0.83 / std::hypot(0.83, 0.56), 0.56 / std::hypot(0.83, 0.56)}, down{0, -view[2], view[1]};
+    const auto frame = [&](double x, double n, double d) { return V3{x, 0, 0} + view * n + down * d; };
     const auto shell = m.Positions(part);
     double cx = 0, front = -INFINITY, d0 = INFINITY, d1 = -INFINITY;
     for (const V3& p : shell)
-        cx += p[0] / shell.size(), front = std::max(front, Dot(p, kTriggerView)), d0 = std::min(d0, Dot(p, kTriggerDown)),
-            d1 = std::max(d1, Dot(p, kTriggerDown));
-    return V3{cx, 0, 0} + kTriggerView * front + kTriggerDown * ((d0 + d1) / 2);
-}
-
-// The square R1 key on a trigger's hinge, turned to the trigger prompt's camera, its face just in front of the fire's plane:
-// the trigger's pull only tilts it (a key moved by the swing showed the panel under it). Its legend fills the trigger's
-// atlas region, which the native UVs read upside down (the legend's rows grow with -z).
-Geometry TriggerKey(const Mesh& m, const Part& part, const Shell& key) {
-    const V3 &view = kTriggerView, &down = kTriggerDown;
-    const auto frame = [&](double x, double n, double d) { return V3{x, 0, 0} + view * n + down * d; };
+        cx += p[0] / shell.size(), front = std::max(front, Dot(p, view)), d0 = std::min(d0, Dot(p, down)), d1 = std::max(d1, Dot(p, down));
     const auto [kx, ky, kz] = Bounds(key.pos);
-    const V3 centre = frame(TriggerFace(m, part)[0], 0.1, 0);
+    const V3 centre = frame(cx, front, (d0 + d1) / 2);
     std::vector<V3> pos, normals;
     std::vector<V2> uv;
     for (size_t i = 0; i < key.pos.size(); ++i) {
@@ -779,12 +753,6 @@ Geometry Fire(const Mesh& m, const Part& part, const std::function<V3(V3)>& move
     Geometry g{{}, m.Triangles(part), true};
     for (const V3& p : m.Positions(part)) g.values[0x01].push_back(W(move(p)));
     return g;
-}
-// The bumper fire (MG_e681102c) seen tilted 30 degrees from its button: its top and bottom bands read thicker than its sides,
-// which the button also hides in part. Their outer part is brought 20% towards the inner edge (y 0.498).
-V3 ThinFire(V3 p) {
-    constexpr double kInner = 0.498, kKeep = 0.8;
-    return std::fabs(p[1]) <= kInner ? p : V3{p[0], std::copysign(kInner + (std::fabs(p[1]) - kInner) * kKeep, p[1]), p[2]};
 }
 V3 FireSquircle(V3 p) {  // the round fire pushed out to a rounded square, scaled from the button to the key
     constexpr double scale = 0.6 / 0.675, power = 5;
@@ -808,14 +776,60 @@ Geometry FaceCap(const Mesh& m, const Part& part, char letter) {
 
 // ---- Textures ----
 
-using ImageResize::Image;
-using ImageResize::Lanczos;
-using ImageResize::Resize;
+struct Image {
+    int w = 0, h = 0, c = 1;
+    std::vector<float> px;
+    Image() = default;
+    Image(int w, int h, int c, float fill = 0) : w(w), h(h), c(c), px(size_t(w) * h * c, fill) {}
+    float& at(int x, int y, int k = 0) { return px[(size_t(y) * w + x) * c + k]; }
+    float at(int x, int y, int k = 0) const { return px[(size_t(y) * w + x) * c + k]; }
+};
 
 double Bicubic(double x) {
     constexpr double a = -0.5;
     x = std::fabs(x);
     return x < 1 ? ((a + 2) * x - (a + 3)) * x * x + 1 : x < 2 ? (((x - 5) * x + 8) * x - 4) * a : 0;
+}
+double Lanczos(double x) {
+    const auto sinc = [](double v) { return v ? std::sin(v * kPi) / (v * kPi) : 1.; };
+    return -3 < x && x < 3 ? sinc(x) * sinc(x / 3) : 0;
+}
+
+// Pillow's resampling (the filter widened when shrinking), one axis at a time.
+Image Resize(const Image& src, int w, int h, double (*filter)(double), double support) {
+    if (w == src.w && h == src.h) return src;
+    struct Taps { int first; std::vector<double> w; };
+    const auto taps = [&](int in, int out) {
+        const double scale = double(in) / out, filterscale = std::max(scale, 1.), reach = support * filterscale;
+        std::vector<Taps> t(out);
+        for (int i = 0; i < out; ++i) {
+            const double center = (i + 0.5) * scale;
+            const int lo = std::max(int(center - reach + 0.5), 0), hi = std::min(int(center + reach + 0.5), in);
+            double total = 0;
+            t[i].first = lo;
+            for (int x = lo; x < hi; ++x) total += t[i].w.emplace_back(filter((x - center + 0.5) / filterscale));
+            if (total)
+                for (double& v : t[i].w) v /= total;
+        }
+        return t;
+    };
+    const auto across = taps(src.w, w), down = taps(src.h, h);
+    Image mid(w, src.h, src.c), out(w, h, src.c);
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int k = 0; k < src.c; ++k) {
+                double v = 0;
+                for (size_t i = 0; i < across[x].w.size(); ++i) v += across[x].w[i] * src.at(across[x].first + int(i), y, k);
+                mid.at(x, y, k) = float(v);
+            }
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int k = 0; k < src.c; ++k) {
+                double v = 0;
+                for (size_t i = 0; i < down[y].w.size(); ++i) v += down[y].w[i] * mid.at(x, down[y].first + int(i), k);
+                out.at(x, y, k) = float(v);
+            }
+    return out;
 }
 u8 Byte(float v) { return u8(std::clamp(std::nearbyint(v), 0.f, 255.f)); }
 
@@ -943,7 +957,7 @@ bool Inside(const std::vector<V2>& polygon, double x, double y) {  // even-odd
 Image FaceTexture(char letter, std::array<float, 3> ink, int size = 128) {
     Image image(size, size, 3);
     const auto paint = [&](int x, int y, std::array<float, 3> c) { std::copy(c.begin(), c.end(), &image.at(x, y)); };
-    const double r = size * 0.37, scale = size * 0.62 / 128 * 0.8;  // the letter about as tall as the native symbol
+    const double r = size * 0.37, scale = size * 0.62 / 128;
     auto paths = GlyphPaths(letter);
     for (auto& path : paths)
         for (V2& p : path) p = {size / 2. + (p[0] - 100) * scale, size / 2. + (p[1] - 100) * scale};
@@ -1689,20 +1703,10 @@ Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
     emit('X', "53e0c022", [](const Mesh& m) { return Replace{{{0, 0}, Bumper(m, m.At(0, 0))}}; });
     emit('K', "53e0c022", [&](const Mesh& m) { return Replace{{{0, 0}, Keycap(m, m.At(0, 0), key_region)}}; });
     emit('X', "220561e", [](const Mesh& m) { return Replace{{{0, 0}, Bumper(m, m.At(0, 0))}, {{1, 0}, Bumper(m, m.At(1, 0))}}; });
-    emit('K', "220561e", [&](const Mesh& m) {
-        Replace r{{{0, 0}, Keycap(m, m.At(0, 0), key_region)}, {{1, 0}, Keycap(m, m.At(1, 0), key_region)}};
-        // the pound splashes behind the keys (groups 2 and 3), narrowed like the key from the bumper
-        const double edge = Bounds(m.Positions(m.At(0, 0)))[0].second, narrow = Squared({edge, 0, 0})[0] / edge;
-        for (int g = 2; g < 4; ++g) {
-            const auto xs = Bounds(m.Positions(m.At(g, 0)))[0];
-            const double cx = (xs.first + xs.second) / 2;
-            r.push_back({{g, 0}, Fire(m, m.At(g, 0), [=](V3 p) { return V3{cx + (p[0] - cx) * narrow, p[1], p[2]}; })});
-        }
-        return r;
-    });
+    emit('K', "220561e", [&](const Mesh& m) { return Replace{{{0, 0}, Keycap(m, m.At(0, 0), key_region)}, {{1, 0}, Keycap(m, m.At(1, 0), key_region)}}; });
     emit('K', "e681102c", [](const Mesh& m) {
         Replace r;
-        for (int g = 0; g < 4; ++g) r.push_back({{g, 0}, Fire(m, m.At(g, 0), [](V3 p) { return Squared(ThinFire(p)); })});
+        for (int g = 0; g < 4; ++g) r.push_back({{g, 0}, Fire(m, m.At(g, 0), [](V3 p) { return Squared(p); })});
         return r;
     });
     emit('K', "ca5c0bf0", [](const Mesh& m) {
@@ -1725,10 +1729,8 @@ Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
     emit('X', "8af8a354", [](const Mesh& m) { return Replace{{{0, 0}, Trigger(m, m.At(0, 0))}, {{1, 0}, Trigger(m, m.At(1, 0))}}; });
     emit('K', "8af8a354", [&](const Mesh& m) {
         Replace r{{{0, 0}, TriggerKey(m, m.At(0, 0), key)}, {{1, 0}, TriggerKey(m, m.At(1, 0), key)}};
-        // the fire follows the key up to the hinge (its joint is the trigger's moved, same axes)
-        const V3 lift = kTriggerDown * -Dot(TriggerFace(m, m.At(0, 0)), kTriggerDown);
         for (int g = 2; g < 4; ++g)
-            for (int j = 0; j < 3; ++j) r.push_back({{g, j}, Fire(m, m.At(g, j), [&](V3 p) { return Squared(p, 0.08, 0.5) + lift; })});
+            for (int j = 0; j < 3; ++j) r.push_back({{g, j}, Fire(m, m.At(g, j), [](V3 p) { return Squared(p, 0.08, 0.5); })});
         return r;
     });
     // L3 and R3 keep their caps for Xbox (the port writes LS and RS in their texts); the keyboard keys show the binding.
@@ -1867,255 +1869,5 @@ bool BuildWad(const std::filesystem::path& ui_wad, const std::filesystem::path& 
         Log(std::format("Prompt models: cannot make R_UI.PROMPTS.WAD ({}); the native prompts stay", e.what()));
         return false;
     }
-}
-
-// R_PERM MG_5cef139e group 0 part 0, the coin of the in-world circle prompt: the native profile on 32 segments instead of
-// 20, with smooth normals, in the native buffers (466 vertices, 520 triangles). The shader's per-vertex light is refit from
-// the native one (0x0c 0.589, 0x13 white, 0x12 xy = 1.175 p + 0.72 n and its z by radius). The back face's u is mirrored:
-// both faces project the texture along z, so a legend read backwards there (the native circle is symmetric).
-bool RoundCoin(std::span<std::uint8_t> payload) {
-    u64 hash = 0xcbf29ce484222325;
-    for (const u8 b : payload) hash = (hash ^ b) * 0x100000001b3;
-    if (hash != 0xd2fefde1d0b14c35) return false;
-    const Mesh m(payload);
-    const Part& part = m.At(0, 0);
-    if (part.vertices != 466 || part.triangles != 520) return false;
-    constexpr int kSegments = 32;
-    // (radius, z, normal radial, normal z, light z) of the native front profile; the back mirrors z.
-    constexpr std::array<std::array<double, 5>, 4> kRings{{{.267, .095, .161, .986, 1.069}, {.384, .068, .330, .943, 1.009},
-                                                           {.418, .052, .586, .808, .887}, {.443, .014, .983, .180, .451}}};
-    constexpr double kScale = (.948 - .5) / .443;  // the native planar mapping: u = .5 + k x, v = .5 - k y
-    std::vector<V3> pos, normals;
-    std::vector<V2> uv;
-    std::vector<double> light;
-    std::vector<u32> indices;
-    const auto vertex = [&](V3 p, V3 n, V2 t, double l) {
-        pos.push_back(p), normals.push_back(Normalized(n)), uv.push_back(t), light.push_back(l);
-        return u32(pos.size() - 1);
-    };
-    const auto triangle = [&](u32 a, u32 b, u32 c, V3 outward) {  // native packets are clockwise seen from outside
-        const bool keep = Dot(Cross(pos[b] - pos[a], pos[c] - pos[a]), outward) < 0;
-        indices.insert(indices.end(), {a, keep ? b : c, keep ? c : b});
-    };
-    const auto dir = [](double i) { return V3{std::cos(2 * kPi * i / kSegments), std::sin(2 * kPi * i / kSegments), 0}; };
-    std::array<std::vector<u32>, 2> rims;
-    for (const int side : {1, -1}) {
-        const u32 center = vertex({0, 0, side * .113}, {0, 0, double(side)}, {.5, .5}, 1.104);
-        std::vector<u32> prev;
-        for (const auto& [r, z, nr, nz, l] : kRings) {
-            std::vector<u32> ring;
-            for (int i = 0; i < kSegments; ++i) {
-                const V3 d = dir(i);
-                ring.push_back(vertex({r * d[0], r * d[1], side * z}, {nr * d[0], nr * d[1], side * nz},
-                                      {.5 + side * kScale * r * d[0], .5 - kScale * r * d[1]}, l));
-            }
-            for (int i = 0; i < kSegments; ++i) {
-                const int j = (i + 1) % kSegments;
-                const V3 out = dir(i + .5) + V3{0, 0, side * 2.};
-                if (prev.empty()) triangle(center, ring[i], ring[j], {0, 0, double(side)});
-                else triangle(prev[i], ring[i], ring[j], out), triangle(prev[i], ring[j], prev[j], out);
-            }
-            prev = std::move(ring);
-        }
-        rims[side < 0] = std::move(prev);
-    }
-    std::array<std::vector<u32>, 2> wall;  // the rim wall: its own vertices, front-mapped to the texture's dark border
-    for (const int side : {1, -1})
-        for (int i = 0; i < kSegments; ++i) {
-            const V3 p = pos[rims[side < 0][i]], d = dir(i);
-            wall[side < 0].push_back(vertex(p, {d[0], d[1], side * .18}, {.5 + kScale * p[0], .5 - kScale * p[1]}, kRings.back()[4]));
-        }
-    for (int i = 0; i < kSegments; ++i) {
-        const int j = (i + 1) % kSegments;
-        triangle(wall[0][i], wall[1][i], wall[1][j], dir(i + .5)), triangle(wall[0][i], wall[1][j], wall[0][j], dir(i + .5));
-    }
-    if (pos.size() > part.vertices || indices.size() > 3u * part.triangles) return false;
-    indices.resize(3u * part.triangles, 0);  // the rest degenerate
-    for (const Buffer& b : part.buffers)
-        for (const Attr& a : b.attrs)
-            for (u32 i = 0; i < part.vertices; ++i) {
-                const size_t k = std::min<size_t>(i, pos.size() - 1);
-                const V3 &p = pos[k], &n = normals[k];
-                V4 v;
-                switch (a.id) {
-                case 0x01: v = W(p); break;
-                case 0x02: v = W(n); break;
-                case 0x0c: v = {.589, .589, .589, 0}; break;
-                case 0x0f: v = {uv[k][0], uv[k][1], 0, 0}; break;
-                case 0x12: v = {1.175 * p[0] + .72 * n[0], 1.175 * p[1] + .72 * n[1], light[k], 1.75}; break;
-                case 0x13: v = {1, 1, 1, 1.75}; break;
-                default: return false;
-                }
-                Pack(a.format, payload.data() + b.base + a.offset + size_t(b.stride) * i, v);
-            }
-    for (size_t i = 0; i < indices.size(); ++i) {
-        const u16 index = u16(indices[i]);
-        std::memcpy(payload.data() + part.indices + 2 * i, &index, 2);
-    }
-    return true;
-}
-
-namespace {
-constexpr std::array<double, 3> kCircleBack{10, 10, 10}, kCircleInk{255, 108, 0};
-
-// An orange ring on the circle symbol's near black, its radii in the native 128 texture's texels.
-Image CircleRing(u32 size, double inner, double outer) {
-    Image image(int(size), int(size), 3);
-    const double unit = 128. / size;
-    for (int y = 0; y < int(size); ++y)
-        for (int x = 0; x < int(size); ++x) {
-            const double r = std::hypot(x + .5 - size / 2., y + .5 - size / 2.) * unit;
-            const double a = std::clamp((r - inner) / unit + .5, 0., 1.) * std::clamp((outer - r) / unit + .5, 0., 1.);
-            for (int k = 0; k < 3; ++k) image.at(x, y, k) = float(kCircleBack[k] + (kCircleInk[k] - kCircleBack[k]) * a);
-        }
-    return image;
-}
-
-// Coverage (0..1) of polygons filled even-odd, `ss` samples a side per pixel.
-std::vector<float> Fill(const std::vector<std::vector<V2>>& paths, int size, int ss = 4) {
-    std::vector<float> cov(size_t(size) * size);
-    std::vector<double> xs;
-    for (int sy = 0; sy < size * ss; ++sy) {
-        const double y = (sy + .5) / ss;
-        xs.clear();
-        for (const auto& p : paths)
-            for (size_t i = 0, j = p.size() - 1; i < p.size(); j = i++)
-                if ((p[i][1] > y) != (p[j][1] > y)) xs.push_back(p[j][0] + (p[i][0] - p[j][0]) * (y - p[j][1]) / (p[i][1] - p[j][1]));
-        std::ranges::sort(xs);
-        for (size_t k = 0; k + 1 < xs.size(); k += 2)
-            for (int sx = std::max(0, int(std::ceil(xs[k] * ss - .5))); sx < std::min(size * ss, int(std::ceil(xs[k + 1] * ss - .5))); ++sx)
-                cov[size_t(sy / ss) * size + sx / ss] += 1.f / (ss * ss);
-    }
-    return cov;
-}
-
-std::vector<float> Gaussian(std::vector<float> v, int size, double sigma) {
-    const int reach = int(std::ceil(3 * sigma));
-    std::vector<float> kernel(2 * reach + 1), tmp(v.size());
-    float total = 0;
-    for (int i = -reach; i <= reach; ++i) total += kernel[i + reach] = float(std::exp(-i * i / (2 * sigma * sigma)));
-    for (float& k : kernel) k /= total;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int y = 0; y < size; ++y)
-            for (int x = 0; x < size; ++x) {
-                float s = 0;
-                for (int i = -reach; i <= reach; ++i) {
-                    const int u = std::clamp(pass ? y + i : x + i, 0, size - 1);
-                    s += kernel[i + reach] * v[pass ? size_t(u) * size + x : size_t(y) * size + u];
-                }
-                tmp[size_t(y) * size + x] = s;
-            }
-        v.swap(tmp);
-    }
-    return v;
-}
-} // namespace
-
-// R_UI's bumper fire (MG_e681102c, the L1/R1 prompts' outline) with ThinFire applied in place, for every prompt style.
-bool ThinBumperFire(std::span<std::uint8_t> payload) {
-    u64 hash = 0xcbf29ce484222325;
-    for (const u8 b : payload) hash = (hash ^ b) * 0x100000001b3;
-    if (hash != 0x3546831c67b42d85) return false;
-    const Mesh m(payload);
-    for (const auto& group : m.groups)
-        for (const Part& part : group) {
-            const auto positions = m.Positions(part);
-            for (const Buffer& b : part.buffers)
-                for (const Attr& a : b.attrs)
-                    if (a.id == 0x01)
-                        for (u32 i = 0; i < part.vertices; ++i)
-                            Pack(a.format, payload.data() + b.base + a.offset + size_t(b.stride) * i, W(ThinFire(positions[i])));
-        }
-    return true;
-}
-
-// The native circle symbol (TX9D590CC8: an orange ring on near black) at `size`, as a linear BC1 mip chain.
-std::vector<std::uint8_t> CircleSymbol(std::uint32_t size, std::uint32_t mips) {
-    return EncodeBlocks(CircleRing(size, 32.5, 37), mips, false);
-}
-
-// The Xbox B for the circle prompt's coin: an Xbox 360 face button, the colored letter extruded inside a black glossy dome
-// (soft edges, its sides darkening towards the back) under a faint reflection: a crescent upper right, a rim highlight left.
-std::vector<std::uint8_t> CircleXboxB(std::uint32_t size, std::uint32_t mips) {
-    const int n = int(size);
-    const double c = n / 2., face = .415 * n, unit = n / 512.;  // the face's radius, the design's 512 texels
-    constexpr std::array<double, 3> kInk{222, 36, 40};
-    auto paths = GlyphPaths('B');
-    double x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
-    for (const auto& p : paths)
-        for (const V2& v : p) x0 = std::min(x0, v[0]), x1 = std::max(x1, v[0]), y0 = std::min(y0, v[1]), y1 = std::max(y1, v[1]);
-    const double k = .58 * 2 * face / (y1 - y0);
-    for (auto& p : paths)
-        for (V2& v : p) v = {c + (v[0] - (x0 + x1) / 2) * k, c + (v[1] - (y0 + y1) / 2) * k};
-    const std::vector<float> letter = Gaussian(Fill(paths, n), n, 2 * unit);
-    const auto at = [&](double x, double y) {  // the letter's coverage, bilinear
-        const int ix = int(std::floor(x)), iy = int(std::floor(y));
-        const double fx = x - ix, fy = y - iy;
-        const auto get = [&](int u, int v) { return u < 0 || v < 0 || u >= n || v >= n ? 0. : double(letter[size_t(v) * n + u]); };
-        return (get(ix, iy) * (1 - fx) + get(ix + 1, iy) * fx) * (1 - fy) + (get(ix, iy + 1) * (1 - fx) + get(ix + 1, iy + 1) * fx) * fy;
-    };
-    // a disc of radius r (in faces) blurred by sigma (in 512 texels)
-    const auto disc = [&](double x, double y, double r, double cx, double cy, double sigma) {
-        const double d = std::hypot(x - (c + cx * face), y - (c + cy * face)) - r * face;
-        return .5 * std::erfc(d / (sigma * unit * std::numbers::sqrt2));
-    };
-    constexpr double kGloss = .12, kRim = .08, kFeather = 4;
-    Image image(n, n, 3);
-    for (int y = 0; y < n; ++y)
-        for (int x = 0; x < n; ++x) {
-            const double px = x + .5, py = y + .5, r = std::hypot(px - c, py - c) / face;
-            const double dome = std::clamp(1.25 - .4 * r, .6, 1.2);
-            std::array<double, 3> v{8 * dome, 8 * dome, 9 * dome};
-            const auto over = [&](std::array<double, 3> color, double a) { for (int i = 0; i < 3; ++i) v[i] += (color[i] - v[i]) * a; };
-            for (int layer = 0; layer < 20; ++layer) {  // the extrusion, back to front, offset down-right
-                const double depth = (40 - 2 * layer) / 4. * unit, f = layer / 19.;
-                over({kInk[0] * (.24 + .46 * f), kInk[1] * (.24 + .46 * f), kInk[2] * (.24 + .46 * f)}, at(px - .5 - depth * .55, py - .5 - depth * .85));
-            }
-            const double shade = 1.05 - .12 * ((py - c) / face + .6);
-            over({std::min(255., kInk[0] * shade), std::min(255., kInk[1] * shade), std::min(255., kInk[2] * shade)}, at(px - .5, py - .5));
-            const double crescent = std::clamp(disc(px, py, .92, .05, -.02, 6 * kFeather) - disc(px, py, .98, -.34, .30, 10 * kFeather), 0., 1.) *
-                                    std::clamp(1 - .6 * std::clamp((py - c) / face + .2, 0., 1.), 0., 1.);
-            over({215, 215, 220}, kGloss * crescent);
-            const double rim = std::clamp(disc(px, py, .95, 0, 0, 1.5 * kFeather) - disc(px, py, .92, .03, 0, 1.5 * kFeather), 0., 1.) *
-                               std::clamp(-(px - c) / face - .1, 0., 1.) * 1.6;
-            over({235, 235, 235}, 1.2 * kRim * rim);
-            for (int i = 0; i < 3; ++i) image.at(x, y, i) = float(std::clamp(v[i], 0., 255.));
-        }
-    return EncodeBlocks(image, mips, false);
-}
-
-// The keyboard face of the circle prompt's coin (RGB, size x size): a wider ring and the key's legend in the game's own
-// GoWIII_en letters, both in the circle symbol's orange; the legend's box fills 79% of the ring's inner diameter.
-std::vector<std::uint8_t> CircleKeyFace(const std::filesystem::path& lang_wad, std::string_view label, std::uint32_t size) {
-    constexpr double kInner = 43, kOuter = 49, kFill = .79;
-    Image image = CircleRing(size, kInner, kOuter);
-    const int n = int(size);
-    std::string upper(label);
-    for (char& ch : upper) ch = ch >= 'a' && ch <= 'z' ? char(ch - 32) : ch;
-    std::vector<u8> cov;
-    const auto* glyphs = CachedAlphabet(lang_wad);
-    if (glyphs && !upper.empty() && std::ranges::all_of(upper, [&](char ch) { return glyphs->contains(ch); })) {
-        // laid out once at the full size, then again scaled so that the ink's diagonal fits
-        const auto bounds = [&](const std::vector<u8>& v) {
-            int l = n, t = n, r = -1, b = -1;
-            for (int y = 0; y < n; ++y)
-                for (int x = 0; x < n; ++x)
-                    if (v[size_t(y) * n + x] > 127) l = std::min(l, x), r = std::max(r, x), t = std::min(t, y), b = std::max(b, y);
-            return std::array<int, 4>{l, t, r, b};
-        };
-        const auto [l, t, r, b] = bounds(GlyphCoverage(*glyphs, upper, n, n, .5f, .5f));
-        if (r > l && b > t) {
-            const double scale = kFill * 2 * kInner * size / 128. / std::hypot(r - l + 1, b - t + 1);
-            cov = GlyphCoverage(*glyphs, upper, n, n, float(.5 * scale), float(.5 * scale));
-        }
-    }
-    if (cov.empty()) cov = KeyLegend(upper, n, n, float(kFill * kInner * 2 / 128 * .45), float(kFill * kInner * 2 / 128 * .9), false);
-    std::vector<u8> out(size_t(n) * n * 3);
-    for (size_t i = 0; i < size_t(n) * n; ++i)
-        for (int k = 0; k < 3; ++k) {
-            const double a = cov[i] / 255.;
-            out[i * 3 + k] = u8(std::clamp(std::nearbyint(image.px[i * 3 + k] * (1 - a) + kCircleInk[k] * a), 0., 255.));
-        }
-    return out;
 }
 } // namespace Gow3::PromptModels

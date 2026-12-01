@@ -89,13 +89,13 @@ The game stores its settings, saves and diagnostics in `_rehooked_`:
 | Path | Contents |
 | --- | --- |
 | `settings/config.cfg` | Your Rehooked settings. See [Tools](#tools) for the in-game reset. |
-| `saves/` | Your saves and trophies |
+| `saves/` | Your saves |
 | `shader_cache/` | Translated shaders, and the shader recipes from the ZIP, which grow as you play |
 | `textures/R_UI.PROMPTS.WAD` | Cache for the [3D interaction prompts](#3d-interaction-prompts) |
 | `gow3.log` | A log, which grows with every launch |
 | `GOW3-F9-<date>_<time>.zip` | One F9 press in a debug launcher run, see [Reporting bugs](#reporting-bugs) |
 | `GOW3-glitch-<date>_<time>.zip` | A glitch the debug launcher collected by itself |
-| `GOW3-session-<date>_<time>.zip` | Diagnostics of a debug launcher run, written when the game closes normally |
+| `GOW3-session-<date>_<time>.zip` | Diagnostics of a debug launcher run, written when the game closes |
 | `GOW3-crash-<date>_<time>.dmp` | Written when the game crashes, see [Reporting bugs](#reporting-bugs) |
 
 A ZIP larger than 24 MB is split into `.part1.zip`, `.part2.zip` and so on.
@@ -153,10 +153,10 @@ Both modes are described under [Settings](#settings).
 
 ### Controls and Extras
 
-You can play with a gamepad or with keyboard and mouse. From the title menu or during play, open **Options → Controls → Remap Controls** to change bindings. **Tools**, **Cheats and Patches**, and **Help** open directly from **Options**.
+You can play with a gamepad or with keyboard and mouse. Open **Options** from the title menu or during play. **Remap Controls**, **Cheats and Patches**, and **Help** open the corresponding tabs in the Controls and Extras screen.
 
 - [**Tools**](#tools) schedules shader compilation, imports saves and restores the default Rehooked settings.
-- **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key. **Keep Mouse Cursor Hidden** hides the cursor in the game window even while the mouse moves.
+- **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key.
 - **Cheats and Patches** holds cheats. They apply as soon as you change them and stay as you left them for the next launch.
 - **Help** explains each Rehooked setting.
 
@@ -166,7 +166,7 @@ Press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page 
 
 The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or DualSense, and Xbox-style buttons for other gamepads.
 
-Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (the original strength). Turn on **Options → Audio → Silence on Background** to mute the game while its window is in the background.
+Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (the original strength).
 
 | Option | What it does |
 | --- | --- |
@@ -198,7 +198,7 @@ Thanks to the people involved in developing, researching and porting these cheat
 
 #### 3D interaction prompts
 
-In **Options → Controls → Remap Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
+In **Options → Remap Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
 
 Rehooked builds the new prompts from your game files on first launch.
 
@@ -210,15 +210,11 @@ Rehooked builds the new prompts from your game files on first launch.
 | Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
 | Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
 
-### Trophies
-
-The game's 35 trophies unlock as you play, each with a notification. From the title menu, open **Treasures → Trophies** to see which ones you have.
-
 ### Menus and saves
 
 Continue appears above New Game once you have a save and directly loads the latest. The game originally has 32 manual save slots. GOW3rehooked raises that to 64. The save and load screens let you duplicate or delete saves. Open Save Folder opens the selected save in your file manager.
 
-On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, choose **Options → Tools → Import saves** from the title menu.
+On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, choose **Options → Remap Controls** from the title menu and switch to **Tools → Import saves**.
 
 If the automatic search doesn't find your saves, extract any ZIP you have and choose the `CUSA…` folder, its parent, or a save slot directly inside it. Select the source that made the saves. SpartanPort exports pair each slot with a `<slot>.sce_sys` folder.
 
@@ -297,7 +293,7 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 - “YOUR GAME IS COMPRESSED” means the folder holds a packaged game. Extract it first.
 - “YOUR GAME IS NOT VERSION 1.02” means the game needs its 1.02 update, or is not the European (CUSA01715) or American (CUSA01623) release.
 - If the game crashed before reaching the title menu, the next launch offers to reset your settings. Answer Yes if the crashes began after you changed one.
-- To restore defaults, open **Options → Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
+- To restore defaults, open **Options → Remap Controls** and switch to **Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
 - Windows Security reporting `gow3.exe` as `Trojan:Win32/Wacatac.B!ml` is a false positive that hit the small launchers of v0.1.5 to v0.2.1. Install the latest release, which no longer has them.
 
 ## Reporting bugs
@@ -307,7 +303,7 @@ Report problems on the [Issues](../../issues) page, after checking that yours is
 1. Start the game with `gow3_debug.cmd` (or `gow3.exe --debug`) on Windows or `gow3_debug.AppImage` on Linux. The game runs slower with diagnostics turned on.
 2. Reproduce the problem. If it is visual, press F9 while it is on screen. The game pauses for a moment while it records that frame, and **SAVING DEBUG DUMP** shows in the bottom-left corner. Wait until it says **DEBUG DUMP SAVED** before you close the game, or the dump loses that frame's images.
 3. Quit from the title menu, or close the window.
-4. Open `_rehooked_` and find `gow3.log`, the `GOW3-F9-<date>_<time>.zip` of each F9 press, the newest `GOW3-session-<date>_<time>.zip`, and any `GOW3-glitch-<date>_<time>.zip` of that run. A crash leaves no session ZIP; attach the `GOW3-crash-<date>_<time>.dmp` of that moment instead. Attach every `.part1.zip`, `.part2.zip`… of a split ZIP.
+4. Open `_rehooked_` and find `gow3.log`, the `GOW3-F9-<date>_<time>.zip` of each F9 press, the newest `GOW3-session-<date>_<time>.zip`, any `GOW3-glitch-<date>_<time>.zip` of that run and, after a crash, the `GOW3-crash-<date>_<time>.dmp` of that moment. Attach every `.part1.zip`, `.part2.zip`… of a split ZIP.
 5. Open an issue with those files attached, and describe:
    - what happened and what you expected;
    - where in the game it happens (a save from `_rehooked_/saves` made just before the problem helps);

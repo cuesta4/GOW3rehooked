@@ -205,7 +205,7 @@ bool SaveDialogState::LoadItem(std::string_view dir_name) {
             if (icon_file.IsOpen()) {
                 std::vector<u8> icon_bytes(icon_file.GetSize());
                 icon_file.Read(icon_bytes);
-                icon = RefCountedTexture::DecodePngTexture(icon_bytes);
+                icon = RefCountedTexture::DecodePngTexture(std::move(icon_bytes));
             }
         } else {
             icon = RefCountedTexture::DecodePngFile(icon_path);

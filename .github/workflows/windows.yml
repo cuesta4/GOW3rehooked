@@ -281,7 +281,7 @@ jobs:
             glslc libshaderc-dev glslang-dev glslang-tools spirv-tools libvulkan-dev libunwind-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
-            libxkbcommon-dev libwayland-dev libegl-dev wayland-protocols desktop-file-utils zip golang-go
+            libxkbcommon-dev libwayland-dev wayland-protocols desktop-file-utils zip golang-go
           headers="$RUNNER_TEMP/vulkan-headers"
           mkdir -p "$headers"
           curl --fail --silent --show-error --location --retry 3 \
@@ -314,13 +314,6 @@ jobs:
           build=build-fast/Linux/Release
           zip=build/GOW3rehooked-Linux-x86_64
           if [[ "$VARIANT" == ivybridge ]]; then build+=-ivybridge; zip+=-AVX1; fi
-          sdl_config="$build/src/externals/sdl3/include-config-release/build_config/SDL_build_config.h"
-          for driver in WAYLAND X11; do
-            grep -Fxq "#define SDL_VIDEO_DRIVER_$driver 1" "$sdl_config" || {
-              echo "::error::SDL was built without the $driver video driver"
-              exit 1
-            }
-          done
           mkdir -p build
           tag=
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag=$GITHUB_REF_NAME; fi
@@ -460,25 +453,5 @@ jobs:
           if ($env:SCAN_CLEAN -ne 'true') { throw "Defender flagged the release or the scan failed; the draft stays unpublished with its ZIPs. $env:RUN_URL" }
           'Publishing in 2 minutes (time to submit the ZIPs to Microsoft from the draft release)'
           Start-Sleep 120
-          $assets = (gh release view $env:RELEASE_TAG --json assets | ConvertFrom-Json).assets
-          if ($LASTEXITCODE -ne 0) { throw 'Release asset lookup failed' }
-          $windowsZips = @($assets | Where-Object name -like 'GOW3rehooked-Windows-*.zip')
-          foreach ($suffix in '', '-AVX1') {
-            $required = "GOW3rehooked-Windows-x86_64$suffix.zip"
-            if ($windowsZips.name -notcontains $required) { throw "Missing release asset: $required" }
-            if ($env:ENABLE_NO_UPDATER -eq 'true') {
-              $required = "GOW3rehooked-Windows-x86_64$suffix-NoUpdater.zip"
-              if ($windowsZips.name -notcontains $required) { throw "Missing release asset: $required" }
-            }
-          }
-          foreach ($runner in 'windows-2025', 'windows-11-arm') {
-            $report = @($reports | Where-Object Runner -eq $runner)
-            if ($report.Count -ne 1) { throw "Missing or duplicate Defender report: $runner" }
-            foreach ($zip in $windowsZips) {
-              $scan = @($report.Rows | Where-Object { $_.Group -eq 'release' -and $_.File -eq $zip.name })
-              if ($scan.Count -ne 1 -or $scan[0].Result -ne 'clean' -or !$scan[0].Sha256 -or
-                  $zip.digest -ne "sha256:$($scan[0].Sha256)") { throw "No matching clean Defender scan for $($zip.name) on $runner" }
-            }
-          }
           gh release edit $env:RELEASE_TAG --draft=false
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

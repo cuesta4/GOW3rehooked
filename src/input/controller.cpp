@@ -148,13 +148,13 @@ void GameController::UpdateAcceleration(const float acceleration[3]) {
 }
 
 void GameController::PollState() {
-    const u64 now = Libraries::Kernel::sceKernelGetProcessTime();
-    const u16 rumble = now < m_preview_until.load(std::memory_order_relaxed) ? 0xc0c0 : m_rumble.load(std::memory_order_relaxed);
+    // A steady rumble is resent well before SDL's longest duration (65 s) runs out.
+    const u16 rumble = m_rumble.load(std::memory_order_relaxed);
     const u32 strength = Gow3::Extras::Vibration();
     const u16 low = static_cast<u16>(((rumble >> 8) * 257u * strength + 50u) / 100u);
     const u16 high = static_cast<u16>(((rumble & 0xffu) * 257u * strength + 50u) / 100u);
     const u32 scaled = static_cast<u32>(low) << 16 | high;
-    // Resend steady rumble before SDL's longest duration expires.
+    const u64 now = Libraries::Kernel::sceKernelGetProcessTime();
     if (m_sdl_gamepad && (scaled != m_rumble_sent || (scaled && now - m_rumble_time > 30'000'000))) {
         SDL_RumbleGamepad(m_sdl_gamepad, low, high, -1);
         m_rumble_sent = scaled, m_rumble_time = now;
@@ -312,10 +312,6 @@ void GameControllers::ResetLightbarColors() {
 bool GameController::SetVibration(u8 smallMotor, u8 largeMotor) {
     m_rumble.store(u16(smallMotor << 8 | largeMotor), std::memory_order_relaxed);
     return true;
-}
-
-void GameController::PreviewVibration() {
-    m_preview_until.store(Libraries::Kernel::sceKernelGetProcessTime() + 150'000, std::memory_order_relaxed);
 }
 
 static bool is_first_check = true;

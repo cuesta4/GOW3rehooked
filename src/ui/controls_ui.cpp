@@ -766,20 +766,14 @@ Screen::Act Screen::DrawControls(const Layout& L, ImDrawList* list, ImFont* font
     { // the titles of the two columns, over their boxes
         const ImRect heading = Heading(Tr(actions[first_binding].section), font, true);
         const Columns c = ColumnsOf(heading);
-        const float base_size = heading.GetHeight();
+        const float size = heading.GetHeight();
         auto* draw = GetWindowDrawList();
-        struct { const char* name; float min, max, width; } columns[]{
-            {Tr("Gamepad"), c.pad_min, c.pad_max, 0.0f}, {Tr("M&K"), c.key_min, c.key_max, 0.0f},
-        };
-        float fit = 1.0f;
-        for (auto& [name, min, max, width] : columns) {
-            width = font->CalcTextSizeA(base_size, FLT_MAX, 0.0f, name).x;
-            fit = std::min(fit, (max - min - 4.0f * S) / width);
-        }
-        const float size = base_size * fit;
-        const float y = heading.Min.y + (fit < 1.0f ? font->GetFontBaked(base_size)->Ascent - font->GetFontBaked(size)->Ascent : 0.0f);
-        for (const auto& [name, min, max, width] : columns) {
-            draw->AddText(font, size, {(min + max - width * fit) * 0.5f, y}, Theme::GoldBronze, name);
+        const struct { const char* name; float min, max; } columns[]{{Tr("Gamepad"), c.pad_min, c.pad_max}, {Tr("Mouse/Keyboard"), c.key_min, c.key_max}};
+        for (const auto& column : columns) {
+            const float text_width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, column.name).x;
+            const float fit = std::min(1.0f, (column.max - column.min - 4.0f * S) / text_width);
+            draw->AddText(font, size * fit, {(column.min + column.max - text_width * fit) * 0.5f, heading.Min.y},
+                          Theme::GoldBronze, column.name);
         }
     }
     for (int i = first_binding; i < action_count; ++i) {
@@ -901,13 +895,24 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
         const float height = radius * 1.7f;
         UI::DrawKeyCap(list, {L.pad_x + UI::KeyCapWidth(keys, height, font) * 0.5f, L.footer_y}, height, keys, font);
     }
-    Act act = Act::None;
+    const auto hint_w = [&](const Hint& h) {
+        return UI::HintGlyphWidth(h.symbol, radius, font) + (h.label && *h.label ? size * 0.55f + font->CalcTextSizeA(size, FLT_MAX, 0.0f, h.label).x : 0.0f);
+    };
+
+    ImRect rects[3];
     float right = L.right_edge;
     for (int i = count - 1; i >= 0; --i) {
         const Hint& h = hints[i];
-        if (UI::DrawFooterHint(list, right, L.footer_y, radius, h.symbol, h.label, font, size, armed)) act = h.act;
+        const float left = right - hint_w(h);
+        UI::DrawHint(list, left, L.footer_y, radius, h.symbol, h.label, font, size);
+        rects[i] = ImRect{{left, L.footer_y - radius}, {right, L.footer_y + radius}};
+        right = left - size * 0.95f;
     }
-    return act;
+    if (armed && IsMouseClicked(ImGuiMouseButton_Left)) {
+        for (int i = 0; i < count; ++i)
+            if (rects[i].Contains(GetIO().MousePos)) return hints[i].act;
+    }
+    return Act::None;
 }
 
 void Screen::Draw() {

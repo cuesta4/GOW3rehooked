@@ -112,7 +112,6 @@ struct Config {
     PromptStyle controller_prompts = PromptStyle::Auto;
     bool keep_mouse_cursor_hidden = false;
     unsigned vibration = 100;               // 0..100 controller vibration strength percentage
-    bool mute_in_background = false;
     bool cheat_infinite_health = false;
     bool cheat_infinite_magic = false;
     bool cheat_infinite_item = false;

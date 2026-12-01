@@ -24,7 +24,6 @@ bool RequestSaveImport();
 bool RequestResetSettings();
 void NotifyMainMenuReady();
 void CloseOnDeviceLost(std::string_view reason);
-void CloseOnPresentationError(std::string_view reason);
 // True when this process is such a restart; the request is consumed, so later restarts are AOT again.
 bool TakeJitOnce();
 [[noreturn]] void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::path& game_directory);

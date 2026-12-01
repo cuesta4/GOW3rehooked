@@ -145,11 +145,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ui_font})
 file(READ ${ui_font} ui_font_hex HEX)
 string(REGEX REPLACE "(..)" "0x\\1," ui_font_bytes "${ui_font_hex}")
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/ui_font.inc CONTENT "@ui_font_bytes@\n" @ONLY)
-set(trophy_catalog ${SRC}/ui/trophies.tsv)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${trophy_catalog})
-file(READ "${trophy_catalog}" trophy_rows)
-file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/trophies.inc
-    CONTENT "R\"trophies(@trophy_rows@)trophies\"\n" @ONLY)
 target_include_directories(gow3 PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 if(WIN32)
     target_include_directories(gow3 PRIVATE ${SRC}) # every project include is a path from src/

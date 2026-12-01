@@ -3,7 +3,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
-#include <functional>
 #include <shared_mutex>
 #include <thread>
 #include <vulkan/vulkan.h>
@@ -22,7 +21,7 @@ public:
     bool DisplaySlowerThanGuest() const { return nominal.load(std::memory_order_acquire) > period + period / 200; }
     VkResult Present(VkQueue queue, const VkPresentInfoKHR& info, std::mutex& queue_mutex);
     VkResult SubmitAndPresent(VkQueue queue, const VkSubmitInfo& submit, VkFence fence, const VkPresentInfoKHR& present,
-                              u64 id, s64 latch, std::mutex& queue_mutex, const std::function<void()>& on_submitted = {});
+                              u64 id, s64 latch, std::mutex& queue_mutex);
     s64 Pace(VkFence fence, s64 latch);
     void Presented(u64 id, s64 latch, s64 ready);
     bool ReflexActive() const { return reflex_active.load(std::memory_order_acquire); }

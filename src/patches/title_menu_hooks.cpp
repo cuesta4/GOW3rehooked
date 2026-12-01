@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
 #include "gpu/device.h"
-#include "input/controller.h"
 #include "main/host.h"
-#include "orbis/internals/audio/audioout.h"
 #include "orbis/internals/save_data/dialog/savedatadialog.h"
 #include "patches/extras.h"
 #include "present/splash.h"
@@ -11,7 +9,6 @@
 #include "ui/controls_ui.h"
 #include "ui/game_language.h"
 #include "ui/translation.h"
-#include "ui/trophies_ui.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
@@ -26,8 +23,7 @@ namespace {
 namespace TitleMenu {
 constexpr u32 kQuitTarget = 0xffffff00, kBackTarget = 0xfffffe00, kPageNextTarget = 0xfffffd00, kOpenTabTarget = 0xfffffc00, kSettingTarget = 0xfffe0000,
               kMoveTarget = 0xfffd0000, kFirstItemTarget = 0xfffffb00, kBeforeNewGameTarget = 0xfffffa00, kContinueTarget = 0xfffff900,
-              kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700, kRestartClosedTarget = 0xfffff600,
-              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400;
+              kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700;
 constexpr u32 kMainShellSize = 0xc1e0, kRows = 10, kRowSize = 192, kLabelSize = 96;
 constexpr u32 kResidentSize = 0x132fe, kBrightnessState = 0x193c;
 constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLoadState = 0x148, kTreasuresState = 0x1c8;
@@ -41,20 +37,14 @@ constexpr u32 kMainItemSize = 0x34, kRehookedState = kMainShellSize - 4,
 // Quit Game asks with the pause's Yes/No dialog (FailSafeDisplay in the resident script) in a mode of its own; the title
 // waits in a child of Quit until the dialog's close broadcast.
 constexpr u32 kQuitConfirmState = kFirstRow + 0x44 * kRows + 8, kQuitConfirmSize = 0x38, kTitleQuitMode = 5;
-// Leaving Rehooked with changes that restart the game asks first, with the same dialog in the same mode: its enter opens it.
-constexpr u32 kRestartConfirmState = kQuitConfirmState + kQuitConfirmSize, kRestartConfirmSize = 0x3c;
-constexpr u32 kTrophiesRow = kRestartConfirmState + kRestartConfirmSize;
 enum MainRow : u32 { ContinueRow, NewGameRow, LoadRow, OptionsRow, TreasuresRow, RehookedRow, QuitRow, kMainRows };
 constexpr const char* kMainLabels[kMainRows] = {
     "Continue", "[msg_A[8001]]", "[msg_A[8002]]", "[msg_A[8003]]", "[msg_A[8004]]", "Rehooked", "[msg_A[4012]]",
 };
-// Rehooked screens added as rows of the pause's Options list (after Display) and of its Controls list (after Flight Control).
-enum class ShortcutMenu { Options, Controls };
-constexpr struct { const char* label; ControlsUi::Tab tab; ShortcutMenu menu; u32 row; } kOptionsShortcuts[]{
-    {"Tools", ControlsUi::Tab::Tools, ShortcutMenu::Options, 4},
-    {"Cheats and Patches", ControlsUi::Tab::Cheats, ShortcutMenu::Options, 5},
-    {"Help", ControlsUi::Tab::Help, ShortcutMenu::Options, 6},
-    {"Remap Controls", ControlsUi::Tab::Controls, ShortcutMenu::Controls, 3},
+constexpr struct { const char* label; ControlsUi::Tab tab; u32 row; } kOptionsShortcuts[]{
+    {"Remap Controls", ControlsUi::Tab::Controls, 1},
+    {"Cheats and Patches", ControlsUi::Tab::Cheats, 5},
+    {"Help", ControlsUi::Tab::Help, 6},
 };
 constexpr char kSelectClip[] = "menuItem0Select";
 // String pool offsets (from the code base) already in the script.
@@ -68,16 +58,8 @@ InitFn original_init;
 GotoFn original_goto;
 std::vector<u8> patched;
 std::vector<u8> patched_options;
-u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}, trophies_label_at{};
+u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{};
 u32 vibration_label_at{}, vibration_frame_at{}, vibration_refresh_state{};
-constexpr char kBackgroundMuteLabel[] = "Silence on Background";
-constexpr u32 kBackgroundMuteLabels = 5; // label, then No and Yes with inactive and active arrows
-u32 background_mute_label_at{}, background_mute_refresh_state{};
-std::array<u32, 2> background_mute_value_at{};
-constexpr u32 kResidentCodeBase = 0x1de4, kDialogTextAt = kResidentCodeBase + 0x93a7; // FailSafeDisplay's push.str
-constexpr u16 kDialogMessage = 0xe14d; // [msg[FailSafeDisplay:failSafeMsgNum]]
-constexpr char kRestartQuestion[] = "Changing settings restarts the game. Proceed?";
-u32 restart_label_at{}, restart_return_row{};
 bool continue_available{};
 UI::GameLanguage menu_language{};
 
@@ -106,9 +88,9 @@ Setting settings[OptionCount]{
     {"Aspect Ratio", AspectRatioNames, 0, 236}, {"Resolution", {}, 0, 201}, {"Frame Rate", frame_rates, 2, 206},
     {"Display Mode", display_modes, 1, 237},
     {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260}, {"HDR10", on_off, 0, 110},
-    {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 307}, {"Post Effects", anti_aliasing, 0, 228},
+    {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 319}, {"Post Effects", anti_aliasing, 0, 235},
     {"Scaler", scalers, 0, 116},
-    {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
+    {"Motion Blur", on_off, 1, 251}, {"Depth of Field", on_off, 1, 302}, {"Bloom", on_off, 1, 142},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
 };
@@ -148,7 +130,7 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
+        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 305},
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);
@@ -292,40 +274,18 @@ void WriteOptionsLabels(u8* labels) {
     }
 }
 
-void WriteBackgroundMuteLabels(u8* labels) {
-    WriteText(labels, kLabelSize, UI::Tr(kBackgroundMuteLabel));
-    for (const char* value : {UI::Tr("No"), UI::Tr("Yes")}) {
-        labels += kLabelSize;
-        WriteText(labels, kLabelSize, std::format("[ArrowSpacer]{}[ArrowSpacer]", value));
-        labels += kLabelSize;
-        WriteText(labels, kLabelSize, std::format("[ArrowSelectionL]{}[ArrowSelectionR]", value));
-    }
-}
-
-void WriteBackgroundMuteValue(std::vector<u8>& blob, bool enabled) {
-    for (u32 i = 0; i < background_mute_value_at.size(); ++i) {
-        const u32 text = background_mute_label_at - kResidentCodeBase + (1 + 2 * u32(enabled) + i) * kLabelSize;
-        blob[background_mute_value_at[i]] = u8(text >> 8);
-        blob[background_mute_value_at[i] + 1] = u8(text);
-    }
-}
-
-bool RefreshLanguage() {
+void RefreshLanguage() {
     const auto current = UI::TextLanguage();
-    if (current == menu_language) return false;
+    if (current == menu_language) return;
     menu_language = current;
     if (!patched.empty()) {
         WriteMainRows(continue_available);
         WriteRows();
-        WriteText(patched.data() + trophies_label_at, kLabelSize, UI::Tr("Trophies"));
     }
     if (!patched_options.empty()) {
         WriteOptionsLabels(patched_options.data() + options_label_at);
         WriteText(patched_options.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
-        WriteText(patched_options.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
-        WriteBackgroundMuteLabels(patched_options.data() + background_mute_label_at);
     }
-    return !patched.empty() || !patched_options.empty();
 }
 
 bool RefreshContinue(u8* script, bool in_main_menu) {
@@ -371,7 +331,7 @@ std::vector<u8> Build(const u8* blob) {
                     std::array<u8, 3>{0x17, 0, kLoadClosedEnd - kLoadClosedJump - 3}.begin()))
         return {};
     // State offsets are relative to blob + 4. The last settings row has an extra handler.
-    constexpr u32 records_end = kTrophiesRow + 4 + kMainItemSize;
+    constexpr u32 records_end = kQuitConfirmState + 4 + kQuitConfirmSize;
     std::vector<u8> out(blob, blob + kMainShellSize);
     out.resize(records_end);
     const auto string = [&](const std::string& s) {
@@ -380,9 +340,6 @@ std::vector<u8> Build(const u8* blob) {
         return at;
     };
     const u32 empty = string(""), pause_cam = string("HUDPauseCam");
-    trophies_label_at = u32(out.size());
-    out.resize(out.size() + kLabelSize);
-    WriteText(out.data() + trophies_label_at, kLabelSize, UI::Tr("Trophies"));
     main_labels_at = u32(out.size());
     out.resize(out.size() + kMainRows * kLabelSize);
     main_clips_at = u32(out.size());
@@ -449,28 +406,22 @@ std::vector<u8> Build(const u8* blob) {
     // X on Quit: open the dialog (event 0x4b to every script: open, mode) and wait for its answer. Its items sit in front of the
     // title camera's near plane: push the pause camera as EnterPause does (native 0x67), popped (0x68) when it closes.
     // The music volume (ctx0[0xb4], the Audio slider's) waits in the last VM global while the dialog is open.
-    const auto ask = [&](u32 then) {
-        Code c;
-        c.Call(here(), 0x1ab).Str(pause_cam).Native(0x67).Pop()
-            .Raw({0x03, 0x00, 0xb4, 0x07, 0xf0, 0xff, 0x43}).Float(0).Raw({0x07, 0x00, 0xb4, 0x43})
-            .Str(empty).Int(0x4b).Int(1).Int(kTitleQuitMode).Int(4).Native(0x5e).Pop();
-        return block((then ? c.Goto(then) : c).End());
-    };
-    const u32 ask_quit = ask(kQuitConfirmState);
-    for (const auto& [state, parent, enter, after] : {std::tuple{kQuitConfirmState, kQuitState, 0u, kQuitState},
-                                                     std::tuple{kRestartConfirmState, kSettingsState, ask(0), kRestartClosedTarget}}) {
+    const u32 ask_quit = block(Code().Call(here(), 0x1ab).Str(pause_cam).Native(0x67).Pop()
+                                   .Raw({0x03, 0x00, 0xb4, 0x07, 0xf0, 0xff, 0x43}).Float(0).Raw({0x07, 0x00, 0xb4, 0x43})
+                                   .Str(empty).Int(0x4b).Int(1).Int(kTitleQuitMode).Int(4).Native(0x5e).Pop()
+                                   .Goto(kQuitConfirmState).End());
+    {
         const u32 swallow = block(Code().End());
         // 0x4b with 0 first (native 0x47 reads the event's arguments) is the dialog closing.
         const u32 closed = block(Code().Int(0).Native(0x47).Int(0).Raw({0x3f, 0x17, 0, 24})
                                      .Str(pause_cam).Int(1).Native(0x68).Pop().Raw({0x03, 0xf0, 0xff, 0x07, 0x00, 0xb4, 0x43})
-                                     .Goto(after).End());
+                                     .Goto(kQuitState).End());
         std::vector<u32> entries;
-        if (enter) entries.push_back(0x01000000 | enter);
         handler(entries, swallow, up);
         handler(entries, swallow, down);
         handler(entries, swallow, {0xe9, 0xeb});
         handler(entries, closed, {0x4b});
-        record(state, parent, entries);
+        record(kQuitConfirmState, kQuitState, entries);
     }
     struct Item { u32 row, state, up, down, select; };
     for (const Item& item : {Item{RehookedRow, kRehookedState, kTreasuresState, kQuitState, kSettingsState},
@@ -527,6 +478,8 @@ std::vector<u8> Build(const u8* blob) {
         if (i == kRows - 1) handler(entries, go(0x1ab, kPageNextTarget), {0xe9});
         record(kFirstRow + 0x44 * i, kSettingsState, entries);
     }
+    out.resize((out.size() + 3) & ~3);
+    *reinterpret_cast<u32*>(&out[8]) = u32(out.size());
     // Keep the native handlers and replace just the two edges of the original navigation cycle.
     for (const auto& [at, old, target] : {std::tuple{0xdee + 6, kTreasuresState, kBeforeNewGameTarget}, std::tuple{0xf81 + 6, kNewGameState, kRehookedState}}) {
         if (Be32(&out[code_base + at]) != u32(old)) return {};
@@ -551,67 +504,6 @@ std::vector<u8> Build(const u8* blob) {
             if (!use_list_group(at) || !replace(at + 8, {0x16, u8(name >> 8), u8(name)}, Code().Str(main_select(row))))
                 return {};
     }
-
-    // Treasures uses the same ten-row group so its original four rows can move down together.
-    constexpr u32 treasures_menu = 0x468, videos = 0x484, challenges_check = 0x690;
-    constexpr u32 treasures_group = 0x8bb0, treasures_enter = 0x1a2f, treasures_show = 0x1bbc;
-    constexpr u32 treasures_confirm = kTreasuresState + 4 + 0x2c, treasures_entry = treasures_menu + 4 + 0xc;
-    if (Be32(blob + treasures_confirm) != 0x03000f8c || Be32(blob + treasures_entry) != (0x01000000 | treasures_enter) ||
-        !replace(0x1bf9, {0x47, 0, 0, 4, 0x84}, Code().Goto(kTrophiesRow))) return {};
-    constexpr u32 treasure_clip_sites[]{0x1a83, 0x1aad, 0x1ace, 0x1af4, 0x1b28, 0x1b49, 0x1b7d, 0x1b9e,
-        0x1c21, 0x1c36, 0x1c90, 0x1ca5, 0x1d66, 0x1d7b, 0x1dbf, 0x1e25, 0x1e3a, 0x1ef5, 0x1f0a, 0x1f36,
-        0x1f4b, 0x1fa5, 0x1fc3, 0x20c9, 0x20e7};
-    u32 disabled[5]{};
-    for (u32 row = 1; row < std::size(disabled); ++row) disabled[row] = string(std::format("menuItem{}SelectD", row));
-    const auto replace_treasures_group = [&](u32 at) {
-        return replace(at, {0x16, u8(treasures_group >> 8), u8(treasures_group)}, Code().Str(kVideosGroup));
-    };
-    for (const u32 at : treasure_clip_sites) {
-        const auto* op = blob + code_base + at + 8;
-        const u32 literal = u32(op[1]) << 8 | op[2];
-        if (op[0] != 0x16 || literal >= kMainShellSize - code_base || !replace_treasures_group(at)) return {};
-        const auto* start = reinterpret_cast<const char*>(blob + code_base + literal);
-        const auto* end = static_cast<const char*>(std::memchr(start, 0, kMainShellSize - code_base - literal));
-        if (!end) return {};
-        const std::string_view name(start, end);
-        if (!name.starts_with("menuItem") || name.size() < 10 || name[8] < '0' || name[8] > '3') return {};
-        const u32 row = u32(name[8] - '0') + 1;
-        const auto suffix = name.substr(9);
-        const u32 ref = suffix == "Enable" ? enable[row] : suffix == "Select" ? select[row] : suffix == "SelectD" ? disabled[row] : 0;
-        if (!ref || !replace(at + 8, {0x16, op[1], op[2]}, Code().Str(ref))) return {};
-    }
-    if (!replace_treasures_group(0x1bea) || !replace_treasures_group(0x1c06) ||
-        !replace(0x1c50, {0x47, 0, 0, 6, 0x90}, Code().Goto(kTrophiesRow)) ||
-        !replace(0x1fe8, {0x47, 0, 0, 4, 0x84}, Code().Goto(kTrophiesRow)) ||
-        !replace(0x210c, {0x47, 0, 0, 4, 0x84}, Code().Goto(kTrophiesRow))) return {};
-
-    Code available;
-    constexpr const char* labels[]{"[msg_A[8016]]", "[msg_A[8017]]", "[msg_A[8019]]", "[msg_A[8018]]"};
-    for (u32 i = 0; i < std::size(labels); ++i) slot(available, string(labels[i]), i + 1);
-    clip(available, 8, enable[1], 1);
-    available.Call(here() + u32(available.bytes.size()), treasures_enter).End();
-    const u32 show_available = block(available);
-    Code enter;
-    for (u32 i = 0; i < kRows; ++i) slot(enter, i == 0 ? trophies_label_at - code_base : empty, i);
-    clip(enter, 8, enable[0], 1);
-    enter.Raw({0x04, 0x01, 0x17, 0x17, 0, 6}); // original Treasures availability flag
-    enter.Call(here() + u32(enter.bytes.size()), show_available).End();
-    enter.Call(here() + u32(enter.bytes.size()), treasures_show).End();
-    PutBe32(out.data() + treasures_entry, 0x01000000 | block(enter));
-    PutBe32(out.data() + treasures_confirm, 0x03000000 | go(0x1ab, treasures_menu));
-
-    u32 trophy_enter, trophy_leave;
-    focus(select[0], trophy_enter, trophy_leave);
-    const auto move_from_trophies = [&](u32 target) {
-        return block(Code().Raw({0x04, 0x01, 0x17, 0x17, 0, 10}).Call(here() + 6, 0x1bb).Goto(target).End());
-    };
-    std::vector<u32> entries{0x01000000 | trophy_enter, 0x02000000 | trophy_leave};
-    handler(entries, move_from_trophies(challenges_check), up);
-    handler(entries, move_from_trophies(videos), down);
-    handler(entries, go(0x1ab, kOpenTrophiesTarget), {0xe9});
-    record(kTrophiesRow, treasures_menu, entries);
-    out.resize((out.size() + 3) & ~3u);
-    *reinterpret_cast<u32*>(&out[8]) = u32(out.size());
     return out;
 }
 
@@ -622,22 +514,15 @@ bool IsResident(const u8* blob) {
 
 // R_UI.WAD's SMI_R_UI. Both the title and the in-game pause enter PauseOptions.
 std::vector<u8> BuildPauseOptions(const u8* blob) {
-    constexpr u32 code_base = kResidentCodeBase, symbols = 0x11028;
+    constexpr u32 code_base = 0x1de4, symbols = 0x11028;
     constexpr u32 options = 0x1424, controls = 0x1448, game_settings = 0x147c, audio = 0x14b0, display = 0x14e4;
-    // PauseControls: Controller Display, Free Camera and Flight Control; its slot 4 text, the first's Up and the last's Down.
-    constexpr u32 controls_page = 0x1518, controller_display = 0x1534, flight_control = 0x15a8;
-    constexpr u32 controls_slot4 = 0xa555, controller_display_up = 0xa680, flight_control_down = 0xa7b4;
-    constexpr u32 select_back_help = 0xe53e;
     constexpr u32 game_page = 0x1604, tutorials = 0x161c, subtitles = 0x165c, language = 0x169c, movie_volume = 0x17c8;
     constexpr u32 game_enter_tail = 0xaa26, game_label4 = 0xa92b, tutorials_up = tutorials + 4 + 0x28;
-    constexpr u32 audio_page = 0x16e0, sfx = 0x16fc, audio_language = 0x180c;
-    constexpr u32 audio_enter_call = 0xaecf, audio_exit = 0xaf11, show_page = 0x4c;
-    constexpr u32 mute_row = 5, mute_label_slot = mute_row + 1, mute_value_slot = mute_row + 9;
     constexpr u32 slider = 0xf181, lr_sound = 0xd62a;
     constexpr u32 options_exit = 0xa396;
     constexpr u32 pause_text = 0xd52f, select_sound = 0xd688, nav_sound = 0x2a, row_size = 0x34;
     constexpr u32 label_ref = symbols + 1 - code_base;
-    constexpr u32 label_bytes = (1 + (std::size(kOptionsShortcuts) + 2 + kBackgroundMuteLabels) * kLabelSize + 3) & ~3u;
+    constexpr u32 label_bytes = (1 + (std::size(kOptionsShortcuts) + 1) * kLabelSize + 3) & ~3u;
     constexpr u32 empty = 0xc959, game_settings_text = 0xe568, audio_text = 0xe781, display_text = 0xe805;
     constexpr auto select_clip = [](u32 row) { return 0xee76 + row * 0x10; };
     // PauseOptions uses this flag on Back to choose between PauseMain and the title.
@@ -655,13 +540,10 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         Be32(blob + game_page + 4) != 0x040000dc || Be32(blob + game_page + 0x14) != 0x0300aa2c ||
         Be32(blob + tutorials_up) != 0x0300aab1 || Be32(blob + movie_volume + 0x10) != 0x0100b26f ||
         Be32(blob + movie_volume + 0x14) != 0x0200b29d ||
-        Be32(blob + audio_page + 0x14) != (0x02000000 | audio_exit) || code[audio_enter_call] != 0x4a ||
-        Be32(code + audio_enter_call + 1) != show_page - (audio_enter_call + 5) ||
         std::memcmp(code + slider, "sliderBar3", sizeof("sliderBar3")) != 0 ||
         std::memcmp(code + lr_sound, "SND_MM_NAV_LR", sizeof("SND_MM_NAV_LR")) != 0 ||
         std::memcmp(code + 0xa3d9, title_flag, sizeof(title_flag)) != 0 ||
         std::memcmp(code + pause_text, "PauseText", sizeof("PauseText")) != 0 ||
-        std::memcmp(code + select_back_help, "[msg_B[4000]] [msg_D[4000]]", sizeof("[msg_B[4000]] [msg_D[4000]]")) != 0 ||
         std::memcmp(code + select_sound, "SND_MM_SELECT", sizeof("SND_MM_SELECT")) != 0 ||
         std::memcmp(code + fail_safe_message5, message5, sizeof(message5)) != 0 ||
         std::memcmp(code + fail_safe_action5, action5, sizeof(action5)) != 0 ||
@@ -677,18 +559,12 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     WriteOptionsLabels(out.data() + options_label_at);
     vibration_label_at = options_label_at + std::size(kOptionsShortcuts) * kLabelSize;
     WriteText(out.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
-    restart_label_at = vibration_label_at + kLabelSize;
-    WriteText(out.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
-    background_mute_label_at = restart_label_at + kLabelSize;
-    WriteBackgroundMuteLabels(out.data() + background_mute_label_at);
-    if ((Be32(blob + kDialogTextAt) >> 8) != (0x160000u | kDialogMessage)) return {};
     out.insert(out.end(), blob + symbols, blob + 4 + kResidentSize);
     out.resize((out.size() + 3) & ~3u);
     const u32 first_shortcut = u32(out.size()) - 4;
     out.resize(out.size() + std::size(kOptionsShortcuts) * row_size);
-    const auto shortcut_state = [&](u32 i) { return first_shortcut + i * row_size; };
-    // The Options rows: the native four, then the Options shortcuts (the first three).
-    const u32 states[]{controls, game_settings, audio, display, shortcut_state(0), shortcut_state(1), shortcut_state(2)};
+    const u32 states[]{controls, first_shortcut, game_settings, audio, display, first_shortcut + row_size,
+                       first_shortcut + 2 * row_size};
 
     const auto replace_literal = [&](u32 at, u32 before, u32 after) {
         if ((Be32(code + at) >> 8) != (0x160000u | before)) return false;
@@ -697,7 +573,8 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         return true;
     };
     constexpr u32 original_text[]{game_settings_text, audio_text, display_text, empty, empty, empty};
-    constexpr u32 new_text[]{game_settings_text, audio_text, display_text, label_ref, label_ref + kLabelSize, label_ref + 2 * kLabelSize};
+    constexpr u32 new_text[]{label_ref, game_settings_text, audio_text, display_text,
+                             label_ref + kLabelSize, label_ref + 2 * kLabelSize};
     for (u32 i = 0; i < std::size(new_text); ++i) {
         const u32 at = 0xa2ea + 7 * i;
         if (Be32(code + at + 3) != (0x09e00043u | (i + 2) << 8) || !replace_literal(at, original_text[i], new_text[i]))
@@ -708,18 +585,21 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         name[sizeof("menuItem") - 1] = u8('0' + i);
         if (std::memcmp(code + select_clip(i), name.data(), name.size()) != 0) return {};
     }
-    // Controls' slot 4 shows the Controls shortcut (the fourth label).
-    if (Be32(code + controls_slot4 + 3) != 0x09e00443u || !replace_literal(controls_slot4, empty, label_ref + 3 * kLabelSize)) return {};
+    // Move the native Game Settings, Audio and Display highlights down one line, including the exit resets.
+    constexpr u32 clips[][3]{
+        {0xa452, 0xa467, 0}, {0xa4a3, 0xa4b8, 0xa39e}, {0xa4f4, 0xa509, 0xa3bc},
+    };
+    for (u32 i = 0; i < std::size(clips); ++i)
+        for (const u32 at : clips[i])
+            if (at && !replace_literal(at, select_clip(i + 1), select_clip(i + 2))) return {};
 
     const auto replace_target = [&](u32 at, u32 before, u32 after) {
         if (code[at] != 0x47 || Be32(code + at + 1) != before) return false;
         PutBe32(out.data() + code_base + at + 1, after);
         return true;
     };
-    // Options wraps through the shortcuts (Controls' Up, Display's Down); Controls through its new last row.
-    for (const auto& [at, before, after] : {std::tuple{0xa428u, display, states[6]}, std::tuple{0xa526u, controls, states[4]},
-                                           std::tuple{controller_display_up, flight_control, shortcut_state(3)},
-                                           std::tuple{flight_control_down, controller_display, shortcut_state(3)}}) {
+    for (const auto& [at, before, after] : {std::tuple{0xa428u, display, states[6]}, std::tuple{0xa433u, game_settings, states[1]},
+                                           std::tuple{0xa479u, controls, states[1]}, std::tuple{0xa526u, controls, states[5]}}) {
         if (!replace_target(at, before, after)) return {};
     }
 
@@ -732,14 +612,12 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     // Submenus reuse PauseText. Audio only overwrites rows occupied by its own settings.
     Code leave_options;
     for (const auto& shortcut : kOptionsShortcuts)
-        if (shortcut.menu == ShortcutMenu::Options) leave_options.Str(empty).Raw({0x09, 0xe0, u8(shortcut.row + 1)}).Pop();
+        leave_options.Str(empty).Raw({0x09, 0xe0, u8(shortcut.row + 1)}).Pop();
     leave_options.Call(here() + u32(leave_options.bytes.size()), options_exit).End();
     PutBe32(out.data() + options + 0x14, 0x02000000 | block(leave_options));
-    const auto focus = [&](u32 row, bool entering, bool in_controls, u32 update_text = 0) {
+    const auto focus = [&](u32 row, bool entering) {
         Code c;
         if (entering) c.Native(0x6b).Pop();
-        if (entering && in_controls) c.Str(select_back_help).Raw({0x09, 0xe0, 0x1d}).Pop();
-        if (update_text) c.Call(here() + u32(c.bytes.size()), update_text);
         return block(c.Str(pause_text).Int(entering ? 8 : 9).Str(select_clip(row)).Int(3).Native(0x5a).Pop().End());
     };
     const auto navigate = [&](u32 target) {
@@ -747,20 +625,17 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     };
     for (u32 i = 0; i < std::size(kOptionsShortcuts); ++i) {
         const u32 row = kOptionsShortcuts[i].row;
-        const bool in_options = kOptionsShortcuts[i].menu == ShortcutMenu::Options;
         const u32 target = kOpenTabTarget + i * 2;
         const u32 on_select = block(Code().Str(select_sound).Native(0x5c).Pop()
             .Raw({title_flag[0], title_flag[1], title_flag[2], title_flag[3], 0x17, 0, 6})
             .Goto(target).End().Goto(target + 1).End());
         // The parent reference is enough for Goto to enter an appended row. The reserved target keeps it focused.
-        const u32 up = in_options ? states[row - 1] : flight_control,
-                  down = in_options ? states[(row + 1) % std::size(states)] : controller_display;
-        const u32 record[]{0x04000000 | row_size, in_options ? options : controls_page,
-                           Be32(blob + (in_options ? display : flight_control) + 0xc),
-                           0x01000000 | focus(row, true, !in_options), 0x02000000 | focus(row, false, !in_options),
-                           0x03000000 | navigate(up), 0x800000e0, 0xec, 0x03000000 | navigate(down), 0x800000e4, 0xf0,
+        const u32 record[]{0x04000000 | row_size, options, Be32(blob + display + 0xc),
+                           0x01000000 | focus(row, true), 0x02000000 | focus(row, false),
+                           0x03000000 | navigate(states[row - 1]), 0x800000e0, 0xec,
+                           0x03000000 | navigate(states[(row + 1) % std::size(states)]), 0x800000e4, 0xf0,
                            0x03000000 | on_select, 0xe9};
-        for (u32 j = 0; j < std::size(record); ++j) PutBe32(out.data() + shortcut_state(i) + 4 + j * 4, record[j]);
+        for (u32 j = 0; j < std::size(record); ++j) PutBe32(out.data() + states[row] + 4 + j * 4, record[j]);
     }
 
     // Reuse Audio's fourth slider and row focus. Give Game Settings an exit handler to hide the bar on every exit.
@@ -809,46 +684,6 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     write_record(page_state, game_record);
     write_record(vibration_state, row_record);
     write_record(vibration_refresh_state, refresh_record);
-
-    // Audio has four sliders and an optional language row. Append the toggle after them.
-    if (std::memcmp(code + select_clip(mute_row), "menuItem5Select", sizeof("menuItem5Select")) != 0) return {};
-    constexpr u32 mute_state_size = 0x44;
-    out.resize((out.size() + 3) & ~3u);
-    const u32 mute_state = u32(out.size()) - 4;
-    background_mute_refresh_state = mute_state + mute_state_size;
-    out.resize(out.size() + mute_state_size + 0x10);
-    for (const auto& [at, before] : {std::pair{0xb03cu, audio_language}, std::pair{0xb044u, movie_volume},
-                                    std::pair{0xb38au, sfx}, std::pair{0xb4a4u, sfx}}) {
-        if (!replace_target(at, before, mute_state)) return {};
-    }
-    const auto set_text = [](u32 literal, u8 slot) { return Code().Str(literal).Raw({0x09, 0xe0, slot}).Pop(); };
-    const u32 normal_value = block(set_text(0, mute_value_slot).Raw({0x4b}));
-    const u32 selected_value = block(set_text(0, mute_value_slot).Raw({0x4b}));
-    background_mute_value_at = {code_base + normal_value + 1, code_base + selected_value + 1};
-    WriteBackgroundMuteValue(out, Libraries::AudioOut::MuteInBackground());
-
-    Code enter_audio = set_text(background_mute_label_at - code_base, mute_label_slot);
-    enter_audio.Call(here() + u32(enter_audio.bytes.size()), normal_value);
-    enter_audio.Call(here() + u32(enter_audio.bytes.size()), show_page).Raw({0x4b});
-    const Code enter_audio_call = Code().Call(audio_enter_call, block(enter_audio));
-    std::ranges::copy(enter_audio_call.bytes, out.data() + code_base + audio_enter_call);
-    Code leave_audio = set_text(empty, mute_label_slot).Str(empty).Raw({0x09, 0xe0, mute_value_slot}).Pop();
-    leave_audio.Call(here() + u32(leave_audio.bytes.size()), audio_exit).End();
-    PutBe32(out.data() + audio_page + 0x14, 0x02000000 | block(leave_audio));
-
-    const u32 adjust_mute = block(Code().Call(here(), 0x39).Str(lr_sound).Native(0x5c).Pop().Goto(kBackgroundMuteTarget).End());
-    const u32 up_from_mute = block(Code().Call(here(), nav_sound).Raw({0x03, 0x00, 0xbe}).Int(1).Raw({0x39, 0x17, 0, 6})
-                                       .Goto(audio_language).End().Goto(movie_volume).End());
-    const u32 refresh_mute = block(Code().Call(here(), selected_value).Goto(mute_state).End());
-    const u32 mute_record[]{0x04000000 | mute_state_size, audio_page, Be32(blob + audio_language + 0xc),
-                            0x01000000 | focus(mute_row, true, false, selected_value),
-                            0x02000000 | focus(mute_row, false, false, normal_value),
-                            0x03000000 | adjust_mute, 0x800000e6, 0x800000e2, 0x800000ee, 0x800000f2, 0xe9,
-                            0x03000000 | up_from_mute, 0x800000e0, 0xec, 0x03000000 | navigate(sfx), 0x800000e4, 0xf0};
-    const u32 mute_refresh_record[]{0x04000010, mute_state, Be32(blob + audio_language + 0xc), 0x01000000 | refresh_mute};
-    write_record(mute_state, mute_record);
-    write_record(background_mute_refresh_state, mute_refresh_record);
-
     // The title's mode: the pause's quit message; Yes quits the application (the reserved Quit target), other modes as before.
     PutBe32(out.data() + code_base + fail_safe_message5 + 1, 0x1177);
     PutBe32(out.data() + code_base + fail_safe_action5 + 1, kTitleQuitMode);
@@ -883,7 +718,7 @@ void PS4_SYSV_ABI Init(u8* script) {
         // All resident instances must use the same blob pointer: the VM keys shared variables by it.
         static const bool ready = [original] {
             patched_options = BuildPauseOptions(original);
-            if (DebugEnabled()) Log(patched_options.empty() ? "Options menu: script not recognized" : "Options menu: Tools, Cheats and Patches, Help and Remap Controls added");
+            if (DebugEnabled()) Log(patched_options.empty() ? "Options menu: script not recognized" : "Options menu: Remap Controls, Cheats and Patches, and Help added");
             return !patched_options.empty();
         }();
         if (ready) replacement = patched_options.data();
@@ -897,10 +732,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
     const auto* blob = *reinterpret_cast<const u8* const*>(script + 0x50);
     const bool title_script = blob && blob == patched.data();
     const bool options_script = blob && blob == patched_options.data();
-    if (title_script && state == kOpenTrophiesTarget) {
-        TrophiesUi::Open();
-        return;
-    }
+    if (title_script || options_script) RefreshLanguage();
     if (title_script) {
         if (state == kMainState || state == kLoadState)
             Libraries::SaveData::Dialog::RequestContinue(false);
@@ -917,32 +749,17 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         Splash::Reveal();
         return;
     }
-    // The Yes/No dialog shows the restart question while one is pending, its own message otherwise.
-    const auto set_dialog_message = [](u32 literal) {
-        patched_options[kDialogTextAt + 1] = u8(literal >> 8);
-        patched_options[kDialogTextAt + 2] = u8(literal);
-    };
     if (state == kBackTarget) {
         bool changed = false;
         for (u32 i = 0; i < OptionCount; ++i) changed |= settings[i].index != initial_indices[i];
-        if (changed && !patched_options.empty()) {
-            const auto depth = *reinterpret_cast<const u8*>(script + 0xb0);
-            const auto* stack = reinterpret_cast<const u32*>(script + 0x70);
-            restart_return_row = depth < 16 ? stack[depth] : kFirstRow;
-            set_dialog_message(restart_label_at - kResidentCodeBase);
-            original_goto(script, kRestartConfirmState);
-            return;
-        }
         if (changed) {
-            Config active = initial_config;
-            Extras::WriteToConfig(active);
-            Configure(active);
-            Log("Settings requiring a restart discarded: confirmation dialog unavailable");
+            if (!Window::RequestSettingsRestart(SelectedConfig())) Log("Cannot request settings restart");
+        } else {
+            page = 0;
+            WriteRows();
+            RefreshContinue(script, false);
+            original_goto(script, kMainState);
         }
-        page = 0;
-        WriteRows();
-        RefreshContinue(script, false);
-        original_goto(script, kMainState);
         return;
     }
     if (options_script && state >= kOpenTabTarget && state < kOpenTabTarget + 2 * std::size(kOptionsShortcuts)) {
@@ -955,31 +772,10 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         const int next = std::clamp(current + (state == kVibrationTarget ? -10 : 10), 0, 100);
         if (next != current) {
             Extras::SetVibration(u32(next));
-            auto& controllers = *Common::Singleton<Input::GameControllers>::Instance();
-            controllers[0]->PreviewVibration();
             PutBe32(patched_options.data() + vibration_frame_at, std::bit_cast<u32>(float(next) / kSliderFrameRate));
             original_goto(script, vibration_refresh_state);
             Extras::Save();
         }
-        return;
-    }
-    if (options_script && state == kBackgroundMuteTarget) {
-        const bool enabled = !Libraries::AudioOut::MuteInBackground();
-        Libraries::AudioOut::SetMuteInBackground(enabled);
-        WriteBackgroundMuteValue(patched_options, enabled);
-        original_goto(script, background_mute_refresh_state);
-        Extras::Save();
-        return;
-    }
-    if (title_script && state == kRestartClosedTarget && restart_return_row) {
-        set_dialog_message(kDialogMessage);
-        const u32 row = restart_return_row;
-        restart_return_row = 0;
-        original_goto(script, row);
-        return;
-    }
-    if (options_script && state == kQuitTarget && restart_return_row) {
-        if (!Window::RequestSettingsRestart(SelectedConfig())) Log("Cannot request settings restart");
         return;
     }
     if (state == kQuitTarget) {
@@ -1046,8 +842,6 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
 }
 } // namespace TitleMenu
 } // namespace
-
-bool RefreshMenuLanguage() { return TitleMenu::RefreshLanguage(); }
 
 void AddTitleMenuHooks(Detours& detours, const Config& config) {
     TitleMenu::Configure(config);

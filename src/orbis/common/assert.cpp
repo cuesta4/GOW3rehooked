@@ -39,15 +39,7 @@ void assert_fail_debug_msg(const char* msg) {
 
 bool ShowFatalError(const char* message) {
     static std::atomic_flag shown;
-    static thread_local bool shown_here;
-    if (shown.test_and_set()) {
-#ifdef _WIN32
-        // Another thread's report ends the process once its dump is written and its dialog closed; exiting here would cut it short.
-        if (!shown_here) for (;;) Sleep(INFINITE);
-#endif
-        return false;
-    }
-    shown_here = true;
+    if (shown.test_and_set()) return false;
 #ifdef _WIN32
     const std::string text = std::string("The game hit a fatal error and has to close.\n\n") + message;
     std::wstring wide(MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0), L'\0');

@@ -6,28 +6,21 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <memory>
-#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <linux/close_range.h>
-#include <linux/magic.h>
 #include <poll.h>
-#include <sys/vfs.h>
-#include <unistd.h>
 #endif
 #include "orbis/common/elf_info.h"
 #include "orbis/core/emulator_settings.h"
-#include "orbis/internals/audio/audioout.h"
 #include "ui/imgui_core.h"
-#include "ui/trophies.h"
 #include "ui/translation.h"
 #include "input/controller.h"
 #include "input/input_handler.h"
@@ -140,19 +133,9 @@ constexpr const char* JitOnceVariable = "GOW3_JIT_ONCE";
 
 [[noreturn]] void Restart(const std::filesystem::path& game, bool jit_once) {
     if (!jit_once || setenv(JitOnceVariable, "1", 1) == 0) {
-        constexpr auto self = "/proc/self/exe";
-        const char* image = std::getenv("APPIMAGE");
-        const char* appdir = std::getenv("APPDIR");
-        struct statfs fs{};
-        std::error_code error;
-        const bool mounted = image && image[0] == '/' && appdir && appdir[0] == '/' &&
-            statfs(self, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC &&
-            std::filesystem::equivalent(self, std::filesystem::path(appdir) / "usr/bin" / ExecutableName, error);
-        if (close_range(3, ~0u, CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) == 0) {
-            // Closing the AppImage's keepalive pipe tears down the old FUSE mount on exec.
-            if (mounted) execl(image, image, "--restart", "--game-dir", game.c_str(), nullptr);
-            else execl(self, ExecutableName, "--game-dir", game.c_str(), nullptr);
-        }
+        // Retain the AppImage mount while this process restarts, and drop all descriptors of the old runtime.
+        if (close_range(3, ~0u, CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) == 0)
+            execl("/proc/self/exe", ExecutableName, "--game-dir", game.c_str(), nullptr);
     }
     const auto error = HostError("Start replacement game");
     Log(error);
@@ -297,7 +280,6 @@ void Open(const Config& config, bool splash) {
     if (config.keep_mouse_cursor_hidden && SDL_GetMouseFocus() == window) ImGui::Core::SetMouseCursorHidden(true);
     Presenter::Initialize(window, config);
     Splash::Show(!config.skip_intro, splash);
-    Libraries::AudioOut::SetWindowFocused(SDL_GetKeyboardFocus() == window);
 }
 
 namespace {
@@ -433,30 +415,22 @@ void NotifyMainMenuReady() {
     if (!SDL_PushEvent(&event)) queued.clear();
 }
 
-namespace {
-void CloseOnGraphicsFailure(std::string_view kind, std::string_view reason) {
+void CloseOnDeviceLost(std::string_view reason) {
     static std::atomic<bool> closing{false};
     if (closing.exchange(true)) return;
-    static std::binary_semaphore reported{0};
-    std::thread([] {
-        if (!reported.try_acquire_for(std::chrono::seconds(60))) ExitImmediately(1);
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-        EndLaunch();
-        ExitImmediately(1);
-    }).detach();
-    ReportGraphicsFailure(kind, reason);
-    reported.release();
+    Log(std::format("Vulkan device lost (closing): {}", reason));
     SDL_Event event{};
     event.type = device_lost_event;
     if (!device_lost_event || !SDL_PushEvent(&event)) {
         EndLaunch();
         ExitImmediately(1);
     }
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        EndLaunch();
+        ExitImmediately(1);
+    }).detach();
 }
-}
-
-void CloseOnDeviceLost(std::string_view reason) { CloseOnGraphicsFailure("Vulkan device lost", reason); }
-void CloseOnPresentationError(std::string_view reason) { CloseOnGraphicsFailure("Presentation failure", reason); }
 
 bool TakeJitOnce() {
 #ifdef _WIN32
@@ -519,7 +493,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         const bool keep_hidden = ImGui::Core::KeepMouseCursorHidden();
         const bool auto_hide = mouse_inside && !prompt_active;
         const Uint64 elapsed = SDL_GetTicks() - mouse_time;
-        const bool hide = auto_hide && (keep_hidden || elapsed >= 3000);
+        const bool hide = (mouse_inside && keep_hidden) || (auto_hide && elapsed >= 3000);
         if (hide != mouse_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = hide);
         int timeout = auto_hide && !mouse_hidden ? int(3000 - elapsed) : -1;
         if (ImGui::Core::MustKeepDrawing()) timeout = timeout < 0 ? 16 : std::min(timeout, 16);
@@ -579,10 +553,6 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                 if (step_key_down) continue;
             }
         }
-        if ((event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) &&
-            event.window.windowID == SDL_GetWindowID(window)) {
-            Libraries::AudioOut::SetWindowFocused(SDL_GetKeyboardFocus() == window);
-        }
         const bool captured = ImGui::Core::ProcessEvent(event);
         if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
         if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
@@ -635,7 +605,6 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     DumpArchive::Flush();
     Gpu::ShaderCache::Instance().Finish();  // device destructors do not run: the cache's dictionary and the recipes' report end here
     Gpu::Recipes::Instance().Report();
-    Trophies::FlushProgressOnExit();
     try { FlushLog(log_path); } catch (...) {}
     EndLaunch();
 #ifndef _WIN32
