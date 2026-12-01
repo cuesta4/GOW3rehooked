@@ -162,21 +162,37 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
     Prepared& p = prep;
     if (!identified && !Identify(stage, prog, user, cpu, rsrc1, rsrc2, rect, p)) return {};
     p.in.blend_interlock = blend;
-    if (track)  // live: the memory of every V# the program loads through, and of the pointers leading to it
+    if (track) {  // live: the memory of every V# and mirror pointer load the program reads, plus pointers leading to them
         for (const Gcn::Path& bp : *p.paths) {
             const u32* at = bp.reg + (bp.depth ? 2 : 4) <= 16 ? user + bp.reg : nullptr;
             for (u32 d = 0; d < bp.depth && at; ++d) {
-                const u64 p = ((u64)(at[1] & 0xFFFF) << 32 | at[0]) + bp.offset[d];
+                const u64 raw_ptr = (u64)(at[1] & 0xFFFF) << 32 | at[0];
+                if (!raw_ptr) { at = nullptr; break; }
+                const u64 ptr = raw_ptr + bp.offset[d];
                 const u32 n = d + 1 < bp.depth ? 8 : 16;
-                Track(p, p + n);
-                at = (const u32*)cpu(p, n);
+                Track(ptr, ptr + n);
+                at = (const u32*)cpu(ptr, n);
             }
             if (!at) continue;
             const u64 base = (u64)(at[1] & 0xFFFF) << 32 | at[0];
             const u32 stride = at[1] >> 16 & 0x3FFF;
             const u64 size = std::min<u64>(stride ? (u64)stride * at[2] : at[2], 64ull << 20);
-            Track(base, base + size), NoteRead(base, base + size);
+            if (base && size) Track(base, base + size), NoteRead(base, base + size);
         }
+        for (const Gcn::PtrRead& pr : *p.ptrs) {
+            const u32* at = pr.path.reg + 2 <= 16 ? user + pr.path.reg : nullptr;
+            for (u32 d = 0; d < pr.path.depth && at; ++d) {
+                const u64 raw_ptr = (u64)(at[1] & 0xFFFF) << 32 | at[0];
+                if (!raw_ptr) { at = nullptr; break; }
+                const u64 ptr = raw_ptr + pr.path.offset[d];
+                Track(ptr, ptr + 8);
+                at = (const u32*)cpu(ptr, 8);
+            }
+            if (!at) continue;
+            const u64 base = (u64)(at[1] & 0xFFFF) << 32 | at[0];
+            if (base && pr.hi > pr.lo) Track(base + pr.lo, base + pr.hi), NoteRead(base + pr.lo, base + pr.hi);
+        }
+    }
     // Trace: every V# the program loads through, with what the GPU will find there.
     for (const Gcn::Path& bp : *p.paths) {
         if (!stats.trace || stats.trace_lines.empty()) break;
@@ -453,10 +469,12 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     }
     if (!u.ps) {
         Gcn::Analysis an = Gcn::Analyze(in);
+        if (!an.untracked.empty())
+            Note(std::format("shader {:x} stage {}: {} untracked mirror load(s) (first at {:#x})", prog, (int)stage, an.untracked.size(), an.untracked[0]));
         std::unique_lock lock(prog_lock);
-        u.ps = &slots.emplace(p.pkey, ProgSlots{std::move(an.slots), std::move(an.buffers), std::move(an.formats), std::move(an.consts), an.attrs, an.stored, an.depth_resolve_slot}).first->second;
+        u.ps = &slots.emplace(p.pkey, ProgSlots{std::move(an.slots), std::move(an.buffers), std::move(an.formats), std::move(an.consts), std::move(an.ptrs), an.attrs, an.stored, an.depth_resolve_slot}).first->second;
     }
-    p.use = &u, p.slots = &u.ps->slots, p.paths = &u.ps->buffers, p.consts = &u.ps->consts, p.stored = u.ps->stored;
+    p.use = &u, p.slots = &u.ps->slots, p.paths = &u.ps->buffers, p.consts = &u.ps->consts, p.ptrs = &u.ps->ptrs, p.stored = u.ps->stored;
     p.depth_resolve_slot = u.ps->depth_resolve_slot;
     for (auto& s : *p.slots) p.desc.push_back(Locate(s.path, s.kind == Gcn::SlotKind::Sampler ? 4 : 8, user, cpu));
     for (auto& f : u.ps->formats) p.fdesc.push_back(Locate(f, 4, user, cpu));

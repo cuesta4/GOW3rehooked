@@ -856,6 +856,7 @@ struct Renderer::Impl {
         const std::vector<Gcn::Slot>* slots = nullptr;
         const std::vector<Gcn::Path>* paths = nullptr;
         const std::vector<Gcn::Const>* consts = nullptr;
+        const std::vector<Gcn::PtrRead>* ptrs = nullptr;
         ProgUse* use = nullptr;  // until the thread's next new program key
         u64 pkey = 0, key = 0;
         u64 stored = 0;  // bit k: the buffer of format V# k is written by the program
