@@ -1032,10 +1032,7 @@ struct Renderer::Impl {
         u32 temp_quiet = 0, scratch_quiet = 0, stage_quiet = 0, rb_quiet = 0;
         std::vector<VkBufferCopy> back;
         std::vector<std::pair<u64, u64>> back_ranges;
-        std::vector<u64> query_blocks;
         bool busy = false;
-        bool replay = false;
-        std::function<void()> on_retired;
         u64 frame = 0;              // its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
         u32 prof_base = kProfQueries, prof_n = 0;  // profile
