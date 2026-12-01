@@ -203,7 +203,6 @@ bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* 
             if (!TestVal(p, cur)) {
                 const auto t_wait = DiagNow();
                 auto* const r = live.load(std::memory_order_acquire);
-                const bool has_tl = r && r->HasTimelineWaiter();
                 wait_reg_mem_addr.store(addr, std::memory_order_release);
                 // Flip labels are signaled directly by the guest EOP thread via NotifyWaitRegMem, and frame fences via
                 // the timeline waiter; short fallback timeout handles sub-ns races or devices without timeline semaphores.
@@ -213,7 +212,7 @@ bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* 
                     cur = Load(addr);
                     if (TestVal(p, cur)) break;
                     if (retire_pending.exchange(false, std::memory_order_acq_rel)) continue;
-                    const u32 timeout_ms = (busy && !has_tl) ? 1u : 5u;
+                    const u32 timeout_ms = busy ? 1u : 2u;  // bounds a wait on a label nothing notifies (written by the CPU)
 #ifdef _WIN32
                     WaitOnAddress(reinterpret_cast<void*>(addr), &cur, sizeof(cur), timeout_ms);
 #else
