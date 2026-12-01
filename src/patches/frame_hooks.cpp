@@ -50,6 +50,7 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
     }
 #endif
     HoldSlowMotionOnset();
+    GuardPushKickStall();
     PromptModels::Update();
     original_frame_loop(mode);
 }

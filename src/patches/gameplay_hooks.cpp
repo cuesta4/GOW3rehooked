@@ -23,8 +23,8 @@ RayQuery original_ray_query;
 ContactQuery original_hang_query;
 ModeQuery original_mode_query;
 MotionPhysics original_motion_physics, original_air_motion;
-using AnimationStep = float(PS4_SYSV_ABI*)(uintptr_t);
-AnimationStep original_animation_step;
+using ChargedPressFn = void(PS4_SYSV_ABI*)(uintptr_t);
+ChargedPressFn original_charged_press;
 using EntrySensor = void(PS4_SYSV_ABI*)(const u8*, uintptr_t, int);
 EntrySensor original_entry_sensor;
 struct CornerMotion { uintptr_t actor; __m128 offset; bool valid{}; };
@@ -216,14 +216,61 @@ u64 PS4_SYSV_ABI HangContact(__m128 start, __m128 second, u64 a, u64 b, u64 c, u
     }
     return result;
 }
-// 011517B0, an animation's step of the frame. SCR_ChargedPress (0112BCE0, the push kick's charge in MOV_PushKick) holds the
-// charge at 0112BF25 once the charge animation's time plus two steps reaches its end; the move leaves on that end. At
-// 29.97 Hz the two steps cover 67 ms, at 120 FPS 17 ms, and when the time of the frame before the end fell short of that
-// window the move left with X held, kicking by itself. The step there is the 29.97 Hz one at higher rates.
-float PS4_SYSV_ABI ChargeAnimationStep(uintptr_t animation) {
-    const float step = original_animation_step(animation), dt = *Guest<const float*>(0x3cdca0);
-    if (Caller(__builtin_return_address(0)) != 0x112bf2a || !(dt > 0) || dt * 29.97f >= 1) return step;
-    return step / (dt * 29.97f);
+// 0112BCE0, SCR_ChargedPress per-frame update (MOV_PushKick). Its rate controller omits clip length, so a hitch
+// followed by a shorter frame spikes the animation rate (up to 7x at 480 FPS); and FUN_010E37A0 checks animation end
+// before this runs on the next frame, exiting the move with X held whenever a long frame crosses the end (#116). Track
+// charge directly in clip time and cap the rate so one max-capped frame (4/59.94 s) cannot reach clip end before latch.
+void PS4_SYSV_ABI ChargedPressUpdate(uintptr_t script) {
+    original_charged_press(script);
+    const auto state = *reinterpret_cast<const uintptr_t*>(script + 0xd8);
+    if (!state) return;
+    const auto flags = *reinterpret_cast<const u32*>(state);
+    if (*reinterpret_cast<const u16*>(script + 0x4a) != 0) {
+        // Post-latch release halts the script without setting move+0xc4 |= 2, relying solely on anim->rate = 1.0
+        // reaching clip end. Mirror pre-latch release so br[1] exits MOV_PushKick even if rate restore is skipped (#147).
+        if (flags & 4) {
+            if (const auto move = *reinterpret_cast<const uintptr_t*>(script + 0xb8))
+                *reinterpret_cast<u32*>(move + 0xc4) |= 2;
+        }
+        return;
+    }
+    if (flags & 4) return;
+    const auto config = *reinterpret_cast<const uintptr_t*>(state + 0x20);
+    if (!config || (*reinterpret_cast<const u16*>(config) & 3) != 3) return;
+    const float rate = *reinterpret_cast<const float*>(state + 0x14);
+    const float dt = *Guest<const float*>(0x3cdca0);
+    if (!(rate > 0.f) || !(dt > 0.f)) return;
+
+    const auto handle = *reinterpret_cast<const u64*>(script + 0xb0);
+    const auto table = *Guest<const uintptr_t*>(0x44c098);
+    if ((handle & 7) || !table) return;
+    const auto slot = ((handle >> 23) & 0x1ff) * 0x18;
+    if (*reinterpret_cast<const u32*>(table + 8 + slot) != u32(handle)) return;
+    const auto actor = *reinterpret_cast<const uintptr_t*>(table + 0x18 + slot);
+    if (!actor) return;
+
+    const auto anim_comp = (*reinterpret_cast<uintptr_t(PS4_SYSV_ABI* const*)(uintptr_t)>(
+        *reinterpret_cast<const uintptr_t*>(actor) + 0x70))(actor);
+    const auto anim = anim_comp ? *reinterpret_cast<const uintptr_t*>(anim_comp + 0xe0) : 0;
+    const auto clip = anim ? *reinterpret_cast<const uintptr_t*>(anim + 0x40) : 0;
+    const auto holder = anim ? *reinterpret_cast<const uintptr_t*>(anim + 0x58) : 0;
+    const auto owner = holder ? *reinterpret_cast<const uintptr_t*>(holder + 0x28) : 0;
+    const float anim_len = clip ? *reinterpret_cast<const float*>(clip + 0x14) : 0.f;
+    if (!owner || !(anim_len > 0.f)) return;
+
+    const float delta = Guest<float(PS4_SYSV_ABI*)(uintptr_t, int)>(0x17b6d0)(
+        owner, *reinterpret_cast<const s16*>(owner + 0x4a));
+    const float anim_dt = *reinterpret_cast<const float*>(owner + 0x4c) * delta;
+    if (!(anim_dt > 0.f)) return;
+
+    const float anim_t = *reinterpret_cast<const float*>(anim + 0x18);
+    const float ratio = *reinterpret_cast<const float*>(state + 0x0c);
+    const float desired = std::max(0.f, (ratio * anim_len - anim_t) / anim_dt);
+    const float dt_cap = std::max(anim_dt, (4.f / GameFrameRate(60)) * (anim_dt / dt));
+    const float safe = std::max(0.f, (anim_len * 0.999f - anim_t) / (anim_dt + dt_cap));
+    const float adjusted = std::min(desired, safe);
+    *reinterpret_cast<float*>(state + 0x14) = adjusted;
+    Guest<void(PS4_SYSV_ABI*)(float, uintptr_t, uintptr_t)>(0x12b1f0)(adjusted, state, actor);
 }
 // 0109AC00
 u64 PS4_SYSV_ABI ResolveLedgeMotion(uintptr_t actor, u32 mode, u32 flags, uintptr_t context, __m128* position) {
@@ -276,6 +323,56 @@ u32 PS4_SYSV_ABI QueryLedgeSupport(__m128 start, __m128 end, u64 a, u64 b, u64 c
 }
 } // namespace
 
+void GuardPushKickStall() {
+    static uintptr_t tracked_move{};
+    static u32 tracked_hash{};
+    static float last_t = -1.f, stalled = 0.f;
+    constexpr u32 kPushKick = 0x74698b11u, kPushKickExit = 0x35710e92u;
+    const auto reset = [&] { tracked_move = 0; tracked_hash = 0; last_t = -1.f; stalled = 0.f; };
+
+    if (*Guest<const u32*>(0x44cbb0) != 5 || *Guest<const u32*>(0x420550) != 0) return reset();
+    const auto actor = MainActor();
+    const auto mc = actor ? *reinterpret_cast<const uintptr_t*>(actor + 0x250) : 0;
+    const auto move = mc ? *reinterpret_cast<const uintptr_t*>(mc + 0xd8) : 0;
+    const auto md = move ? *reinterpret_cast<const uintptr_t*>(move + 0xa8) : 0;
+    const u32 hash = md ? *reinterpret_cast<const u32*>(md + 0xc) : 0;
+    if (hash != kPushKick && hash != kPushKickExit) return reset();
+
+    const auto anim_comp = *reinterpret_cast<const uintptr_t*>(actor + 0x508);
+    const auto anim = anim_comp ? *reinterpret_cast<const uintptr_t*>(anim_comp + 0xe0) : 0;
+    const auto clip = anim ? *reinterpret_cast<const uintptr_t*>(anim + 0x40) : 0;
+    if (!clip) return reset();
+
+    if (hash == kPushKick) {
+        const auto ctrl = (*reinterpret_cast<const u8*>(actor + 0x1c7) & 0x10)
+            ? *reinterpret_cast<const uintptr_t*>(actor + 0x238) : 0;
+        const auto inner = ctrl ? *reinterpret_cast<const uintptr_t*>(ctrl + 0x10) : 0;
+        const auto pad = inner ? *reinterpret_cast<const uintptr_t*>(inner + 8) : 0;
+        if (!pad || (*reinterpret_cast<const u32*>(pad + 0x94) & 0x40u)) return reset();
+    }
+
+    const float anim_t = *reinterpret_cast<const float*>(anim + 0x18);
+    const float anim_len = *reinterpret_cast<const float*>(clip + 0x14);
+    if (move != tracked_move || hash != tracked_hash || (std::abs(anim_t - last_t) > 1e-4f && anim_t < anim_len)) {
+        tracked_move = move;
+        tracked_hash = hash;
+        last_t = anim_t;
+        stalled = 0.f;
+        return;
+    }
+
+    stalled += std::clamp(*Guest<const float*>(0x3cdca0), 0.f, 0.1f);
+    if (stalled < 0.25f) return;
+
+    // Unstick MOV_PushKick / MOV_PushKickExit if clip progress stalls after X release (#147).
+    *reinterpret_cast<u32*>(actor + 0x1c0) &= ~0x2000u;
+    *reinterpret_cast<u32*>(anim + 0x38) &= ~0x90u;
+    *reinterpret_cast<float*>(anim + 0x20) = 1.f;
+    if (hash == kPushKick) *reinterpret_cast<u32*>(move + 0xc4) |= 2u;
+    else *reinterpret_cast<u8*>(move + 0xc2) &= ~0x40u;
+    stalled = 0.f;
+}
+
 void AddGameplayHooks(Detours& detours, const Config& config) {
     constexpr u8 ray[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
                        0x53, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00};
@@ -291,7 +388,10 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
     original_motion_physics = reinterpret_cast<MotionPhysics>(PrepareTrampoline(0x9fd20, physics));
     original_air_motion = reinterpret_cast<MotionPhysics>(PrepareTrampoline(0x970f0, air));
     constexpr u8 entry_sensor[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0xfb};
+    constexpr u8 charged_press[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                 0x53, 0x48, 0x83, 0xec, 0x38};
     original_entry_sensor = reinterpret_cast<EntrySensor>(PrepareTrampoline(0x11180, entry_sensor));
+    original_charged_press = reinterpret_cast<ChargedPressFn>(PrepareTrampoline(0x12bce0, charged_press));
     detours.insert(detours.end(), {
         {0x156d10, reinterpret_cast<const void*>(QueryLedgeSupport)},
         {0x597a0, reinterpret_cast<const void*>(HangContact)},
@@ -299,6 +399,7 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
         {0x9fd20, reinterpret_cast<const void*>(ProbeMotionPhysics)},
         {0x970f0, reinterpret_cast<const void*>(ResolveBladeAirMotion)},
         {0x11180, reinterpret_cast<const void*>(EnterHadesRopeZone)},
+        {0x12bce0, reinterpret_cast<const void*>(ChargedPressUpdate)},
     });
     if (config.fps > 60) {
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -309,12 +410,6 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
         original_rebase_actor = reinterpret_cast<RebaseActor>(PrepareTrampoline(0x5f920, rebase_actor));
         detours.emplace_back(0x800f0, reinterpret_cast<const void*>(PrepareGrappleRelease));
         detours.emplace_back(0x5f920, reinterpret_cast<const void*>(RebaseGrappleRelease));
-    }
-    if (config.fps > 30) {
-        constexpr u8 step[]{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0xc5, 0xfa, 0x10, 0x47, 0x20,
-                            0xc5, 0xfa, 0x11, 0x45, 0xfc};
-        original_animation_step = reinterpret_cast<AnimationStep>(PrepareTrampoline(0x1517b0, step));
-        detours.emplace_back(0x1517b0, reinterpret_cast<const void*>(ChargeAnimationStep));
     }
 }
 } // namespace Gow3::Hooks
