@@ -2961,13 +2961,70 @@ void Renderer::Impl::ImageToMirror(VkCommandBuffer c, VkImage img, VkBufferImage
 void Renderer::Impl::Materialize(VkCommandBuffer c, const GpuWrite& w, bool learn) {
     if (!w.by) return Note("write left in an evicted image lost");
     GuestTex& g = *w.by;
-    if (learn) g.surf->foreign = true;
+    if (learn && g.surf) g.surf->foreign = true;
     for (u32 m = 0; m < g.levels; ++m)
         if (g.base + g.mips[m].offset == w.lo) {
             Store(c, g, m);
             if (temp_copylog) TempCopy("MAT", g, std::format(" | mip {}", m));
         }
-    Barrier(c, true);
+    Barrier(c);
+}
+
+void Renderer::Impl::MaterializeBufferRange(u64 lo, u64 hi) {
+    if (hi <= lo) return;
+    FlushPendingRange(lo, hi);
+    if (!lazy_writes.empty() &&
+        std::any_of(lazy_writes.begin(), lazy_writes.end(), [&](const GpuWrite& w) { return w.by && w.lo < hi && w.hi > lo; })) {
+        std::scoped_lock res(res_lock);
+        for (const GpuWrite& w : lazy_writes)
+            if (w.by && w.lo < hi && w.hi > lo) {
+                if (OverlapsRanges(dirty, w.lo, w.hi)) {
+                    if (w.by->surf) w.by->surf->foreign = true;
+                } else if (std::none_of(prologue_lazy.begin(), prologue_lazy.end(), [&](const auto& e) { return e.first.seq == w.seq; })) {
+                    prologue_lazy.push_back({w, true});
+                }
+            }
+    }
+    if (gpu_lazy && horizon && lo < gpu_writes_hi && hi > gpu_writes_lo) {
+        const size_t n_gpu = std::min(horizon, gpu_writes.size());
+        if (block_now) {
+            for (size_t k = 0; k < n_gpu; ++k)
+                if (const GpuWrite& w = gpu_writes[k]; w.lazy && w.lo < hi && w.hi > lo &&
+                    std::none_of(block_now->lazy.begin(), block_now->lazy.end(), [&](const auto& e) { return e.first.seq == w.seq; }))
+                    block_now->lazy.push_back({w, true});
+        } else {
+            bool fenced = false;
+            for (size_t k = 0; k < n_gpu; ++k)
+                if (GpuWrite& w = gpu_writes[k]; w.lazy && w.lo < hi && w.hi > lo) {
+                    if (!fenced) {
+                        EndRendering(false);
+                        if (!hz.fenced) hz.all = true;
+                        Barrier(cmd), fenced = true;
+                    }
+                    {
+                        std::scoped_lock res(res_lock);
+                        Materialize(cmd, w, true);
+                    }
+                    w.lazy = false;
+                }
+        }
+    }
+    if (own_lazy && lo < own_writes_hi && hi > own_writes_lo) {
+        bool fenced = false;
+        for (GpuWrite& w : own_writes)
+            if (w.lazy && w.lo < hi && w.hi > lo) {
+                if (!fenced) {
+                    EndRendering(false);
+                    if (!hz.fenced) hz.all = true;
+                    Barrier(cmd), fenced = true;
+                }
+                {
+                    std::scoped_lock res(res_lock);
+                    Materialize(cmd, w, true);
+                }
+                w.lazy = false;
+            }
+    }
 }
 
 // After a dispatch or draw: each storage image it wrote goes back to the mirror, so every other view of that memory sees
