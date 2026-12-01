@@ -9,11 +9,13 @@
 #include <optional>
 #include <system_error>
 #include <thread>
+#include <utility>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
 #endif
 #include "main/host.h"
+#include "orbis/common/io_file.h"
 #include "orbis/common/path_util.h"
 #include "orbis/internals/libs.h"
 #include "present/trophy_toast.h"
@@ -85,8 +87,9 @@ std::optional<u64> LoadProgress(const std::filesystem::path& path) {
         int id{};
         const auto end = token.data() + token.size();
         const auto [ptr, ec] = std::from_chars(token.data(), end, id);
-        if (ec != std::errc{} || ptr != end || id < 0 || id >= Count) return std::nullopt;
-        bits |= u64{1} << id;
+        if (ec == std::errc{} && ptr == end && id >= 0 && id < Count) bits |= u64{1} << id;
+        else if (static bool reported; !std::exchange(reported, true)) // progress_mutex held; the next unlock rewrites the file
+            Gow3::Log("Ignoring '" + token + "' in saves/" + path.filename().string());
     }
     if (file.bad() || !file.eof()) return std::nullopt;
     return bits;
@@ -99,11 +102,15 @@ bool SaveProgress(const std::filesystem::path& path, u64 bits) {
 #else
     temp += "." + std::to_string(getpid()) + ".tmp";
 #endif
-    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    std::string text;
     for (int id = 0; id < Count; ++id)
-        if (bits & (u64{1} << id)) file << id << '\n';
-    file.close();
-    if (file && Gow3::ReplaceFile(temp, path)) return true;
+        if (bits & (u64{1} << id)) text += std::to_string(id) + '\n';
+    bool written;
+    { // on disk before the rename, so a power loss cannot leave an empty file over the progress
+        const Common::FS::IOFile file(temp, Common::FS::FileAccessMode::Create);
+        written = file.IsOpen() && file.WriteString(text) == text.size() && file.Commit();
+    }
+    if (written && Gow3::ReplaceFile(temp, path)) return true;
     std::error_code ec;
     std::filesystem::remove(temp, ec);
     return false;
