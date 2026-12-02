@@ -1336,6 +1336,8 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
             ProbeColor(rt, VkRect2D{{0, 0}, {rt->w, rt->h}}, ~0u, false);
         }
     }
+    for (const auto& s : stores)
+        pend_lo = std::min(pend_lo, s.first->base), pend_hi = std::max(pend_hi, s.first->base + s.first->size);
     pend_stores.insert(pend_stores.end(), stores.begin(), stores.end()), stores.clear();
     pend_reads.insert(pend_reads.end(), reads.begin(), reads.end());
     disp_pending = true;
@@ -1663,8 +1665,13 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     for (auto& p : r.pending) r.dirty.push_back({p.addr, p.addr + p.size});
     r.dirty.insert(r.dirty.end(), deferred.begin(), deferred.end());  // staged after recording: as written by the CPU
     if (Impl::temp_copylog) std::fprintf(stderr, "COPY frame %u\n", r.frame);
-    for (auto& w : r.gpu_writes)  // left in their image: the newest per image and range
-        if (w.lazy) std::erase_if(r.lazy_writes, [&](const Impl::GpuWrite& x) { return x.by == w.by && x.lo == w.lo; }), r.lazy_writes.push_back(w);
+    for (auto& w : r.gpu_writes)  // left in their image: the newest per image and range (subsuming smaller heights of the same image)
+        if (w.lazy) {
+            std::erase_if(r.lazy_writes, [&](const Impl::GpuWrite& x) {
+                return x.lo == w.lo && (x.by == w.by || (x.by && w.by && x.by->t.img == w.by->t.img && x.hi <= w.hi));
+            });
+            r.lazy_writes.push_back(w);
+        }
     r.last_writes.swap(r.gpu_writes);
     r.last_writes_lo = r.gpu_writes_lo, r.last_writes_hi = r.gpu_writes_hi;
     r.ClearGpuWrites(), r.frame_seq = r.write_seq;
@@ -1674,6 +1681,15 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         if (merged && d.first <= r.dirty[merged - 1].second) r.dirty[merged - 1].second = std::max(r.dirty[merged - 1].second, d.second);
         else r.dirty[merged++] = d;
     r.dirty.resize(merged);
+    if (!r.lazy_writes.empty() && !r.dirty.empty()) {
+        std::erase_if(r.lazy_writes, [&](const Impl::GpuWrite& w) {
+            auto it = std::upper_bound(r.dirty.begin(), r.dirty.end(), std::pair{w.lo, ~0ull});
+            if (it == r.dirty.begin() || std::prev(it)->second < w.hi) return false;
+            if (w.by && w.by->surf) w.by->surf->foreign = true;
+            return true;
+        });
+    }
+    r.UpdateLazyBounds();
     for (auto [lo, hi] : r.dirty) r.MarkStaged(lo, hi);
     for (const auto& w : r.last_writes)
         if (!w.lazy && !w.by) r.MarkStaged(w.lo, w.hi);
@@ -1981,9 +1997,15 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     } else  // the frame before's readback copies (after its last barrier) still read the mirror this frame writes
         Impl::StageBarrier(r.copy_cmd, VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0);
     GOW3_DIAG r.stats.temp_ms[12] = (r.stats.uploaded - temp_up) / 1048576.0;
-    for (auto& [w, learn] : r.prologue_lazy)  // earlier writes left in their image that these uploads read
-        if (std::erase_if(r.lazy_writes, [&](const Impl::GpuWrite& x) { return x.by == w.by && x.lo == w.lo; })) r.Materialize(r.copy_cmd, w, learn);
-    r.prologue_lazy.clear();
+    if (!r.prologue_lazy.empty()) {
+        for (auto& [w, learn] : r.prologue_lazy)  // earlier writes left in their image that these uploads read
+            if (std::erase_if(r.lazy_writes, [&](const Impl::GpuWrite& x) {
+                    return x.lo == w.lo && (x.by == w.by || (x.by && w.by && x.by->t.img == w.by->t.img && x.hi <= w.hi));
+                }))
+                r.Materialize(r.copy_cmd, w, learn);
+        r.prologue_lazy.clear();
+        r.UpdateLazyBounds();
+    }
     for (auto [img, aspect] : r.fresh) {
         Impl::ToGeneral(r.copy_cmd, img, aspect);
         const VkImageSubresourceRange range{aspect, 0, 1, 0, 1};

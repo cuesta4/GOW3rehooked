@@ -1831,6 +1831,7 @@ void Renderer::Impl::EvictTextures(u32 age, bool defer_elements) {
         for (auto& w : *list)
             if (dead(w.by)) w.by = nullptr;
     std::erase_if(lazy_writes, [&](const GpuWrite& w) { return dead(w.by); });
+    UpdateLazyBounds();
     std::erase_if(prologue_lazy, [&](const auto& w) { return dead(w.first.by); });
     std::erase_if(textures, [&](auto& e) {
         GuestTex& g = e.second;
@@ -2438,7 +2439,10 @@ void Renderer::Impl::Check(GuestTex& g) {
         }
     }
 #endif
-    const bool upload = g.fresh || g.reload || cpu || std::any_of(last_writes.begin(), last_writes.end(), foreign) || std::any_of(lazy_writes.begin(), lazy_writes.end(), foreign);
+    const bool has_last = g.base < last_writes_hi && g.base + g.size > last_writes_lo;
+    const bool has_lazy = g.base < lazy_writes_hi && g.base + g.size > lazy_writes_lo;
+    const bool upload = g.fresh || g.reload || cpu || (has_last && std::any_of(last_writes.begin(), last_writes.end(), foreign)) ||
+                        (has_lazy && std::any_of(lazy_writes.begin(), lazy_writes.end(), foreign));
 #ifndef GOW3_OFFLINE
     Gow3::GpuThread::TraceVideoTexture(g.base, frame, u32(upload) | (u32(staged) << 1) | (u32(cpu) << 2));
 #endif
@@ -2449,11 +2453,12 @@ void Renderer::Impl::Check(GuestTex& g) {
             auto c = std::upper_bound(dirty.begin(), dirty.end(), std::pair{w.hi, 0ull});
             return c != dirty.begin() && std::prev(c)->second > w.lo;
         };
-        for (auto& w : lazy_writes)
-            if (foreign(w) && w.by) {
-                if (by_cpu(w)) w.by->surf->foreign = true;
-                else prologue_lazy.push_back({w, !g.surf || w.by->surf != g.surf});
-            }
+        if (has_lazy)
+            for (auto& w : lazy_writes)
+                if (foreign(w) && w.by) {
+                    if (by_cpu(w)) w.by->surf->foreign = true;
+                    else prologue_lazy.push_back({w, !g.surf || w.by->surf != g.surf});
+                }
         if (temp_copylog) {
             std::string why = g.fresh ? " fresh" : g.reload ? " reload" : staged ? " cpu" : " dirty";
             for (auto& w : last_writes)
@@ -2975,13 +2980,13 @@ void Renderer::Impl::Materialize(VkCommandBuffer c, const GpuWrite& w, bool lear
             Store(c, g, m);
             if (temp_copylog) TempCopy("MAT", g, std::format(" | mip {}", m));
         }
-    Barrier(c, true);
+    Barrier(c);
 }
 
 void Renderer::Impl::MaterializeBufferRange(u64 lo, u64 hi) {
     if (hi <= lo) return;
     FlushPendingRange(lo, hi);
-    if (!lazy_writes.empty() &&
+    if (lo < lazy_writes_hi && hi > lazy_writes_lo &&
         std::any_of(lazy_writes.begin(), lazy_writes.end(), [&](const GpuWrite& w) { return w.by && w.lo < hi && w.hi > lo; })) {
         std::scoped_lock res(res_lock);
         for (const GpuWrite& w : lazy_writes)
@@ -2993,16 +2998,16 @@ void Renderer::Impl::MaterializeBufferRange(u64 lo, u64 hi) {
                 }
             }
     }
-    if (gpu_lazy && horizon && lo < gpu_writes_hi && hi > gpu_writes_lo) {
+    if (gpu_lazy && horizon > first_gpu_lazy && lo < gpu_lazy_hi && hi > gpu_lazy_lo) {
         const size_t n_gpu = std::min(horizon, gpu_writes.size());
         if (block_now) {
-            for (size_t k = 0; k < n_gpu; ++k)
+            for (size_t k = first_gpu_lazy; k < n_gpu; ++k)
                 if (const GpuWrite& w = gpu_writes[k]; w.lazy && w.lo < hi && w.hi > lo &&
                     std::none_of(block_now->lazy.begin(), block_now->lazy.end(), [&](const auto& e) { return e.first.seq == w.seq; }))
                     block_now->lazy.push_back({w, true});
         } else {
             bool fenced = false;
-            for (size_t k = 0; k < n_gpu; ++k)
+            for (size_t k = first_gpu_lazy; k < n_gpu; ++k)
                 if (GpuWrite& w = gpu_writes[k]; w.lazy && w.lo < hi && w.hi > lo) {
                     if (!fenced) {
                         EndRendering(false);
@@ -3017,7 +3022,7 @@ void Renderer::Impl::MaterializeBufferRange(u64 lo, u64 hi) {
                 }
         }
     }
-    if (own_lazy && lo < own_writes_hi && hi > own_writes_lo) {
+    if (own_lazy && lo < own_lazy_hi && hi > own_lazy_lo) {
         bool fenced = false;
         for (GpuWrite& w : own_writes)
             if (w.lazy && w.lo < hi && w.hi > lo) {

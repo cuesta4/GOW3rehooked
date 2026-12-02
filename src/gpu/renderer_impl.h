@@ -668,6 +668,8 @@ struct Renderer::Impl {
     };
     std::vector<GpuWrite> gpu_writes;  // this frame
     u64 gpu_writes_lo = ~0ull, gpu_writes_hi = 0, last_writes_lo = ~0ull, last_writes_hi = 0;
+    u64 lazy_writes_lo = ~0ull, lazy_writes_hi = 0, gpu_lazy_lo = ~0ull, gpu_lazy_hi = 0;
+    size_t first_gpu_lazy = ~size_t(0);
     bool gpu_lazy = false;
     std::vector<GpuWrite> last_writes;  // the last frame's: textures over them in another image are uploaded again
     std::vector<GpuWrite> lazy_writes;  // earlier frames' lazy ones not written back yet (one per image and range)
@@ -684,20 +686,32 @@ struct Renderer::Impl {
     static inline thread_local size_t horizon = ~size_t(0);
     static inline thread_local std::vector<GpuWrite> own_writes;
     static inline thread_local u64 own_writes_lo = ~0ull, own_writes_hi = 0;
+    static inline thread_local u64 own_lazy_lo = ~0ull, own_lazy_hi = 0;
     static inline thread_local bool own_lazy = false;
     void PushGpuWrite(const GpuWrite& w) {
+        if (w.lazy) {
+            if (first_gpu_lazy == ~size_t(0)) first_gpu_lazy = gpu_writes.size();
+            gpu_lazy = true, gpu_lazy_lo = std::min(gpu_lazy_lo, w.lo), gpu_lazy_hi = std::max(gpu_lazy_hi, w.hi);
+        }
         gpu_writes.push_back(w);
         gpu_writes_lo = std::min(gpu_writes_lo, w.lo), gpu_writes_hi = std::max(gpu_writes_hi, w.hi);
-        gpu_lazy |= w.lazy;
     }
     void PushWrite(const GpuWrite& w) {
-        if (in_worker)
-            own_writes.push_back(w), own_writes_lo = std::min(own_writes_lo, w.lo), own_writes_hi = std::max(own_writes_hi, w.hi), own_lazy |= w.lazy;
-        else
+        if (in_worker) {
+            own_writes.push_back(w), own_writes_lo = std::min(own_writes_lo, w.lo), own_writes_hi = std::max(own_writes_hi, w.hi);
+            if (w.lazy) own_lazy = true, own_lazy_lo = std::min(own_lazy_lo, w.lo), own_lazy_hi = std::max(own_lazy_hi, w.hi);
+        } else {
             PushGpuWrite(w);
+        }
     }
-    void ClearOwnWrites() { own_writes.clear(), own_writes_lo = ~0ull, own_writes_hi = 0, own_lazy = false; }
-    void ClearGpuWrites() { gpu_writes.clear(), gpu_writes_lo = ~0ull, gpu_writes_hi = 0, gpu_lazy = false; }
+    void ClearOwnWrites() { own_writes.clear(), own_writes_lo = ~0ull, own_writes_hi = 0, own_lazy = false, own_lazy_lo = ~0ull, own_lazy_hi = 0; }
+    void ClearGpuWrites() { gpu_writes.clear(), gpu_writes_lo = ~0ull, gpu_writes_hi = 0, gpu_lazy = false, gpu_lazy_lo = ~0ull, gpu_lazy_hi = 0, first_gpu_lazy = ~size_t(0); }
+    void UpdateLazyBounds() {
+        u64 lo = ~0ull, hi = 0;
+        for (const GpuWrite& w : lazy_writes)
+            if (w.by) lo = std::min(lo, w.lo), hi = std::max(hi, w.hi);
+        lazy_writes_lo = lo, lazy_writes_hi = hi;
+    }
     static inline thread_local std::unordered_map<const GuestTex*, u64>* synced_here = nullptr;
     static inline thread_local std::vector<std::pair<GuestTex*, u32>> stores;  // storage images (and level) of the current dispatch or draw
     // Consecutive dispatches share one barrier and write-back: the storage images of those recorded since the last one, not
@@ -718,10 +732,11 @@ struct Renderer::Impl {
     TempSlice Temp(u64 size);
     void NoteFrameBuffers();  // before SwapFrame: updates the submitted slot's quiet counters
     void TrimFrameBuffers();  // after SwapFrame: frees the retired slot's oversized or extra transient buffers
+    static inline thread_local u64 pend_lo = ~0ull, pend_hi = 0;
     static inline thread_local bool disp_pending = false;
     void FlushStores() {
         if (!disp_pending) return;
-        disp_pending = false, pend_reads.clear(), Barrier(cmd);
+        disp_pending = false, pend_lo = ~0ull, pend_hi = 0, pend_reads.clear(), Barrier(cmd);
         std::swap(stores, pend_stores), WriteBack(), std::swap(stores, pend_stores);  // the current command's stay
     }
     void AgainstPending(const GuestTex& g, bool storage) {
@@ -732,7 +747,8 @@ struct Renderer::Impl {
         if (dispatching && !storage) reads.push_back(&g);
     }
     void FlushPendingRange(u64 lo, u64 hi) {
-        if (disp_pending && std::any_of(pend_stores.begin(), pend_stores.end(), [&](auto& s) {
+        if (disp_pending && lo < pend_hi && hi > pend_lo &&
+            std::any_of(pend_stores.begin(), pend_stores.end(), [&](auto& s) {
                 return s.first->base < hi && lo < s.first->base + s.first->size;
             }))
             FlushStores();

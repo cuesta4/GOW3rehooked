@@ -162,7 +162,11 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
     Prepared& p = prep;
     if (!identified && !Identify(stage, prog, user, cpu, rsrc1, rsrc2, rect, p)) return {};
     p.in.blend_interlock = blend;
-    if (track) {  // live: the memory of every V# and mirror pointer load the program reads, plus pointers leading to them
+    u64 mat_lo = lazy_writes_lo, mat_hi = lazy_writes_hi;
+    if (disp_pending) mat_lo = std::min(mat_lo, pend_lo), mat_hi = std::max(mat_hi, pend_hi);
+    if (horizon > first_gpu_lazy) mat_lo = std::min(mat_lo, gpu_lazy_lo), mat_hi = std::max(mat_hi, gpu_lazy_hi);
+    if (own_lazy) mat_lo = std::min(mat_lo, own_lazy_lo), mat_hi = std::max(mat_hi, own_lazy_hi);
+    if (track || mat_lo < mat_hi) {  // live: the memory of every V# and mirror pointer load the program reads, plus pointers leading to them
         for (const Gcn::Path& bp : *p.paths) {
             const u32* at = bp.reg + (bp.depth ? 2 : 4) <= 16 ? user + bp.reg : nullptr;
             for (u32 d = 0; d < bp.depth && at; ++d) {
@@ -170,14 +174,18 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                 if (!raw_ptr) { at = nullptr; break; }
                 const u64 ptr = raw_ptr + bp.offset[d];
                 const u32 n = d + 1 < bp.depth ? 8 : 16;
-                Track(ptr, ptr + n);
+                if (track) Track(ptr, ptr + n);
+                if (ptr < mat_hi && ptr + n > mat_lo) [[unlikely]] MaterializeBufferRange(ptr, ptr + n);
                 at = (const u32*)cpu(ptr, n);
             }
             if (!at) continue;
             const u64 base = (u64)(at[1] & 0xFFFF) << 32 | at[0];
             const u32 stride = at[1] >> 16 & 0x3FFF;
             const u64 size = std::min<u64>(stride ? (u64)stride * at[2] : at[2], 64ull << 20);
-            if (base && size) Track(base, base + size), NoteRead(base, base + size);
+            if (base && size) {
+                if (track) Track(base, base + size), NoteRead(base, base + size);
+                if (base < mat_hi && base + size > mat_lo) [[unlikely]] MaterializeBufferRange(base, base + size);
+            }
         }
         for (const Gcn::PtrRead& pr : *p.ptrs) {
             const u32* at = pr.path.reg + 2 <= 16 ? user + pr.path.reg : nullptr;
@@ -185,12 +193,16 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                 const u64 raw_ptr = (u64)(at[1] & 0xFFFF) << 32 | at[0];
                 if (!raw_ptr) { at = nullptr; break; }
                 const u64 ptr = raw_ptr + pr.path.offset[d];
-                Track(ptr, ptr + 8);
+                if (track) Track(ptr, ptr + 8);
+                if (ptr < mat_hi && ptr + 8 > mat_lo) [[unlikely]] MaterializeBufferRange(ptr, ptr + 8);
                 at = (const u32*)cpu(ptr, 8);
             }
             if (!at) continue;
             const u64 base = (u64)(at[1] & 0xFFFF) << 32 | at[0];
-            if (base && pr.hi > pr.lo) Track(base + pr.lo, base + pr.hi), NoteRead(base + pr.lo, base + pr.hi);
+            if (base && pr.hi > pr.lo) {
+                if (track) Track(base + pr.lo, base + pr.hi), NoteRead(base + pr.lo, base + pr.hi);
+                if (base + pr.lo < mat_hi && base + pr.hi > mat_lo) [[unlikely]] MaterializeBufferRange(base + pr.lo, base + pr.hi);
+            }
         }
     }
     // Trace: every V# the program loads through, with what the GPU will find there.
@@ -263,7 +275,8 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
         }
         if (const_patches && n && base < mirror_size) {
             const u64 end = std::min(base + n * 4, mirror_size);
-            const bool maybe = disp_pending || !lazy_writes.empty() ||
+            const bool maybe = (disp_pending && base < pend_hi && end > pend_lo) ||
+                               (base < lazy_writes_hi && end > lazy_writes_lo) ||
                                (base < last_writes_hi && end > last_writes_lo) ||
                                (horizon && base < gpu_writes_hi && end > gpu_writes_lo) ||
                                (base < own_writes_hi && end > own_writes_lo);
@@ -281,9 +294,10 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
                     }
                     if (cur < hi) ov.push_back({cur, hi});
                 };
-                for (const GpuWrite& w : lazy_writes)
-                    if (w.by && w.lo < end && w.hi > base && !OverlapsRanges(dirty, w.lo, w.hi))
-                        ov.push_back({std::max(base, w.lo), std::min(end, w.hi)});
+                if (base < lazy_writes_hi && end > lazy_writes_lo)
+                    for (const GpuWrite& w : lazy_writes)
+                        if (w.by && w.lo < end && w.hi > base && !OverlapsRanges(dirty, w.lo, w.hi))
+                            ov.push_back({std::max(base, w.lo), std::min(end, w.hi)});
                 if (base < last_writes_hi && end > last_writes_lo)
                     for (const GpuWrite& w : last_writes)
                         if (!w.lazy && !w.guest_synced && w.lo < end && w.hi > base)
