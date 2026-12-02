@@ -13,9 +13,15 @@
 011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta (detoured by the port for #116)
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
+01168f00	FxGodRaysUpdate	Updates active godrays light list, reads occlusion query counts from slot 1-DAT_013cd788 (DAT_0146a8e8), queues render
+01169570	FxGodRaysEmitQueries	Clears 128-byte query blocks in DAT_0146a8e8 for current slot and emits occlusion queries per light
+01169870	FxGodRaysRender	Calls FxGodRaysEmitQueries then draws fxGodRays passes using *(u16*)(light+0x54)
+011711d0	AutoExposureUpdate	Reads 1x1 R16G16F luminance target (0x2b9a02c00) and updates exposure constants
 0117b6d0	AnimationDelta	returns the frame dt for the animation (xmm0)
 0118dd90	PoolFree	spinlocked free-list push: *node = pool->head(+8); pool->head = node; lock at [[pool+0x18]+0x168]; ~100 callers, pools DAT_0141ed10..ed70, DAT_0146a450, DAT_0141f570
+011a4fa0	EmitGpuFrameLabel	Emits non-interrupt EVENT_WRITE_EOP (0x28) writing frame counter to slot 0 (*DAT_024b92f0)
 011a52a0	GpuFrameDone	label [024B92F0] - n >= 0
+011c99b0	TextureHeapStreamerUpdate	Non-blocking check on label slot 0x16 (DAT_024f18a4), then defrags/streams texture heap and emits next slot 0x16 EOP
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)

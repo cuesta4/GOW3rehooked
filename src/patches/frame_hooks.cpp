@@ -431,6 +431,66 @@ void HoldSlowMotionOnset() {
     holding = hold > dt / 2;
     target = holding ? 1 : scale, applied = std::max(target, 0.001f), inverse = 1 / applied;
 }
+
+// fxGodRays reads its occlusion query buffer (DAT_0146a8e8) during update (~0.94 ms), before the GPU finishes frame
+// N-2, while rendering consumes the count later (~1.90 ms) and overwrites the slot. Refresh the list from the latest
+// retired query results (or the last known count per light ID if a GPU spike ran past 1.90 ms) right before rendering.
+using GodRaysUpdateFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
+GodRaysUpdateFn original_godrays_update;
+using GodRaysRenderFn = u64(PS4_SYSV_ABI*)(u64, u64);
+GodRaysRenderFn original_godrays_render;
+u32 godray_slot = 0, godray_prev_count = 0;
+u8 godray_prev_ids[32][16]{};
+u64 godray_last_submit[2]{0, 0};
+struct RayCache {
+    u64 lo;
+    u16 hi;
+    u32 count;
+};
+std::vector<RayCache> ray_cache;
+
+void PS4_SYSV_ABI OnGodRaysUpdate(u64 a0, u64 a1, u64 a2) {
+    godray_slot = (1u - *Guest<const u32*>(0x3cd788)) & 1u;
+    godray_prev_count = std::min(Guest<const u32*>(0x46a8f0)[godray_slot], 32u);
+    if (godray_prev_count)
+        std::memcpy(godray_prev_ids, Guest<const u8*>(0x46a900) + godray_slot * 32u * 16u, godray_prev_count * 16u);
+    original_godrays_update(a0, a1, a2);
+}
+
+u64 PS4_SYSV_ABI OnGodRaysRender(u64 param_1, u64 param_2) {
+    if (param_2 == 0) {
+        if (u8* node = *Guest<u8**>(0x46a8d0)) {
+            const u64 expected = godray_last_submit[godray_slot];
+            for (u8* cur = node; cur; cur = *reinterpret_cast<u8**>(cur + 0x58)) {
+                const u64 id_lo = *reinterpret_cast<const u64*>(cur + 0x40);
+                const u16 id_hi = *reinterpret_cast<const u16*>(cur + 0x48);
+                for (u32 idx = 0; idx < godray_prev_count; ++idx) {
+                    u64 prev_lo{};
+                    u16 prev_hi{};
+                    std::memcpy(&prev_lo, godray_prev_ids[idx], sizeof(prev_lo));
+                    std::memcpy(&prev_hi, godray_prev_ids[idx] + 8, sizeof(prev_hi));
+                    if (id_lo != prev_lo || id_hi != prev_hi) continue;
+                    u32 count = 0;
+                    if (GpuThread::GodRayCount(godray_slot * 32u + idx, expected, count)) {
+                        auto it = std::find_if(ray_cache.begin(), ray_cache.end(), [&](const RayCache& c) { return c.lo == id_lo && c.hi == id_hi; });
+                        if (it != ray_cache.end()) it->count = count;
+                        else {
+                            if (ray_cache.size() >= 64) ray_cache.erase(ray_cache.begin());
+                            ray_cache.push_back({id_lo, id_hi, count});
+                        }
+                        *reinterpret_cast<u16*>(cur + 0x54) = u16(std::min<u32>(count, 0xFFFFu));
+                    } else if (auto it = std::find_if(ray_cache.begin(), ray_cache.end(), [&](const RayCache& c) { return c.lo == id_lo && c.hi == id_hi; });
+                               it != ray_cache.end()) {
+                        *reinterpret_cast<u16*>(cur + 0x54) = u16(std::min<u32>(it->count, 0xFFFFu));
+                    }
+                    break;
+                }
+            }
+            godray_last_submit[godray_slot] = GpuThread::Submitted() + 1;
+        }
+    }
+    return original_godrays_render(param_1, param_2);
+}
 } // namespace
 
 void AddFrameHooks(Detours& detours, const Config& config) {
@@ -442,12 +502,18 @@ void AddFrameHooks(Detours& detours, const Config& config) {
     original_frame_loop = reinterpret_cast<FrameLoop>(PrepareTrampoline(0x1ea670, frame_loop, 13));
     constexpr u8 frame_step[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0xe8, 0xb0, 0xa5, 0x0f, 0x00};
     original_frame_step = reinterpret_cast<FrameStepFn>(PrepareTrampoline(0x1ef9e0, frame_step, 11));
+    constexpr u8 godrays_update[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00};
+    original_godrays_update = reinterpret_cast<GodRaysUpdateFn>(PrepareTrampoline(0x168f00, godrays_update));
+    constexpr u8 godrays_render[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x38, 0x02, 0x00, 0x00};
+    original_godrays_render = reinterpret_cast<GodRaysRenderFn>(PrepareTrampoline(0x169870, godrays_render));
     detours.insert(detours.end(), {
         {0x1ef9e0, reinterpret_cast<const void*>(StepFrame)},
         {0x1ea670, reinterpret_cast<const void*>(RunFrame)},
         {0x1f0f00, reinterpret_cast<const void*>(FlipArenas)},
         {0x1efe10, reinterpret_cast<const void*>(SetFrameRate)},
         {0x1a5e30, reinterpret_cast<const void*>(WaitJobs)},
+        {0x168f00, reinterpret_cast<const void*>(OnGodRaysUpdate)},
+        {0x169870, reinterpret_cast<const void*>(OnGodRaysRender)},
     });
     if (config.nvidia_reflex) {
         constexpr u8 input[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};

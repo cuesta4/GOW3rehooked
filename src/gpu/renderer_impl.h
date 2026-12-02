@@ -1040,6 +1040,7 @@ struct Renderer::Impl {
     // `tables_host` on) is swapped into `flight` at submit and taken back once the frame after it has recorded.
     u32 slot = 0;  // which of the two per-frame sets this frame uses (worker command pools)
     struct Frame {
+        struct RbHash { u64 addr, size, hash; };
         VkCommandBuffer primary = VK_NULL_HANDLE, copy_cmd = VK_NULL_HANDLE, xfer_cmd = VK_NULL_HANDLE, send_cmd = VK_NULL_HANDLE, rb_cmd = VK_NULL_HANDLE;
         VkSemaphore copied = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE, bound_sem = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
@@ -1048,11 +1049,14 @@ struct Renderer::Impl {
         u32 temp_quiet = 0, scratch_quiet = 0, stage_quiet = 0, rb_quiet = 0;
         std::vector<VkBufferCopy> back;
         std::vector<std::pair<u64, u64>> back_ranges;
-        bool busy = false;
-        u64 frame = 0;              // its number (Submit's count)
+        std::vector<u64> query_blocks, query_counts;
+        std::vector<RbHash> rb_hashes;
+        bool busy = false, published = false, replay = false;
+        u64 frame = 0, query_submit = 0, timeline_val = 0;  // frame: its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
         u32 prof_base = kProfQueries, prof_n = 0;  // profile
         std::vector<std::string> prof_label;
+        std::function<void()> on_retired;
     } flight;
     void SwapFrame() {
         std::swap(primary, flight.primary), std::swap(copy_cmd, flight.copy_cmd), std::swap(xfer_cmd, flight.xfer_cmd), std::swap(copied, flight.copied);
@@ -1065,6 +1069,9 @@ struct Renderer::Impl {
         prof_n = 0, prof_label.clear();
     }
     void Retire();  // waits for the frame in flight and hands its GPU writes to the caller
+    std::function<void()> PublishFlightLocked();
+    void PublishFlight(u64 target);
+    std::mutex flight_publish_lock;
     VkSemaphore timeline = VK_NULL_HANDLE;
     u64 timeline_value = 0;
     std::mutex retire_lock;
@@ -1077,14 +1084,15 @@ struct Renderer::Impl {
     // ---- Occlusion queries, predication and GPU timestamps (vk_gpu.cpp) ----
     // Occlusion queries (PIXEL_PIPE_STAT_DUMP events into 128-byte blocks, the begin at +0, the end at +8), kQueries per
     // frame slot. The first kRays: blocks the CPU reads, in [query_lo, query_hi) (SetQueries): this frame's in begin order,
-    // whether one is open, and the counts of the last frame retired. The rest: the game's mesh queries, which only feed
+    // whether one is open, and the counts written upon GPU completion. The rest: the game's mesh queries, which only feed
     // SET_PREDICATION (GOW3_PREDICATION=0 ignores both): their number by block and how many of them `cond` (u32 sample
     // counts per slot, for conditional rendering) holds, as the walk numbers and copies them.
     static constexpr u32 kRays = 32, kQueries = 4096;
     static inline const bool predication = [] { const char* e = std::getenv("GOW3_PREDICATION"); return !e || std::strcmp(e, "0"); }();
-    VkQueryPool query_pool = VK_NULL_HANDLE;
-    u64 query_lo = 0, query_hi = 0;
-    std::vector<u64> query_blocks, query_counts;
+    VkQueryPool query_pool[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    u64 query_lo = 0, query_hi = 0, query_submit = 0;
+    std::vector<u64> query_blocks;
+    std::function<void(u64, u64, u64)> on_query;
     bool query_open = false;
     std::unordered_map<u64, u32> mesh;
     u32 mesh_copied = kRays;
@@ -1098,7 +1106,7 @@ struct Renderer::Impl {
     void Query(u64 a);
     void MeshQuery(const u32* b, bool record);
     void EndQuery() {
-        if (query_on != ~0u) vkCmdEndQuery(cmd, query_pool, slot * kQueries + query_on), query_on = ~0u;
+        if (query_on != ~0u) vkCmdEndQuery(cmd, query_pool[slot], query_on), query_on = ~0u;
     }
     std::pair<u32, u32> CopyRange();
     void CopyQueries(std::pair<u32, u32> range);

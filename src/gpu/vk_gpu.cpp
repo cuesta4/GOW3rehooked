@@ -272,9 +272,8 @@ bool Renderer::Impl::Setup(std::string& error) {
         vkCreateQueryPool(dev, &qi, nullptr, &temp_qp);
         vkResetQueryPool(dev, temp_qp, 0, 12);
     }
-    const VkQueryPoolCreateInfo oqi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, 2 * kQueries};
-    vkCreateQueryPool(dev, &oqi, nullptr, &query_pool);
-    vkResetQueryPool(dev, query_pool, 0, 2 * kQueries);
+    const VkQueryPoolCreateInfo oqi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, kQueries};
+    for (auto& qp : query_pool) vkCreateQueryPool(dev, &oqi, nullptr, &qp), vkResetQueryPool(dev, qp, 0, kQueries);
     cond = MakeBuffer(2 * kQueries * 4, VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, "cond");
     if (!cond.buf) return error = "occlusion query buffer allocation failed", false;
 
@@ -324,6 +323,7 @@ void Renderer::Impl::RetireWaitLoop(const std::stop_token& stop) {
         const VkResult wr = vkWaitSemaphores(dev, &wi, 50'000'000);
         if (wr == VK_TIMEOUT) continue;
         done = target;
+        if (wr == VK_SUCCESS) PublishFlight(target);
         std::function<void()> notify;
         {
             std::scoped_lock lk(retire_lock);
@@ -340,6 +340,7 @@ Renderer::~Renderer() {
         d->retire_cv.notify_all();
         d->retire_waiter.join();
     }
+    if (auto cb = std::exchange(d->flight.on_retired, {})) cb();
     {
         std::scoped_lock lock(d->pool_lock);
         d->pool_stop = true;
@@ -405,7 +406,9 @@ Renderer::~Renderer() {
     vkDestroyPipelineLayout(d->dev, d->layout, nullptr);
     if (d->prof_pool) vkDestroyQueryPool(d->dev, d->prof_pool, nullptr);
     if (d->temp_qp) vkDestroyQueryPool(d->dev, d->temp_qp, nullptr);
-    if (d->query_pool) vkDestroyQueryPool(d->dev, d->query_pool, nullptr), d->FreeBuffer(d->cond);
+    for (auto qp : d->query_pool)
+        if (qp) vkDestroyQueryPool(d->dev, qp, nullptr);
+    d->FreeBuffer(d->cond);
     vkDestroyCommandPool(d->dev, d->cmd_pool, nullptr);
     if (!d->owned) return;
     vkDestroyDevice(d->dev, nullptr);
@@ -421,7 +424,10 @@ bool Renderer::Init(const External& e, std::string& error) {
 void Renderer::SetTracker(std::function<bool(std::uint64_t, std::uint64_t)> track) { d->track = std::move(track); }
 void Renderer::SetReadObserver(void (*observe)(std::uint64_t, std::uint64_t)) { d->read_observer = observe; }
 void Renderer::SetReadback(std::function<std::uint64_t(std::uint64_t, const void*, std::uint64_t)> readback) { d->readback = std::move(readback); }
-void Renderer::SetQueries(std::uint64_t lo, std::uint64_t hi) { d->query_lo = lo, d->query_hi = hi; }
+void Renderer::SetQueries(std::uint64_t lo, std::uint64_t hi, std::uint64_t submit_id) { d->query_lo = lo, d->query_hi = hi, d->query_submit = submit_id; }
+void Renderer::SetQueryCallback(std::function<void(std::uint64_t addr, std::uint64_t count, std::uint64_t submit_id)> on_query) {
+    d->on_query = std::move(on_query);
+}
 void Renderer::SetAnisotropy(unsigned level) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(d->pd, &properties);
@@ -458,9 +464,9 @@ void Renderer::Impl::Query(u64 a) {
     FlushStores();
     EndRendering(false);
     if (!(a & 8) && !query_open && query_blocks.size() < kRays)
-        vkCmdBeginQuery(cmd, query_pool, slot * kQueries + (u32)query_blocks.size(), VK_QUERY_CONTROL_PRECISE_BIT), query_blocks.push_back(a), query_open = true;
+        vkCmdBeginQuery(cmd, query_pool[slot], (u32)query_blocks.size(), VK_QUERY_CONTROL_PRECISE_BIT), query_blocks.push_back(a), query_open = true;
     else if (a & 8 && query_open)
-        vkCmdEndQuery(cmd, query_pool, slot * kQueries + (u32)query_blocks.size() - 1), query_open = false;
+        vkCmdEndQuery(cmd, query_pool[slot], (u32)query_blocks.size() - 1), query_open = false;
 }
 
 // A mesh query's dump. The begin numbers it in walk order (the walk maps its block to it) and leaves it to the next draw,
@@ -473,7 +479,7 @@ void Renderer::Impl::MeshQuery(const u32* b, bool record) {
         if (!in_worker && query_next != ~0u) mesh[a] = query_next;
         return;
     }
-    if (record && query_next != ~0u && query_on == ~0u) vkCmdBeginQuery(cmd, query_pool, slot * kQueries + query_next, 0), query_on = query_next;
+    if (record && query_next != ~0u && query_on == ~0u) vkCmdBeginQuery(cmd, query_pool[slot], query_next, 0), query_on = query_next;
     if (record) EndQuery();
     query_next = ~0u;
 }
@@ -487,7 +493,7 @@ std::pair<u32, u32> Renderer::Impl::CopyRange() {
 void Renderer::Impl::CopyQueries(std::pair<u32, u32> range) {
     EndRendering(false);
     if (block_now) block_now->started = true;  // its first command is no rendering begin
-    vkCmdCopyQueryPoolResults(cmd, query_pool, slot * kQueries + range.first, range.second - range.first, cond.buf, (slot * kQueries + range.first) * 4ull, 4,
+    vkCmdCopyQueryPoolResults(cmd, query_pool[slot], range.first, range.second - range.first, cond.buf, (slot * kQueries + range.first) * 4ull, 4,
                               VK_QUERY_RESULT_WAIT_BIT);
     StageBarrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT, VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT);
@@ -1178,7 +1184,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         else vkCmdDrawIndexed(cmd, op == 0x27 ? b[3] : b[2], inst, first_index, (int)ctx[0x102], 0);
     };
     // The mesh query its dump left for this draw begins here, inside the pass; a predicated draw runs on its query's count.
-    if (query_next != ~0u) EndQuery(), vkCmdBeginQuery(cmd, query_pool, slot * kQueries + query_next, 0), query_on = std::exchange(query_next, ~0u);
+    if (query_next != ~0u) EndQuery(), vkCmdBeginQuery(cmd, query_pool[slot], query_next, 0), query_on = std::exchange(query_next, ~0u);
     const auto pred_q = pred ? mesh.find(pred) : mesh.end();
     if (pred_q != mesh.end()) {
         const VkConditionalRenderingBeginInfoEXT ci{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, nullptr, cond.buf, (slot * kQueries + pred_q->second) * 4ull};
@@ -1397,24 +1403,85 @@ void Renderer::Impl::RecordBlocks(u32 rec) {
     ClearOwnWrites(), in_worker = false, synced_here = nullptr, horizon = ~size_t(0);
 }
 
+std::function<void()> Renderer::Impl::PublishFlightLocked() {
+    if (flight.published) return {};
+    flight.published = true;
+    flight.query_counts.assign(flight.queries, 0);
+    if (flight.queries)
+        vkGetQueryPoolResults(dev, query_pool[flight.slot], 0, flight.queries, flight.queries * 8,
+                              flight.query_counts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    if (!flight.replay && readback)
+        for (size_t k = 0; k < std::min(flight.query_blocks.size(), flight.query_counts.size()); ++k) {
+            const u64 block[16]{0, flight.query_counts[k]};  // 8 {begin, end} pairs: one count
+            readback(flight.query_blocks[k], block, sizeof(block));
+            if (on_query) on_query(flight.query_blocks[k], flight.query_counts[k], flight.query_submit);
+        }
+    flight.rb_hashes.clear();
+    if (!flight.replay && readback)
+        for (const VkBufferCopy& c : flight.back) {
+            const u8* p = flight.rb.ptr + c.dstOffset;
+            for (u64 o = 0; o < c.size;) {
+                const u64 n = std::min<u64>(0x1000 - ((c.srcOffset + o) & 0xFFF), c.size - o);
+                flight.rb_hashes.push_back({c.srcOffset + o, n, readback(c.srcOffset + o, p + o, n)});
+                o += n;
+            }
+        }
+    return std::exchange(flight.on_retired, {});
+}
+
+void Renderer::Impl::PublishFlight(u64 target) {
+    std::function<void()> cb;
+    {
+        std::scoped_lock lk(flight_publish_lock);
+        if (!flight.busy || flight.published || flight.timeline_val != target) return;
+        cb = PublishFlightLocked();
+    }
+    if (cb) cb();
+}
+
 void Renderer::Impl::Retire() {
     if (!flight.busy) {
         DrainRetiredElements();
+        std::function<void()> cb;
+        {
+            std::scoped_lock lk(flight_publish_lock);
+            cb = std::exchange(flight.on_retired, {});
+        }
+        if (cb) cb();
         return;
     }
     const auto temp_t0 = DiagNow();
     temp_call = "fence", TempLost("fence", vkWaitForFences(dev, 1, &flight.fence, VK_TRUE, ~0ull)), temp_call = nullptr;
     if (temp_lost.load(std::memory_order_relaxed)) {
-        flight.busy = false;
+        std::function<void()> cb;
+        {
+            std::scoped_lock lk(flight_publish_lock);
+            flight.busy = false, flight.timeline_val = 0, flight.published = true;
+            flight.query_blocks.clear();
+            cb = std::exchange(flight.on_retired, {});
+        }
+        if (cb) cb();
         return;
     }
     GOW3_DIAG temp_fence_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - temp_t0).count();
     vkResetFences(dev, 1, &flight.fence);
-    flight.busy = false;
+    std::function<void()> cb;
+    {
+        std::scoped_lock lk(flight_publish_lock);
+        cb = PublishFlightLocked();
+        flight.busy = false, flight.timeline_val = 0;
+    }
+    if (cb) cb();
     DrainRetiredElements();
-    query_counts.assign(flight.queries, 0);  // what the next Submit writes into its query blocks
-    if (flight.queries)
-        vkGetQueryPoolResults(dev, query_pool, flight.slot * kQueries, flight.queries, flight.queries * 8, query_counts.data(), 8, VK_QUERY_RESULT_64_BIT);
+    // The mirror already holds these bytes: the same guest bytes offered again are not uploaded.
+    for (const auto& h : flight.rb_hashes) {
+        WrittenSlot(h.addr, h.size) = h.hash;
+        if (h.size != 0x1000 && h.addr >> 12 < kPieces)
+            if (u64& page = written[h.addr >> 12]) page += 2;
+        InvalidateBlocks(h.addr);
+    }
+    flight.rb_hashes.clear();
+    flight.query_blocks.clear();
     // The retired frame's exploded vertices and their loads {pc, address / 4, value, who wrote the address (1 this frame's
     // GPU, 2 the next frame's GPU, 4 this frame's mirror upload, 8 the next frame's), the bytes this frame's upload and
     // the next frame's put there}.
@@ -1447,18 +1514,6 @@ void Renderer::Impl::Retire() {
                                   std::move(loads)});
             std::memset(b, 0, kBoomRec);
         }
-    for (const VkBufferCopy& c : flight.back) {
-        const u8* p = flight.rb.ptr + c.dstOffset;
-        // The mirror already holds these bytes: the same guest bytes offered again are not uploaded.
-        for (u64 o = 0; o < c.size;) {
-            const u64 n = std::min<u64>(0x1000 - ((c.srcOffset + o) & 0xFFF), c.size - o);
-            WrittenSlot(c.srcOffset + o, n) = readback(c.srcOffset + o, p + o, n);
-            if (n != 0x1000 && (c.srcOffset + o) >> 12 < kPieces)
-                if (u64& page = written[(c.srcOffset + o) >> 12]) page += 2;
-            InvalidateBlocks(c.srcOffset + o);
-            o += n;
-        }
-    }
     flight.back.clear(), flight.back_ranges.clear();
     if (u64 q[6]; temp_qp && vkGetQueryPoolResults(dev, temp_qp, flight.slot * 6, 6, sizeof(q), q, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
         for (int k = 0; k < 4; ++k) stats.temp_ms[8 + k] = (q[k + 1 + (k > 0)] - q[k + (k > 0)]) * tick_ms;
@@ -1492,7 +1547,14 @@ bool Renderer::Retired() {
         const VkResult status = vkGetFenceStatus(d->dev, d->flight.fence);
         if (status == VK_ERROR_DEVICE_LOST) {
             d->TempLost("fence status", status);
-            d->flight.busy = false;
+            std::function<void()> cb;
+            {
+                std::scoped_lock lk(d->flight_publish_lock);
+                d->flight.busy = false, d->flight.timeline_val = 0, d->flight.published = true;
+                d->flight.query_blocks.clear();
+                cb = std::exchange(d->flight.on_retired, {});
+            }
+            if (cb) cb();
         } else if (status == VK_SUCCESS) {
             d->boom_up[d->slot].clear(), d->Retire();  // the next frame's uploads (BOOM's "next"): not staged yet
         }
@@ -1507,10 +1569,28 @@ void Renderer::SetFenceReady(std::function<void()> on_ready) {
 
 bool Renderer::HasTimelineWaiter() const { return d->timeline != VK_NULL_HANDLE; }
 
+void Renderer::DeferRetirement(std::function<void()> on_retired) {
+    if (!on_retired) return;
+    {
+        std::scoped_lock lk(d->flight_publish_lock);
+        if (d->flight.busy && !d->flight.published) {
+            if (d->flight.on_retired) {
+                auto prev = std::move(d->flight.on_retired);
+                d->flight.on_retired = [p = std::move(prev), n = std::move(on_retired)]() mutable { p(); n(); };
+            } else {
+                d->flight.on_retired = std::move(on_retired);
+            }
+            return;
+        }
+    }
+    on_retired();
+}
+
 void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::span<const std::pair<u64, u64>> deferred,
                       const std::function<void()>& staged) {
     Impl& r = *d;
     if (r.temp_lost.load(std::memory_order_relaxed)) {
+        r.Retire();
         if (staged) staged();
         return;
     }
@@ -1555,8 +1635,8 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         for (const auto& s : made) r.Note(s);
     }
     if (r.temp_qp) vkResetQueryPool(r.dev, r.temp_qp, r.slot * 6, 6);  // GPU timestamps: the pool exists only in a debug run
-    if (r.slot_rays[r.slot]) vkResetQueryPool(r.dev, r.query_pool, r.slot * Impl::kQueries, r.slot_rays[r.slot]);
-    if (r.slot_mesh[r.slot] > Impl::kRays) vkResetQueryPool(r.dev, r.query_pool, r.slot * Impl::kQueries + Impl::kRays, r.slot_mesh[r.slot] - Impl::kRays);
+    if (r.slot_rays[r.slot]) vkResetQueryPool(r.dev, r.query_pool[r.slot], 0, r.slot_rays[r.slot]);
+    if (r.slot_mesh[r.slot] > Impl::kRays) vkResetQueryPool(r.dev, r.query_pool[r.slot], Impl::kRays, r.slot_mesh[r.slot] - Impl::kRays);
     r.slot_rays[r.slot] = 0, r.slot_mesh[r.slot] = Impl::kRays, r.query_blocks.clear();
     r.mesh.clear(), r.mesh_copied = Impl::query_seq = Impl::kRays, Impl::query_next = Impl::query_on = ~0u, Impl::pred = 0;
     auto temp_ts = [&](VkCommandBuffer c, u32 k) { if (r.temp_qp) vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, r.temp_qp, r.slot * 6 + k); };
@@ -1934,7 +2014,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         const VkSubmitInfo xi{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &r.xfer_cmd, 1, &r.copied};
         std::scoped_lock lock(*r.xfer_lock);
         temp_call = "xfer submit", r.TempLost("xfer submit", vkQueueSubmit(r.xfer, 1, &xi, VK_NULL_HANDLE)), temp_call = nullptr;
-        if (r.temp_lost.load(std::memory_order_relaxed)) return;
+        if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
     }
     // This frame goes to the GPU before the wait for the frame before (the frame in flight, which records nothing more),
     // so the GPU goes on to it without a gap. The frame's fence: the readback's, which waits for the frame.
@@ -1973,10 +2053,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 temp_call = "bind sparse", r.TempLost("bind sparse", vkQueueBindSparse(r.queue, 1, &bsi, VK_NULL_HANDLE)), temp_call = nullptr;  // TEMP fault
             });
             r.pending_binds.clear();
-            if (r.temp_lost.load(std::memory_order_relaxed)) return;
+            if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
         }
         temp_call = "submit", r.TempLost("submit", vkQueueSubmit(r.queue, 1, &si, rb_async ? VK_NULL_HANDLE : r.fence)), temp_call = nullptr;
-        if (r.temp_lost.load(std::memory_order_relaxed)) return;
+        if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
     }
     if (rb_async) {
         const VkPipelineStageFlags rb_wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1986,7 +2066,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                               r.timeline ? 1u : 0u, &r.timeline};
         std::scoped_lock lock(r.rbq_lock);
         temp_call = "readback submit", r.TempLost("readback submit", vkQueueSubmit(r.rbq, 1, &ri, r.fence)), temp_call = nullptr;
-        if (r.temp_lost.load(std::memory_order_relaxed)) return;
+        if (r.temp_lost.load(std::memory_order_relaxed)) { r.Retire(); return; }
     }
     const auto temp_submitted = DiagNow();
     r.Retire();
@@ -2029,7 +2109,15 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     r.NoteFrameBuffers();
     r.slot_rays[r.slot] = (u32)r.query_blocks.size(), r.slot_mesh[r.slot] = mesh_used;
     r.SwapFrame();
-    r.flight.busy = true, r.flight.queries = (u32)r.query_blocks.size(), r.flight.frame = r.frame;
+    {
+        std::scoped_lock lk(r.flight_publish_lock);
+        r.flight.busy = true, r.flight.published = false, r.flight.replay = r.stats.replay;
+        r.flight.queries = (u32)r.query_blocks.size(), r.flight.frame = r.frame;
+        r.flight.query_submit = r.query_submit;
+        r.flight.timeline_val = (r.timeline && next_tv) ? next_tv : 0;
+        r.flight.query_blocks.swap(r.query_blocks);
+        r.flight.on_retired = {};
+    }
     r.stage_at = 0, r.stage_used = 0;  // the retired frame's staging chunks
     r.TrimFrameBuffers();
     GOW3_DIAG r.stats.record_ms = ms(t_begin, t_recorded), r.stats.gpu_ms = retire_ms;
@@ -2041,13 +2129,6 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         }
         r.retire_cv.notify_one();
     }
-    // This frame's query blocks get the last retired frame's counts, in order: the CPU reads them two frames later, past
-    // the label after this Submit (this frame's own counts arrive only with the next one, after that read may have run).
-    if (!r.stats.replay)
-        for (size_t k = 0; r.readback && k < std::min(r.query_blocks.size(), r.query_counts.size()); ++k) {
-            const u64 block[16]{0, r.query_counts[k]};  // 8 {begin, end} pairs: one count
-            r.readback(r.query_blocks[k], block, sizeof(block));
-        }
     if (!r.probes.empty() || !r.index_probes.empty()) r.CollectTraceProbes();
     GOW3_DIAG {
         std::scoped_lock lock(r.note_lock);

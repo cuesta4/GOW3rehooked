@@ -18,6 +18,9 @@ void Configure(unsigned anisotropy);
 void Start();
 // Command buffers as (address, dword count); processed asynchronously in submission order.
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
+// Current submitted frame ID and the latest GPU-retired fxGodRays occlusion count for slot_idx (0..63).
+u64 Submitted();
+bool GodRayCount(u32 slot_idx, u64 expected_submit, u32& out);
 // FlipArenas (frame_hooks.cpp), right before 011F0F00 resets arenas: waits until the renderer has
 // copied the memory of every submit the reset may reuse: all of them, or all but 1–2 while spare arenas rotate. The game
 // submits a frame during the next one and checks the GPU's progress only mid-frame (label F−2), after its first updates
