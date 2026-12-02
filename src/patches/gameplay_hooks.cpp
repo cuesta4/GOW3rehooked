@@ -132,6 +132,21 @@ __m128 PS4_SYSV_ABI ProbeMotionPhysics(uintptr_t actor, uintptr_t context) {
     return original_motion_physics(actor, context);
 }
 
+using ResampleCut = void(PS4_SYSV_ABI*)(uintptr_t, u32);
+ResampleCut original_resample_cut;
+// 0114F890 (only from 011538D0, with a cut channel) resamples a cutscene pose (camera, actors, shadow casters) whose
+// cut channel ctl+0xF0[ctl+0x12C] is fractional, i.e. inside the 30 Hz key span holding a camera cut: half a key
+// before or 1.5 keys after it. Its test is channel - floor(channel of the last evaluation) (ctl+0x128, set by
+// 01150C60), and the resample overwrites the channel. When another frame follows a resample past the cut in the same
+// span (above 60 FPS, or slowed animation), it sees 0.8 - 1 < 0, skips the resample and shows the interpolation
+// between the two shots (camera halfway, shadow missing). Keep this frame's own channel value.
+void PS4_SYSV_ABI ResampleCameraCut(uintptr_t controller, u32 mode) {
+    float* channel = *reinterpret_cast<float* const*>(controller + 0xf0) + *reinterpret_cast<const s32*>(controller + 0x12c);
+    const float value = *channel;
+    original_resample_cut(controller, mode);
+    *channel = value;
+}
+
 using PrepareActorMotion = void(PS4_SYSV_ABI*)(uintptr_t, u32, uintptr_t);
 using RebaseActor = void(PS4_SYSV_ABI*)(uintptr_t, const __m128*);
 PrepareActorMotion original_prepare_actor_motion;
@@ -392,6 +407,8 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
                                  0x53, 0x48, 0x83, 0xec, 0x38};
     original_entry_sensor = reinterpret_cast<EntrySensor>(PrepareTrampoline(0x11180, entry_sensor));
     original_charged_press = reinterpret_cast<ChargedPressFn>(PrepareTrampoline(0x12bce0, charged_press));
+    constexpr u8 resample_cut[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10};
+    original_resample_cut = reinterpret_cast<ResampleCut>(PrepareTrampoline(0x14f890, resample_cut));
     detours.insert(detours.end(), {
         {0x156d10, reinterpret_cast<const void*>(QueryLedgeSupport)},
         {0x597a0, reinterpret_cast<const void*>(HangContact)},
@@ -400,6 +417,7 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
         {0x970f0, reinterpret_cast<const void*>(ResolveBladeAirMotion)},
         {0x11180, reinterpret_cast<const void*>(EnterHadesRopeZone)},
         {0x12bce0, reinterpret_cast<const void*>(ChargedPressUpdate)},
+        {0x14f890, reinterpret_cast<const void*>(ResampleCameraCut)},
     });
     if (config.fps > 60) {
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,

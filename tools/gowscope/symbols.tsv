@@ -3,6 +3,7 @@
 0100ea50	TrackEntityZoneHit	Refreshes the entity zone slot and frame stamp after a point query. Slots at +0x50, sensor IDs at +0xB0, stamps at +0xC8.
 01011340	HandleEntityZoneExit	Event 4 invokes the level exit sensor. HDS600 ExitSensor1 leads to evtDieGrp-evtDie (#130).
 01013a80	SendScriptActorMessage	Evaluates the level script message ID and queues it. HDS600 evtDieGrp-evtDie sends 0x2730 (#130).
+0103e500	UpdateCameraStack	Camera director blend stack (DAT_0144BF68): weights, blend times
 01050160	SubtractActorHealth	Actor vtable+0x58. Clamps current HP (float +0x1CC) to [0, max HP (float +0x1D0)].
 0105f920	RebaseActor	vtable+0x28 rebase: copies the translation into actor+0xA0 and shifts +0x2E0/+0x150/+0xF0/+0x100 (#41)
 01073180	ActorController	actor's controller: actor+0x238 when actor+0x1C7 & 0x10
@@ -10,7 +11,11 @@
 010e7840	ApplyActorDamage	Damage in xmm0, target combat context in rdi. Reads actor from context+0x20 and calls its damage vfunc.
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
+01145720	SetHolderAnimTime	Sets every controller's layer time of an anim holder (holder+0x38 list)
+0114f890	ResampleCameraCut	Resamples a pose off a 30 Hz key span holding a camera cut (ctl+0xF0[ctl+0x12C] channel fractional): half a key before or 1.5 after; port keeps the frame's channel (#cut A-B-A)
+01150c60	EvaluateAnimController	Anim controller evaluation (ICE AnimateJoints); sets ctl+0x128 = floor(cut channel) from the last evaluation
 011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta (detoured by the port for #116)
+011538d0	UpdateCutResample	Per holder: if pose+0x42&4 and ctl+0x12C>=0 calls ResampleCameraCut
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
 01168f00	FxGodRaysUpdate	Updates active godrays light list, reads occlusion query counts from slot 1-DAT_013cd788 (DAT_0146a8e8), queues render
@@ -23,6 +28,7 @@
 011a52a0	GpuFrameDone	label [024B92F0] - n >= 0
 011c99b0	TextureHeapStreamerUpdate	Non-blocking check on label slot 0x16 (DAT_024f18a4), then defrags/streams texture heap and emits next slot 0x16 EOP
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
+011cc470	FinalizeCamera	Camera world matrix (cam+0x180, eye +0x1B0) from its scene node
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)
 011efe10	SetFrameRate	rate 013CDC80, int rate 02A77F30, dt 013CDCA0 = 1/rate and the 4 channels 013CDCB0 (detoured by the port)
