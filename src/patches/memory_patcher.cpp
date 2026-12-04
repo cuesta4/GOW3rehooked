@@ -190,6 +190,9 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
     // fxGodRays tests the sun's occlusion on an 11x11 depth grid this many pixels / 32 apart (FxGodRaysRender; 96: 1.6% of
     // a 1080p width). Above 1080p a thin occluder covered it whole and the rays flickered: 2% of a 16:9 width everywhere.
     value(0x356f70, 0x42c00000, std::bit_cast<u32>(0.02f / 0.3125f * 16.f / 9.f * float(resolution.height)));
+    // Screen grabs (FUN_01196b50) size their copy as trunc(size * size * rcpps(size)): 1919.9999 at 1920 wide, 1023.9999 at
+    // 1024 high. The uncopied last row went black under the Hera garden lens. Round to nearest instead.
+    for (const u64 rva : {0x196caf, 0x196d22}) patches.push_back({rva + 2, {0x2c}, {0x2d}});
     value(0x3cd918, 0x50000000, VideoArenaHighByte(config) << 24);
     if (config.msaa != 2) value(0x3cdcd0, 1, std::countr_zero(config.msaa));
     if (config.fps != 60) { // Keep swing normalization at the original 59.94 Hz for every other rate.
