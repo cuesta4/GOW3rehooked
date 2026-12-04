@@ -369,6 +369,13 @@ Renderer::~Renderer() {
     for (auto& [k, s] : d->shaders) d->DestroyShaderRef(s);
     for (auto& [k, s] : d->rect_gs) d->DestroyShaderRef(s);
     d->DestroyShaderRef(d->clear_rect_ref);
+    for (auto& [k, p] : d->distort.pipelines)
+        if (p) vkDestroyPipeline(d->dev, p, nullptr);
+    d->DestroyShaderRef(d->distort.vs);
+    d->DestroyShaderRef(d->distort.fs);
+    if (d->distort.smp) vkDestroySampler(d->dev, d->distort.smp, nullptr);
+    if (d->distort.field.img) d->FreeImage(d->distort.field);
+    if (d->distort.scene_copy.img) d->FreeImage(d->distort.scene_copy);
     for (auto& [k, p] : d->pipelines) {
         if (p.main) vkDestroyPipeline(d->dev, p.main, nullptr);
         if (p.square) vkDestroyPipeline(d->dev, p.square, nullptr);
@@ -434,6 +441,224 @@ void Renderer::SetAnisotropy(unsigned level) {
 void Renderer::SetMotionBlurFrameTime(float seconds) {
     d->motion_blur_rate = seconds >= 0.00001f && std::isfinite(seconds) ? std::max(1.f, 1.f / (59.94f * seconds)) : 1.f;
 }
+void Renderer::SetHalfResParticles(bool enable) { d->half_res_particles = enable; }
+
+bool Renderer::Impl::MatchPsHash(u64 ps_addr, const CpuRead& cpu, u64 expected) {
+    return ps_addr && RefreshProgMemo(Gcn::Stage::Pixel, ps_addr, cpu).hash == expected;
+}
+
+bool Renderer::Impl::EnsureDistortResources(u32 sw, u32 sh, VkFormat sfmt, u32 fw, u32 fh) {
+    if (distort.failed) return false;
+    if (!distort.vs.mod && !distort.vs.obj) {
+        std::string err;
+        const auto vsp = compiler.Spirv(R"(#version 460
+layout(location = 0) out vec2 uv;
+void main() {
+    vec2 p = vec2((gl_VertexIndex & 1) * 4 - 1, (gl_VertexIndex & 2) * 2 - 1);
+    gl_Position = vec4(p, 0.0, 1.0);
+    uv = p * 0.5 + 0.5;
+}
+)",
+                                         shaderc_vertex_shader, err);
+        const auto fsp = compiler.Spirv(R"(#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set = 0, binding = 0) uniform texture2D tex2d[];
+layout(set = 0, binding = 18) uniform sampler smp[];
+layout(push_constant) uniform PC { uint field_el; uint scene_el; uint smp_el; uint pad; } pc;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 out_color;
+void main() {
+    vec2 d = textureLod(sampler2D(tex2d[nonuniformEXT(pc.field_el)], smp[nonuniformEXT(pc.smp_el)]), uv, 0.0).xy;
+    if (!(abs(d.x) + abs(d.y) >= 1e-5)) discard;
+    out_color = textureLod(sampler2D(tex2d[nonuniformEXT(pc.scene_el)], smp[nonuniformEXT(pc.smp_el)]), uv + d, 0.0);
+}
+)",
+                                         shaderc_fragment_shader, err);
+        if (vsp.empty() || fsp.empty()) {
+            Report(std::format("distort apply shader compile failed: {}", err));
+            return distort.failed = true, false;
+        }
+        if (caps.path == ShaderPath::Objects) {
+            distort.vs = {0, Create(vsp, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT), VK_NULL_HANDLE, VK_NULL_HANDLE};
+            distort.fs = {0, Create(fsp, VK_SHADER_STAGE_FRAGMENT_BIT, 0), VK_NULL_HANDLE, VK_NULL_HANDLE};
+        } else {
+            distort.vs = {0, VK_NULL_HANDLE, CreateShaderModule(vsp), VK_NULL_HANDLE};
+            distort.fs = {0, VK_NULL_HANDLE, CreateShaderModule(fsp), VK_NULL_HANDLE};
+        }
+        if (!distort.vs || !distort.fs) {
+            DestroyShaderRef(distort.vs), DestroyShaderRef(distort.fs);
+            distort.vs = distort.fs = {};
+            return distort.failed = true, false;
+        }
+    }
+    if (!distort.smp) {
+        VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ci.magFilter = ci.minFilter = VK_FILTER_LINEAR;
+        ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (const VkResult e = vkCreateSampler(dev, &ci, nullptr, &distort.smp); e != VK_SUCCESS)
+            return Report(std::format("distort sampler creation failed: {}", int(e))), distort.failed = true, false;
+        std::scoped_lock lock(res_lock);
+        distort.smp_el = Bindless(kSamplerBinding, VK_NULL_HANDLE, distort.smp);
+        if (!distort.smp_el) return distort.failed = true, false;
+    }
+    if (!distort.field.img || distort.fw != fw || distort.fh != fh) {
+        EndRendering(false);
+        const Tex old = distort.field;
+        distort.field = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, fw, fh, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        if (!distort.field.img) {
+            distort.field = old;
+            return false;
+        }
+        ToGeneral(cmd, distort.field.img, VK_IMAGE_ASPECT_COLOR_BIT);
+        u32 el = 0;
+        {
+            std::scoped_lock lock(res_lock);
+            if (old.img) graves.own.push_back(old);
+            el = Bindless(0, distort.field.view, VK_NULL_HANDLE);
+        }
+        if (!el) return false;
+        distort.fw = fw, distort.fh = fh, distort.field_el = el;
+        distort.field_target.base = 0;
+        distort.field_target.w = fw, distort.field_target.h = fh;
+        distort.field_target.pitch = fw, distort.field_target.height = fh;
+        distort.field_target.samples = 1;
+        distort.field_target.fmt = VK_FORMAT_R16G16_SFLOAT;
+        distort.field_target.depth = false, distort.field_target.stencil = false;
+        distort.field_target.t = distort.field;
+    }
+    if (!distort.scene_copy.img || distort.sw != sw || distort.sh != sh || distort.sfmt != sfmt) {
+        EndRendering(false);
+        const Tex old = distort.scene_copy;
+        distort.scene_copy = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, sfmt, sw, sh, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        if (!distort.scene_copy.img) {
+            distort.scene_copy = old;
+            return false;
+        }
+        ToGeneral(cmd, distort.scene_copy.img, VK_IMAGE_ASPECT_COLOR_BIT);
+        u32 el = 0;
+        {
+            std::scoped_lock lock(res_lock);
+            if (old.img) graves.own.push_back(old);
+            el = Bindless(0, distort.scene_copy.view, VK_NULL_HANDLE);
+        }
+        if (!el) return false;
+        distort.sw = sw, distort.sh = sh, distort.sfmt = sfmt, distort.scene_el = el;
+    }
+    return true;
+}
+
+VkPipeline Renderer::Impl::GetDistortApplyPipeline(VkFormat fmt, u32 samples) {
+    const u64 key = (u64(fmt) << 8) | samples;
+    if (auto it = distort.pipelines.find(key); it != distort.pipelines.end()) return it->second;
+    FixedPipelineState s{};
+    s.color_count = 1;
+    s.color_formats[0] = fmt;
+    s.blend[0] = {0, 0xFu, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                  VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
+    s.samples = u8(std::max(1u, samples));
+    s.topology_class = 2;
+    s.flags = FixedPipelineState::kHasPs;
+    s.Canonicalize(caps);
+    const VkPipeline pl = CreateGraphicsPipelineRaw(distort.vs, distort.fs, {}, s, false, false);
+    if (pl) distort.pipelines.emplace(key, pl);
+    return pl;
+}
+
+void Renderer::Impl::FlushDistort() {
+    if (!distort_run.active) return;
+    const DistortRun run = std::exchange(distort_run, {});
+    if (!run.scene || !run.scene_view) return;
+    EndRendering(false);
+    if (caps.reset_cmd_after_depth && cmd_had_depth && !query_open) RotateCmdBuffer();
+    if (block_now) block_now->started = true;
+    if (!hz.fenced) Add(hz.in_r, run.scene->t.img);
+    Barrier(cmd, true);
+    if (run.scene->samples > 1) {
+        const VkImageResolve rs{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {run.scene->w, run.scene->h, 1}};
+        vkCmdResolveImage(cmd, run.scene->t.img, VK_IMAGE_LAYOUT_GENERAL, distort.scene_copy.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
+    } else {
+        const VkImageCopy cp{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {run.scene->w, run.scene->h, 1}};
+        vkCmdCopyImage(cmd, run.scene->t.img, VK_IMAGE_LAYOUT_GENERAL, distort.scene_copy.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    }
+    Barrier(cmd, true);
+
+    VkPipeline pl = VK_NULL_HANDLE;
+    if (caps.path != ShaderPath::Objects) {
+        pl = GetDistortApplyPipeline(run.scene_fmt, run.scene->samples);
+        if (!pl) return;
+    }
+
+    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ca.imageView = run.scene_view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {run.scene->w, run.scene->h}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    if (temp_label_begin) TempLabel(cmd, "distort_apply");
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+    const u32 pc[4]{distort.field_el, distort.scene_el, distort.smp_el, 0};
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), pc);
+    vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
+    if (caps.path == ShaderPath::Objects) {
+        SetPolygonMode(cmd, VK_POLYGON_MODE_FILL);
+        SetLogicOpEnable(cmd, VK_FALSE);
+        SetVertexInput(cmd, 0, nullptr, 0, nullptr);
+        const VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                             VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+        const VkShaderEXT bound[]{distort.vs.obj, VK_NULL_HANDLE, distort.fs.obj, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        BindShaders(cmd, 5, stages, bound);
+        if (SetSamples) SetSamples(cmd, VkSampleCountFlagBits(run.scene->samples));
+        if (SetSampleMask) {
+            const VkSampleMask sm = ~0u;
+            SetSampleMask(cmd, VkSampleCountFlagBits(run.scene->samples), &sm);
+        }
+        if (SetAlphaToCoverage) SetAlphaToCoverage(cmd, VK_FALSE);
+        if (SetDepthClamp) SetDepthClamp(cmd, VK_FALSE);
+        if (SetBlendEnable) {
+            const VkBool32 b = VK_FALSE;
+            SetBlendEnable(cmd, 0, 1, &b);
+        }
+        if (SetBlendEquation) {
+            const VkColorBlendEquationEXT eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                                             VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
+            SetBlendEquation(cmd, 0, 1, &eq);
+        }
+        if (SetWriteMask) {
+            const VkColorComponentFlags m = 0xFu;
+            SetWriteMask(cmd, 0, 1, &m);
+        }
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
+    }
+    if (SetNegativeOneToOne) SetNegativeOneToOne(cmd, VK_FALSE);
+    const VkViewport vp{0.f, 0.f, float(run.scene->w), float(run.scene->h), 0.f, 1.f};
+    const VkRect2D sc{{0, 0}, {run.scene->w, run.scene->h}};
+    vkCmdSetViewportWithCount(cmd, 1, &vp);
+    vkCmdSetScissorWithCount(cmd, 1, &sc);
+    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vkCmdSetDepthBiasEnable(cmd, VK_FALSE);
+    vkCmdSetPrimitiveTopology(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
+    vkCmdSetDepthTestEnable(cmd, VK_FALSE);
+    vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
+    vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetStencilTestEnable(cmd, VK_FALSE);
+    if (caps.path == ShaderPath::Objects || caps.depth_bounds) vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    if (temp_label_begin) TempLabelEnd(cmd);
+    Add(hz.w, run.scene->t.img);
+    dyn = {};
+}
 const std::vector<const std::uint32_t*>* Renderer::Effects() const { return d->effects_whole ? &d->effects : nullptr; }
 Stats& Renderer::GetStats() {
     GOW3_DIAG {
@@ -459,6 +684,7 @@ Stats& Renderer::GetStats() {
 // One end of an occlusion query the CPU reads, outside any rendering pass (both ends then sit in one command buffer and
 // no pass instance); Submit hands the counts on.
 void Renderer::Impl::Query(u64 a) {
+    FlushDistort();
     FlushStores();
     EndRendering(false);
     if (!(a & 8) && !query_open && query_blocks.size() < kRays) {
@@ -629,6 +855,40 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     bool full_depth_clear = false;
     bool color_clear_pending = false;
     VkClearColorValue clear_color{};
+    const bool distort_half =
+        half_res_particles && !in_worker && !stats.trace && !boom_on && mode == 1 && !db_clear && !z_write && !stencil_eff && !blend_mode &&
+        color_count == 1 && color[0] && std::none_of(color + 1, color + 8, [](const Target* t) { return t != nullptr; }) && !(ctx[0x2DC] & 1) &&
+        query_next == ~0u && query_on == ~0u && !query_open && frame_half_depth && frame_half_depth->samples == 1 &&
+        (color[0]->w + 1) / 2 == frame_half_depth->w && (color[0]->h + 1) / 2 == frame_half_depth->h &&
+        MatchPsHash(ps_addr, cpu, Gcn::ParticleDistortionCodeHash()) &&
+        EnsureDistortResources(color[0]->w, color[0]->h, color[0]->fmt, frame_half_depth->w, frame_half_depth->h);
+    if (!distort_half || (distort_run.active && distort_run.scene != color[0])) FlushDistort();
+    if (distort_half) {
+        const Target* orig_scene = color[0];
+        const VkImageView orig_scene_view = color_view[0];
+        const VkFormat orig_scene_fmt = ColorFormat(info0);
+        color[0] = &distort.field_target;
+        color_view[0] = distort.field.view;
+        samples = 1;
+        rw = distort.fw;
+        rh = distort.fh;
+        if (depth) depth = frame_half_depth;
+        if (!distort_run.active) {
+            distort_run = {true, orig_scene, orig_scene_view, orig_scene_fmt};
+            color_clear_pending = true;
+            clear_color = {};
+        }
+    }
+    u32 blend_full_el = 0, blend_half_el = 0;
+    u8 particle_mode = distort_half ? 3 : 0;
+    if (!distort_half && !blend_mode && half_res_particles && mode == 1 && !z_write && frame_full_depth && frame_half_depth &&
+        frame_half_depth->samples == 1 && color[0] && frame_full_depth->w == color[0]->w && frame_full_depth->h == color[0]->h &&
+        (frame_full_depth->w + 1) / 2 == frame_half_depth->w && (frame_full_depth->h + 1) / 2 == frame_half_depth->h &&
+        MatchPsHash(ps_addr, cpu, Gcn::ParticleBlendCodeHash())) {
+        blend_full_el = TargetDepthElement(*frame_full_depth);
+        blend_half_el = TargetDepthElement(*frame_half_depth);
+        if (blend_full_el && blend_half_el) particle_mode = frame_full_depth->samples > 1 ? 2 : 1;
+    }
     auto depth_attachments = [&](const Target* z, VkImageAspectFlags clear) {
         std::array<VkRenderingAttachmentInfo, 2> a{};
         for (u32 k = 0; k < a.size(); ++k) {
@@ -725,7 +985,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const bool gl_clip = !(clip >> 19 & 1);
     const float xs = vte & 1 ? F(ctx[0x10F]) : 1.0f, xo = vte & 2 ? F(ctx[0x110]) : 0.0f, ys = vte & 4 ? F(ctx[0x111]) : 1.0f,
                 yo = vte & 8 ? F(ctx[0x112]) : 0.0f, zs = vte & 16 ? F(ctx[0x113]) : 1.0f, zo = vte & 32 ? F(ctx[0x114]) : 0.0f;
-    const VkViewport vp{xo - xs, yo - ys, 2 * xs, 2 * ys, std::clamp(gl_clip ? zo - zs : zo, 0.0f, 1.0f), std::clamp(zo + zs, 0.0f, 1.0f)};
+    VkViewport vp{xo - xs, yo - ys, 2 * xs, 2 * ys, std::clamp(gl_clip ? zo - zs : zo, 0.0f, 1.0f), std::clamp(zo + zs, 0.0f, 1.0f)};
     if (vp.width <= 0 || vp.height == 0) return Count(stats.skipped), Note("degenerate viewport skipped");
     auto tl = [&](u32 r) { return std::pair<int, int>((int)(r & 0x7FFF), (int)(r >> 16 & 0x7FFF)); };
     auto [x0, y0] = tl(ctx[0x00C]);
@@ -736,7 +996,15 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         x0 = std::max(x0, a), y0 = std::max(y0, bb), x1 = std::min(x1, c), y1 = std::min(y1, d);
     }
     x1 = std::min<int>(x1, rw), y1 = std::min<int>(y1, rh);
-    const VkRect2D sc{{x0, y0}, {(u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)}};
+    VkRect2D sc{{x0, y0}, {(u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)}};
+    if (distort_half) {
+        vp.x *= 0.5f, vp.y *= 0.5f, vp.width *= 0.5f, vp.height *= 0.5f;
+        const int sx0 = std::clamp(sc.offset.x / 2, 0, int(rw));
+        const int sy0 = std::clamp(sc.offset.y / 2, 0, int(rh));
+        const int sx1 = std::clamp((sc.offset.x + int(sc.extent.width) + 1) / 2, sx0, int(rw));
+        const int sy1 = std::clamp((sc.offset.y + int(sc.extent.height) + 1) / 2, sy0, int(rh));
+        sc = {{sx0, sy0}, {u32(sx1 - sx0), u32(sy1 - sy0)}};
+    }
     full_depth_clear = clear_z && sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width >= clear_z->w && sc.extent.height >= clear_z->h;
 
     if (db_clear) {
@@ -803,7 +1071,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     ps_const_patches.clear();
     const_patches = &ps_const_patches;
     ShaderRef ps = ps_addr && (mode == 1 || ctx[0x203] & 0x41)
-                       ? Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, blend_mode)
+                       ? Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, blend_mode, false, particle_mode)
                        : ShaderRef{};
     const_patches = nullptr;
     if (ps) collect_stored();
@@ -813,7 +1081,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         draw_stored.resize(vs_stored);
         ps_const_patches.clear();
         const_patches = &ps_const_patches;
-        ps = Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table);
+        ps = Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, 0, false, particle_mode);
         const_patches = nullptr;
         if (ps) collect_stored();
     }
@@ -821,6 +1089,12 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         ps_table.push_back(blend_element);
         draw_rts.push_back({color[0]->t.img, true});
         color_view[0] = VK_NULL_HANDLE;  // written by the PS through its storage view, not as an attachment
+    }
+    if (particle_mode == 1 || particle_mode == 2) {
+        ps_table.push_back(blend_full_el);
+        ps_table.push_back(blend_half_el);
+        draw_rts.push_back({frame_full_depth->t.img, false});
+        draw_rts.push_back({frame_half_depth->t.img, false});
     }
     const ShaderRef gs = rect && !rect_vs ? RectGs(vs_mask) : ShaderRef{};
     // No PS program: the draw only touches depth/stencil (color writes masked below).
@@ -856,7 +1130,17 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         return;
     }
     BlendState& bs = blend_memo;
-    if (color_count) {
+    if (distort_half) {
+        bs.blend[0] = VK_TRUE;
+        bs.mask[0] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+        bs.eq[0] = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                    VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+        bs.square = false;
+        bs.square_color_mask = 0;
+        bs.square_alpha_mask = 0;
+        bs.unsupported = 0;
+        bs.key[0] = ~0u;
+    } else if (color_count) {
         u32 key[18]{bool(ps) | color_count << 9, target_mask};
         for (u32 k = 0; k < color_count; ++k) key[0] |= u32(color[k] != nullptr) << (k + 1), key[2 + k] = ctx[0x1E0 + k], key[10 + k] = ctx[0x31C + k * 15];
         if (std::memcmp(bs.key, key, sizeof(key))) {
@@ -889,7 +1173,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (caps.path != ShaderPath::Objects) {
         raw_state.color_count = u8(color_count);
         for (u32 k = 0; k < color_count; ++k) {
-            raw_state.color_formats[k] = color_view[k] ? ColorFormat(ctx[0x318 + k * 15 + 4]) : VK_FORMAT_UNDEFINED;
+            raw_state.color_formats[k] = (k == 0 && distort_half)
+                                             ? VK_FORMAT_R16G16_SFLOAT
+                                             : (color_view[k] ? ColorFormat(ctx[0x318 + k * 15 + 4]) : VK_FORMAT_UNDEFINED);
             raw_state.blend[k] = {u8(bs.blend[k] ? 1 : 0), u8(bs.mask[k]),
                                   u8(bs.eq[k].srcColorBlendFactor), u8(bs.eq[k].dstColorBlendFactor), u8(bs.eq[k].colorBlendOp),
                                   u8(bs.eq[k].srcAlphaBlendFactor), u8(bs.eq[k].dstAlphaBlendFactor), u8(bs.eq[k].alphaBlendOp)};
@@ -1255,6 +1541,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
 // DISPATCH_DIRECT: the CS program with COMPUTE_USER_DATA, outside any rendering; consecutive independent dispatches share
 // one write-back barrier pair.
 void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
+    FlushDistort();
     const u64 addr = (u64)(sh[0x20C] | (u64)sh[0x20D] << 32) << 8;
     if (stats.trace)
         stats.trace_lines.push_back(std::format("dispatch {} {} {} threads {} {} {} cs {:x} pm4 {:x}", b[0], b[1], b[2], sh[0x207], sh[0x208], sh[0x209],
@@ -1623,6 +1910,9 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     r.mb_seen_blur = false;
     r.skipped_draws.clear();
     r.orb_hash_cache.clear();
+    r.frame_half_depth = nullptr;
+    r.frame_full_depth = nullptr;
+    r.distort_run = {};
     // The deferred spans out to whole pages (the game's arenas are 128-byte aligned), merged where they meet, as far as the
     // recording threads' bitmaps reach (any other span is staged whole after recording).
     std::vector<std::pair<u64, u64>> spans;
@@ -1749,6 +2039,61 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     std::chrono::steady_clock::time_point temp_walked{}, temp_recorded{};
     const auto saved_regs = r.stats.replay ? std::make_unique<Impl::Regs>() : nullptr;
     if (saved_regs) Impl::SaveRegs(*saved_regs);
+    struct DepthCand {
+        u64 base;
+        u32 pitch, ph;
+        VkFormat fmt;
+        bool stencil;
+        u32 extent, sc_br, samples, tile;
+    };
+    std::array<DepthCand, 8> depth_cands{};
+    u32 depth_cand_n = 0;
+    auto track_depths = [&] {
+        if (!r.half_res_particles || !(r.ctx[0x010] & 3) || !(r.ctx[0x200] & 6)) return;
+        const u64 ps_a = (u64)(r.sh[0x08] | (u64)r.sh[0x09] << 32) << 8;
+        if (!ps_a) return;
+        const u32 z_fmt = r.ctx[0x010] & 3, size = r.ctx[0x016], s_fmt = r.ctx[0x011] & 1;
+        const u32 w = ((size & 0x7FF) + 1) * 8, h = ((size >> 11 & 0x7FF) + 1) * 8;
+        const VkFormat fmt = z_fmt == 1 ? VK_FORMAT_D16_UNORM : s_fmt ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
+        const u32 samples = 1u << (r.ctx[0x010] >> 2 & 3), tile = r.ctx[0x010] >> 20 & 7;
+        const u64 base = (u64)r.ctx[0x014] << 8;
+        if (r.MatchPsHash(ps_a, cpu, Gcn::AaDownsampleDepthCodeHash())) {
+            r.frame_half_depth = r.GetTarget(base, w, h, fmt, true, s_fmt, r.db_extent, samples, tile);
+            if (!r.frame_half_depth) return;
+            const u32 hw = r.frame_half_depth->w, hh = r.frame_half_depth->h;
+            for (u32 k = depth_cand_n; k > 0; --k) {
+                const auto& c = depth_cands[k - 1];
+                const u32 saved_d = r.ctx[0x00D];
+                r.ctx[0x00D] = c.sc_br;
+                const Impl::Target* cand = r.GetTarget(c.base, c.pitch, c.ph, c.fmt, true, c.stencil, c.extent, c.samples, c.tile);
+                r.ctx[0x00D] = saved_d;
+                if (cand && cand->depth && (cand->w + 1) / 2 == hw && (cand->h + 1) / 2 == hh) {
+                    r.frame_full_depth = cand;
+                    break;
+                }
+            }
+            return;
+        }
+        if (!r.frame_half_depth && w >= 1280 && h >= 720) {
+            for (u32 k = 0; k < depth_cand_n; ++k) {
+                if (depth_cands[k].base == base && depth_cands[k].pitch == w && depth_cands[k].ph == h && depth_cands[k].samples == samples) {
+                    if (k + 1 != depth_cand_n) {
+                        const DepthCand tmp = depth_cands[k];
+                        std::memmove(&depth_cands[k], &depth_cands[k + 1], (depth_cand_n - 1 - k) * sizeof(DepthCand));
+                        depth_cands[depth_cand_n - 1] = tmp;
+                    }
+                    depth_cands[depth_cand_n - 1].sc_br = r.ctx[0x00D];
+                    depth_cands[depth_cand_n - 1].extent = r.db_extent;
+                    return;
+                }
+            }
+            if (depth_cand_n == depth_cands.size()) {
+                std::memmove(&depth_cands[0], &depth_cands[1], (depth_cands.size() - 1) * sizeof(DepthCand));
+                --depth_cand_n;
+            }
+            depth_cands[depth_cand_n++] = {base, w, h, fmt, s_fmt != 0, r.db_extent, r.ctx[0x00D], samples, tile};
+        }
+    };
     if (r.threads.empty() || r.stats.trace || r.prof) {  // serial: everything in the primary (or secondary CBs when rotating after depth)
         if (r.caps.reset_cmd_after_depth) r.cmd = r.Secondary(0), Impl::split_block = nullptr, Impl::split_rec = 0;
         else vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
@@ -1762,6 +2107,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                     r.Count(r.stats.skipped);
                     break;
                 }
+                track_depths();
                 if (const auto c = r.CopyRange(); c.second) r.CopyQueries(c);
                 r.RegisterStencil();
                 r.walk_seg = si, r.walk_pos = i, r.Draw(op, b, cpu);
@@ -1791,7 +2137,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             }
         });
         if (r.query_open) r.Query(8);
-        r.FlushStores(), r.EndRendering();
+        r.FlushDistort(), r.FlushStores(), r.EndRendering();
         if (r.caps.reset_cmd_after_depth) {
             vkEndCommandBuffer(r.cmd);
             vkCmdExecuteCommands(r.primary, 1, &r.cmd);
@@ -1812,7 +2158,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         size_t ci = 0;
         double cost = 0;
         auto end_serial = [&] {
-            r.FlushStores(), r.EndRendering(false), Impl::SaveHazards(r.blocks.back()), r.TempLabelEnd(r.cmd), vkEndCommandBuffer(r.cmd);
+            r.FlushDistort(), r.FlushStores(), r.EndRendering(false), Impl::SaveHazards(r.blocks.back()), r.TempLabelEnd(r.cmd), vkEndCommandBuffer(r.cmd);
             r.blocks.back().cb = r.cmd, Impl::split_block = nullptr;
         };
         auto open = [&](Impl::Pos at, bool serial) {
@@ -1842,6 +2188,11 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             const u64 ps_a = (u64)(r.sh[0x08] | (u64)r.sh[0x09] << 32) << 8;
             return r.storage_draw_progs.contains(ps_a ^ (vs_a * 0x9E3779B97F4A7C15ull));
         };
+        auto distort_draw = [&] {
+            if (!r.half_res_particles) return false;
+            const u64 ps_a = (u64)(r.sh[0x08] | (u64)r.sh[0x09] << 32) << 8;
+            return r.MatchPsHash(ps_a, cpu, Gcn::ParticleDistortionCodeHash());
+        };
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
             if (Impl::Effect(op)) return r.Collect(op, b);
             const bool draw = op == 0x27 || op == 0x2D || op == 0x35;
@@ -1850,12 +2201,15 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 r.Count(r.stats.skipped);
                 return;
             }
-            if (draw) r.RegisterStencil();
+            if (draw) {
+                track_depths();
+                r.RegisterStencil();
+            }
             const u64 query = op == 0x46 ? r.QueryBlock(b) : 0;
             if (op == 0x46 && r.MeshDump(b)) return r.MeshQuery(b, !r.blocks.empty() && r.blocks.back().serial);
             if (!draw && op != 0x15 && !query) return;
             const auto copy = draw ? r.CopyRange() : std::pair<u32, u32>{};  // a predicated draw's queries, before it
-            if (op == 0x15 || query || r.query_open || linear() || storage_draw()) {
+            if (op == 0x15 || query || r.query_open || linear() || storage_draw() || (draw && distort_draw())) {
                 if (r.blocks.empty() || !r.blocks.back().serial) open({si, i}, true);
                 if (copy.second) r.CopyQueries(copy);
                 r.walk_seg = si, r.walk_pos = i;

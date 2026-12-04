@@ -135,6 +135,7 @@ struct Renderer::Impl {
     float anisotropy = 0;
     float motion_blur_rate = 1;
     bool blend_interlock = false;
+    bool half_res_particles = true;
     DynamicCaps caps{};
     bool skip_motion_blur = false;
     bool skip_dof_spartan = false;
@@ -143,6 +144,7 @@ struct Renderer::Impl {
     std::unordered_map<u64, u64> orb_hash_cache;
     static u64 OrbShaderHash(u64 prog, const CpuRead& cpu);
     bool ShouldSkipMotionBlur(const CpuRead& cpu);
+    bool MatchPsHash(u64 ps_addr, const CpuRead& cpu, u64 expected);
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     u32 family = 0;
@@ -524,6 +526,29 @@ struct Renderer::Impl {
     void RegisterStencil();
     VkImageView TargetAttachment(const Target& t, VkFormat fmt);
     u32 TargetBlendElement(const Target& t);
+    u32 TargetDepthElement(const Target& t);
+    const Target* frame_half_depth = nullptr;
+    const Target* frame_full_depth = nullptr;
+    struct DistortRes {
+        Tex field{}, scene_copy{};
+        Target field_target{};
+        u32 fw = 0, fh = 0, sw = 0, sh = 0;
+        VkFormat sfmt = VK_FORMAT_UNDEFINED;
+        u32 field_el = 0, scene_el = 0, smp_el = 0;
+        VkSampler smp = VK_NULL_HANDLE;
+        ShaderRef vs{}, fs{};
+        std::unordered_map<u64, VkPipeline> pipelines;
+        bool failed = false;
+    } distort;
+    struct DistortRun {
+        bool active = false;
+        const Target* scene = nullptr;
+        VkImageView scene_view = VK_NULL_HANDLE;
+        VkFormat scene_fmt = VK_FORMAT_UNDEFINED;
+    } distort_run;
+    bool EnsureDistortResources(u32 sw, u32 sh, VkFormat sfmt, u32 fw, u32 fh);
+    VkPipeline GetDistortApplyPipeline(VkFormat fmt, u32 samples);
+    void FlushDistort();
     u32 TargetView(Target& rt, u64 key, u32 binding, VkImage img, VkImageViewType vtype, VkFormat fmt, VkImageAspectFlags aspect,
                    VkComponentMapping map, VkImageUsageFlags usage, const char* fail_note = nullptr);
     u32 TargetTexture(Target& rt, const u32* t, int kind, u32 binding, u64& sub);
@@ -905,7 +930,7 @@ struct Renderer::Impl {
     static inline thread_local u32 inputs[kInputs];                  // Shader's: what makes its variant and slot elements
     static inline thread_local std::vector<MemoTex> slot_used;       // Shader's: each slot's, for Recent
     ShaderRef Shader(Gcn::Stage stage, u64 prog, const u32* user, const CpuRead& cpu, u32 rsrc1, u32 rsrc2, u64& out_mask,
-                     bool rect, std::vector<u32>& table, u32 blend = 0, bool identified = false);
+                     bool rect, std::vector<u32>& table, u32 blend = 0, bool identified = false, u8 particle_mode = 0);
     static const u32* Locate(const Gcn::Path& path, u32 n, const u32* user, const CpuRead& cpu) {
         const u32* w = path.reg + (path.depth ? 2 : n) <= 16 ? user + path.reg : nullptr;
         for (u32 d = 0; d < path.depth && w; ++d)

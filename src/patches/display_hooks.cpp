@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
+#include "orbis/core/memory.h"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <mutex>
+#include <stdexcept>
 #include <xxhash.h>
 
 namespace Gow3 {
@@ -293,6 +295,20 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
         patch(at, name, 0x9c, x, std::bit_cast<float>(x) + hud_edge_offset);
 }
 
+using ParticleNodeInitFn = void(PS4_SYSV_ABI*)(u8*, const u8*, void*, u32);
+ParticleNodeInitFn original_particle_node_init;
+void PS4_SYSV_ABI OnParticleNodeInit(u8* node, const u8* emitter, void* p3, u32 p4) {
+    original_particle_node_init(node, emitter, p3, p4);
+    const auto* desc = *reinterpret_cast<const u8* const*>(emitter + 0x40);
+    if (!desc) return;
+    if ((*reinterpret_cast<const u64*>(desc + 0x90) & 0x3c0000000000000ull) < 0x100000000000001ull) {
+        const bool is_distortion = *reinterpret_cast<const s32*>(desc + 0xc8) == 6;
+        *reinterpret_cast<u32*>(node + 0x70) = is_distortion ? 0xb : 0xd;
+        *reinterpret_cast<u32*>(node + 0x80) = is_distortion ? 0xc : 0xe;
+        *reinterpret_cast<u32*>(node + 0x48) = is_distortion ? 6 : 8;
+    }
+}
+
 namespace Hooks {
 void AddDisplayHooks(Detours& detours, const Config& config) {
     const auto& resolution = Resolutions[config.resolution];
@@ -303,6 +319,9 @@ void AddDisplayHooks(Detours& detours, const Config& config) {
     constexpr u8 sample_color[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
     original_sample_color = reinterpret_cast<SampleColorFn>(PrepareTrampoline(0x2c1c80, sample_color));
     detours.emplace_back(0x2c1c80, reinterpret_cast<const void*>(SampleLightColor));
+    constexpr u8 particle_node_init[]{0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x48, 0x89, 0x47, 0x1c};
+    original_particle_node_init = reinterpret_cast<ParticleNodeInitFn>(PrepareTrampoline(0x196f10, particle_node_init));
+    detours.emplace_back(0x196f10, reinterpret_cast<const void*>(OnParticleNodeInit));
     if (config.cinematics_4k) {
         constexpr u8 path[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xf6,
                             0x48, 0x89, 0xfb, 0x31, 0xc0};
@@ -311,7 +330,7 @@ void AddDisplayHooks(Detours& detours, const Config& config) {
     }
 }
 
-void AddDisplayPatches(std::vector<MemoryPatch>& patches) {
+void AddDisplayPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, const Config& config) {
     // 01166003, the LUT refill's `lea rdi, [0146A5C0]; mov esi, 32; call 012C61F0`: `mov rdi, rbx (the effect);
     // mov rax, FillColorLattice; call rax`. Only callee-saved registers are live past it.
     std::vector<u8> lattice{0x48, 0x89, 0xdf, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0, 0x66, 0x90};
@@ -319,6 +338,91 @@ void AddDisplayPatches(std::vector<MemoryPatch>& patches) {
     std::memcpy(lattice.data() + 5, &lattice_target, sizeof(lattice_target));
     patches.push_back({0x166003, {0x48, 0x8d, 0x3d, 0xb6, 0x45, 0x30, 0x00, 0xbe, 0x20, 0x00, 0x00, 0x00, 0xe8, 0xdc, 0x01, 0x16, 0x00},
                        std::move(lattice)});
+
+    (void)config;
+    void* page{};
+    if (eboot.memory->MapMemory(&page, guest_base, 0x4000, Core::MemoryProt::CpuReadWrite, Core::MemoryMapFlags::NoFlags,
+                                Core::VMAType::System, "gow3 particle patches"))
+        throw std::runtime_error("Map particle patch stubs");
+    auto* const base = static_cast<u8*>(page);
+    size_t at = 0;
+    auto push = [&](std::span<const u8> b) {
+        std::memcpy(base + at, b.data(), b.size());
+        at += b.size();
+    };
+    auto push_u32 = [&](u32 v) {
+        std::memcpy(base + at, &v, sizeof(v));
+        at += sizeof(v);
+    };
+    auto push_u64 = [&](u64 v) {
+        std::memcpy(base + at, &v, sizeof(v));
+        at += sizeof(v);
+    };
+    auto rel32 = [](uintptr_t end, uintptr_t target) {
+        const auto d = s64(target) - s64(end);
+        if (!std::in_range<s32>(d)) throw std::runtime_error("Particle patch stub out of rel32 range");
+        return s32(d);
+    };
+    auto push_jmp = [&](u64 target_rva) {
+        const s32 rel = rel32(reinterpret_cast<uintptr_t>(base + at + 5), guest_base + target_rva);
+        base[at++] = 0xe9;
+        push_u32(u32(rel));
+    };
+    auto patch_jmp = [&](u64 rva, std::vector<u8> orig, uintptr_t stub) {
+        std::vector<u8> rep(orig.size(), 0x90);
+        const s32 rel = rel32(guest_base + rva + 5, stub);
+        rep[0] = 0xe9;
+        std::memcpy(rep.data() + 1, &rel, sizeof(rel));
+        patches.push_back({rva, std::move(orig), std::move(rep)});
+    };
+
+    const u64 dat_01476300 = guest_base + 0x476300;
+    // Stub 1 (0x197246): keep distortion (`r12d == 6`) on full-res 0xb/0xc sorted cleanly right after ParticleBlenderPass (0x18fc...).
+    const uintptr_t stub1 = reinterpret_cast<uintptr_t>(base + at);
+    push(std::initializer_list<u8>{0x41, 0x83, 0xfc, 0x06});  // cmp r12d, 6
+    base[at++] = 0x75;
+    const size_t jne_disp = at++;
+    push(std::initializer_list<u8>{
+        0x41, 0xc7, 0x47, 0x70, 0x0b, 0x00, 0x00, 0x00,              // mov dword ptr [r15 + 0x70], 0xb
+        0x41, 0xc7, 0x87, 0x80, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00,  // mov dword ptr [r15 + 0x80], 0xc
+        0x41, 0xc7, 0x47, 0x48, 0x06, 0x00, 0x00, 0x00,              // mov dword ptr [r15 + 0x48], 6
+        0x49, 0xbd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,  // movabs r13, 0x0000ffffffffffff
+        0x49, 0x21, 0xc5,                                            // and r13, rax
+        0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x18,  // movabs rdx, 0x18fc000000000000
+        0x49, 0x09, 0xd5,                                            // or r13, rdx
+    });
+    push_jmp(0x197391);
+    base[jne_disp] = u8(at - (jne_disp + 1));
+    push(std::initializer_list<u8>{0x48, 0xba});
+    push_u64(dat_01476300);  // movabs rdx, &DAT_01476300
+    push(std::initializer_list<u8>{
+        0xb9, 0x0b, 0x00, 0x00, 0x00,  // mov ecx, 0xb
+        0x41, 0x83, 0xfc, 0x07,        // cmp r12d, 7
+        0x0f, 0x45, 0x0a,              // cmovne ecx, dword ptr [rdx]
+    });
+    push_jmp(0x197259);
+    patch_jmp(0x197246,
+              {0x48, 0x8d, 0x15, 0xb3, 0xf0, 0x2d, 0x00, 0xb9, 0x0b, 0x00, 0x00, 0x00, 0x41, 0x83, 0xfc, 0x07, 0x0f, 0x45, 0x0a},
+              stub1);
+
+    // Stub 2 (0x197718): keep `iVar27 = 0` when `[rdx + 0xc8] == 6` so distortion draw shader constants stay at full-res scale.
+    const uintptr_t stub2 = reinterpret_cast<uintptr_t>(base + at);
+    push(std::initializer_list<u8>{
+        0x31, 0xc9,                          // xor ecx, ecx
+        0x83, 0xba, 0xc8, 0x00, 0x00, 0x00, 0x06,  // cmp dword ptr [rdx + 0xc8], 6
+        0x74, 0x0c,                          // je +12 (skip movabs rax + mov ecx, [rax])
+        0x48, 0xb8,                          // movabs rax, &DAT_01476300
+    });
+    push_u64(dat_01476300);
+    push(std::initializer_list<u8>{0x8b, 0x08});  // mov ecx, dword ptr [rax]
+    push_jmp(0x197721);
+    patch_jmp(0x197718, {0x48, 0x8d, 0x05, 0xe1, 0xeb, 0x2d, 0x00, 0x8b, 0x08}, stub2);
+
+    // NOP CS scene grab call (`call FUN_01196b50`) at 0x19850c: Option A resolves 0xb on GPU right before applying distortion.
+    patches.push_back({0x19850c, {0xe8, 0x3f, 0xe6, 0xff, 0xff}, {0x90, 0x90, 0x90, 0x90, 0x90}});
+
+    if (eboot.memory->Protect(reinterpret_cast<uintptr_t>(page), 0x4000, Core::MemoryProt::CpuRead | Core::MemoryProt::CpuExec))
+        throw std::runtime_error("Protect particle patch stubs");
 }
 } // namespace Hooks
 } // namespace Gow3

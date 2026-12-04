@@ -86,7 +86,7 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
         patches.push_back({rva, {Guest<const u8*>(rva), Guest<const u8*>(rva) + jump.size()}, std::move(jump)});
     }
     AddFramePatches(eboot, patches, config);
-    AddDisplayPatches(patches);
+    AddDisplayPatches(eboot, patches, config);
     MemoryPatcher(eboot).Apply(patches, "hooks");
     Log("Job queue patched: spin loops at 011A5910, 011A59D0, 011A5D70 and 011A5E30 pause and yield; 011A5DF6 unlocks before "
         "signaling; 01166003 keeps unchanged color correction LUT halves");

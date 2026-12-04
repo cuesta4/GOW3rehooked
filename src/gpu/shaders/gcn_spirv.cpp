@@ -39,6 +39,7 @@ struct Gen : Ops {
     const bool particle_distortion = ps && code_hash == ParticleDistortionCodeHash();
     const bool particle_soft1 = ps && code_hash == ParticleSoft1CodeHash();
     const bool particle_diffuse1 = ps && code_hash == ParticleDiffuse1CodeHash();
+    const bool particle_blend = ps && code_hash == ParticleBlendCodeHash();
     bool distort_skip_srgb = false;
 
 
@@ -1745,6 +1746,7 @@ void Gen::Op(const Inst& i, bool last, bool loop) {
 
 void Gen::OneInst(const Inst& i, bool last, bool loop) {
     if (particle_distortion && distort_skip_srgb && i.pc >= 67 && i.pc <= 105) return;
+    if (particle_distortion && in.particle_mode == 3 && i.pc >= 60) return;
     if (!lane_masks.empty() && (p.labels.count(i.pc) || WritesExec(i) || IsBranch(i))) lane_masks.clear();
     touched.clear(), lane_set.clear();
     Op(i, last, loop);
@@ -1752,6 +1754,63 @@ void Gen::OneInst(const Inst& i, bool last, bool loop) {
         const IfCtx c = IfBegin(FLt(Fu(LdU(Vr(0))), CF(0.5f / 255.f)));
         b.Kill();
         IfEnd(c);
+    } else if (particle_distortion && in.particle_mode == 3 && i.pc == 59) {
+        const auto it64 = index.find(64);
+        if (it64 == index.end()) return Fail("particleDistortion missing scene sample");
+        const Inst& s = p.insts[it64->second];
+        if (size_t(s.tex) >= spec.size()) return Fail("particleDistortion slot out of range");
+        const int skind = Kind(spec[s.tex].dim);
+        const Id simg = LoadImage(skind, 0, false, TableAt(res + s.tex));
+        const Id sz = ImageSize(simg, skind, false);
+        const Id sz2 = (skind == 0 || skind == 4) ? sz : R(spv::OpVectorShuffle, tV2I, sz, sz, 0u, 1u);
+        const Id szf = R(spv::OpConvertSToF, tV2F, sz2);
+        const Id du = FDiv(FMul(CF(2.f), FMul(Fu(LdU(Vr(3))), Fu(LdU(Vr(2))))), Extract(tF32, szf, 0));
+        const Id dv = FDiv(FMul(CF(2.f), FMul(Fu(LdU(Vr(5))), Fu(LdU(Vr(4))))), Extract(tF32, szf, 1));
+        const Id a_out = E(tF32, GLSLstd450FClamp, Fu(LdU(Vr(0))), CF(0.f), CF(1.f));
+        b.Do(spv::OpStore, OutVar(gOut, 0, tV4F), R(spv::OpCompositeConstruct, tV4F, du, dv, CF(0.f), a_out));
+        b.Return();
+        return;
+    } else if (particle_blend && i.pc == 11 && (in.particle_mode == 1 || in.particle_mode == 2)) {
+        // Bilateral nearest-depth upsample: keep smooth bilinear UV in flat regions, snap to nearest half-res texel on edges.
+        const int fkind = in.particle_mode == 2 ? 4 : 0;
+        const Id full_img = LoadImage(fkind, 0, false, TableAt(res + u32(a.slots.size())));
+        const Id half_img = LoadImage(0, 0, false, TableAt(res + u32(a.slots.size()) + 1));
+        const Id full_sz = ImageSize(full_img, fkind, false);
+        const Id half_sz = ImageSize(half_img, 0, false);
+        if (!gFragCoord) gFragCoord = Builtin(spv::StorageClassInput, tV4F, spv::BuiltInFragCoord, false);
+        const Id fc = Ld(gFragCoord, tV4F);
+        const Id fc_i = R(spv::OpCompositeConstruct, tV2I, R(spv::OpConvertFToS, tI32, Extract(tF32, fc, 0)),
+                          R(spv::OpConvertFToS, tI32, Extract(tF32, fc, 1)));
+        const Id z2 = R(spv::OpCompositeConstruct, tV2I, CI(0), CI(0));
+        const Id one2 = R(spv::OpCompositeConstruct, tV2I, CI(1), CI(1));
+        const Id full_c = E(tV2I, GLSLstd450SClamp, fc_i, z2, R(spv::OpISub, tV2I, full_sz, one2));
+        const Id full_texel = in.particle_mode == 2
+                                  ? R(spv::OpImageFetch, tV4F, full_img, full_c, u32(spv::ImageOperandsSampleMask), CI(0))
+                                  : R(spv::OpImageFetch, tV4F, full_img, full_c, u32(spv::ImageOperandsLodMask), CI(0));
+        const Id d_full = Extract(tF32, full_texel, 0);
+        const Id half_max = R(spv::OpISub, tV2I, half_sz, one2);
+        const Id bx = R(spv::OpShiftRightArithmetic, tV2I, R(spv::OpISub, tV2I, fc_i, one2), one2);
+        Id best_c{}, best_e{}, max_e{};
+        for (int k = 0; k < 4; ++k) {
+            const Id off = R(spv::OpCompositeConstruct, tV2I, CI(k & 1), CI(k >> 1));
+            const Id c_k = E(tV2I, GLSLstd450SClamp, R(spv::OpIAdd, tV2I, bx, off), z2, half_max);
+            const Id d_k = Extract(tF32, R(spv::OpImageFetch, tV4F, half_img, c_k, u32(spv::ImageOperandsLodMask), CI(0)), 0);
+            const Id e_k = FAbs(FSub(d_k, d_full));
+            if (k == 0) {
+                best_c = c_k, best_e = max_e = e_k;
+            } else {
+                const Id better = FLt(e_k, best_e);
+                best_c = Sel(tV2I, better, c_k, best_c);
+                best_e = SelF(better, e_k, best_e);
+                max_e = FMax(max_e, e_k);
+            }
+        }
+        const Id edge = FGt(max_e, CF(0.0005f));
+        const Id half_ctr = R(spv::OpCompositeConstruct, tV2F, CF(0.5f), CF(0.5f));
+        const Id snap_uv = R(spv::OpFDiv, tV2F, R(spv::OpFAdd, tV2F, R(spv::OpConvertSToF, tV2F, best_c), half_ctr),
+                             R(spv::OpConvertSToF, tV2F, half_sz));
+        St(Vr(0), Uf(SelF(edge, Extract(tF32, snap_uv, 0), Fu(LdU(Vr(0))))));
+        St(Vr(1), Uf(SelF(edge, Extract(tF32, snap_uv, 1), Fu(LdU(Vr(1))))));
     } else if (particle_diffuse1 && i.pc == 43) {
         const IfCtx c = IfBegin(FGt(CF(0.f), FAdd(Fu(LdU(Vr(0))), CF(-0.01f))));
         b.Kill();

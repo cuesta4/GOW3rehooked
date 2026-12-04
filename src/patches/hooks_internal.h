@@ -29,7 +29,7 @@ void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, con
 void AddGameplayHooks(Detours& detours, const Config& config);
 void GuardPlayerStalls();
 void AddDisplayHooks(Detours& detours, const Config& config);
-void AddDisplayPatches(std::vector<MemoryPatch>& patches);
+void AddDisplayPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, const Config& config);
 void AddDiagnosticHooks(Detours& detours);
 void AddTitleMenuHooks(Detours& detours, const Config& config);
 bool RefreshMenuLanguage();

@@ -42,6 +42,8 @@ inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ?
 inline std::uint64_t ParticleDistortionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbc027c52a0f99b41ull : 0xcfb699171cbda853ull; }
 inline std::uint64_t ParticleSoft1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x2be83e9b3760e0d3ull : 0x27a0de0a3f150121ull; }
 inline std::uint64_t ParticleDiffuse1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1aa9f792f32d6f3full : 0xf71539b44336e0c4ull; }
+inline std::uint64_t ParticleBlendCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x9cc54bb159187499ull : 0xf0ad3e97e1870044ull; }
+inline std::uint64_t AaDownsampleDepthCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x25f529f9f0f1e0a1ull : 0x01eb22b986178cf7ull; }
 
 // User data register `reg`, then `depth` loads through the 64-bit pointer at the current place plus `offset[i]` bytes.
 struct Path {
@@ -92,6 +94,7 @@ struct Input {
     bool rect = false;  // VS expands a 3-vertex DI_PT_RECTLIST into a 4-vertex triangle strip: each vertex runs the program for the three corners
     bool no_storage_read_nofmt = false;  // GPU lacks shaderStorageImageReadWithoutFormat: keep image_load on Texture (OpImageFetch) instead of merging into Storage
     bool no_float_controls = false;      // GPU lacks shaderSignedZeroInfNanPreserveFloat32
+    std::uint8_t particle_mode = 0;      // 1/2: bilateral particleBlend (1x/MSAA full_depth); 3: half-res distortion RG16F field
 };
 
 // Per slot, from the descriptor at draw time (part of the translation key).
