@@ -135,7 +135,7 @@ struct Renderer::Impl {
     float anisotropy = 0;
     float motion_blur_rate = 1;
     bool blend_interlock = false;
-    bool half_res_particles = true;
+    bool half_res_particles = false;
     DynamicCaps caps{};
     bool skip_motion_blur = false;
     bool skip_dof_spartan = false;

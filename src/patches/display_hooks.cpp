@@ -319,9 +319,11 @@ void AddDisplayHooks(Detours& detours, const Config& config) {
     constexpr u8 sample_color[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
     original_sample_color = reinterpret_cast<SampleColorFn>(PrepareTrampoline(0x2c1c80, sample_color));
     detours.emplace_back(0x2c1c80, reinterpret_cast<const void*>(SampleLightColor));
-    constexpr u8 particle_node_init[]{0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x48, 0x89, 0x47, 0x1c};
-    original_particle_node_init = reinterpret_cast<ParticleNodeInitFn>(PrepareTrampoline(0x196f10, particle_node_init));
-    detours.emplace_back(0x196f10, reinterpret_cast<const void*>(OnParticleNodeInit));
+    if (UseHalfResParticles(config)) {
+        constexpr u8 particle_node_init[]{0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x48, 0x89, 0x47, 0x1c};
+        original_particle_node_init = reinterpret_cast<ParticleNodeInitFn>(PrepareTrampoline(0x196f10, particle_node_init));
+        detours.emplace_back(0x196f10, reinterpret_cast<const void*>(OnParticleNodeInit));
+    }
     if (config.cinematics_4k) {
         constexpr u8 path[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xf6,
                             0x48, 0x89, 0xfb, 0x31, 0xc0};
@@ -339,7 +341,7 @@ void AddDisplayPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, c
     patches.push_back({0x166003, {0x48, 0x8d, 0x3d, 0xb6, 0x45, 0x30, 0x00, 0xbe, 0x20, 0x00, 0x00, 0x00, 0xe8, 0xdc, 0x01, 0x16, 0x00},
                        std::move(lattice)});
 
-    (void)config;
+    if (!UseHalfResParticles(config)) return;
     void* page{};
     if (eboot.memory->MapMemory(&page, guest_base, 0x4000, Core::MemoryProt::CpuReadWrite, Core::MemoryMapFlags::NoFlags,
                                 Core::VMAType::System, "gow3 particle patches"))

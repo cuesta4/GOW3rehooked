@@ -66,6 +66,7 @@ std::atomic<u64> wait_reg_mem_addr{0};
 // the GPU null (fences only). Never destroyed: process exit tears the device down.
 std::atomic<Gpu::Renderer*> live{nullptr};
 unsigned configured_anisotropy{};
+bool configured_half_res_particles{};
 bool render_off = std::getenv("GOW3_NULL_GPU") != nullptr;
 size_t notes_logged = 0;
 
@@ -278,6 +279,7 @@ Gpu::Renderer* Renderer() {
     }
     if (DebugEnabled()) Log(Gpu::PieceHash::UsesAes() ? "Renderer piece hash: AES-NI" : "Renderer piece hash: XXH3");
     r->SetAnisotropy(configured_anisotropy);
+    r->SetHalfResParticles(configured_half_res_particles);
 #ifdef _WIN32
     GuestMemory::Install();
 #endif
@@ -500,7 +502,10 @@ void Run(const std::stop_token& token) {
 } // namespace
 
 // ---- Lifecycle and submission ----
-void Configure(unsigned anisotropy) { configured_anisotropy = anisotropy; }
+void Configure(unsigned anisotropy, bool half_res_particles) {
+    configured_anisotropy = anisotropy;
+    configured_half_res_particles = half_res_particles;
+}
 
 void Start() {
     CpuProbe::Start();

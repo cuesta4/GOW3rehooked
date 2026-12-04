@@ -259,10 +259,11 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
 #endif
         const auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
         Extras::LoadFromConfig(config);
-        GpuThread::Configure(config.anisotropy);
-        if (DebugEnabled()) Log(std::format("Configuration: {} at {:.2f} fps, skip intro {}, skip videos {}, mode {}",
+        const bool half_res_particles = UseHalfResParticles(config);
+        GpuThread::Configure(config.anisotropy, half_res_particles);
+        if (DebugEnabled()) Log(std::format("Configuration: {} at {:.2f} fps, skip intro {}, skip videos {}, mode {}, half-res particles {} (min {} px)",
                         Resolutions[config.resolution].name, GameFrameRate(config.fps), config.skip_intro, config.skip_videos,
-                        static_cast<int>(config.display_mode)));
+                        static_cast<int>(config.display_mode), half_res_particles, kHalfResParticlesMinPixels));
         // By Common::FS::PathType; data this game does not use stays under the guest home, which nothing creates (its
         // sys_modules and custom_modules are only looked up for user-provided modules).
         const auto home = std::filesystem::path(PortDir::Home);
