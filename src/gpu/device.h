@@ -16,6 +16,11 @@ namespace Gpu {
 enum class ShaderPath : u8 { Objects, Gpl, Monolithic };
 const char* ShaderPathName(ShaderPath path);
 
+struct AmdDepth2x {
+    VkImageCreateFlags sparse_flags = 0;
+    bool disable_compression = false;
+};
+
 struct DynamicCaps {
     ShaderPath path = ShaderPath::Objects;
     bool forced = false;                 // true when GOW3_SHADER_PATH selected a specific tier
@@ -61,7 +66,7 @@ std::string MissingExtensions(VkPhysicalDevice pd);
 // `requested` receives each extension asked for, " (MISSING)" after those the device does not list.
 VkResult CreateDevice(VkPhysicalDevice pd, std::uint32_t family, std::span<const char* const> extensions, VkDevice* device,
                       bool* present_wait = nullptr, bool* reflex = nullptr, bool* unified_layouts = nullptr,
-                      std::string* requested = nullptr, DynamicCaps* caps = nullptr);
+                      std::string* requested = nullptr, DynamicCaps* caps = nullptr, AmdDepth2x* amd_depth_2x = nullptr);
 // TEMP fault (debug runs): a VK_EXT_device_address_binding_report message, searched when the device is lost.
 void TempAddressBinding(const VkDebugUtilsMessengerCallbackDataEXT* data);
 } // namespace Gpu
@@ -79,9 +84,10 @@ struct Device {
     bool present_wait;
     bool reflex;
     bool full_screen_exclusive;  // VK_EXT_full_screen_exclusive: the presenter decides when the window is exclusive
+    Gpu::AmdDepth2x amd_depth_2x;
 };
 // Creates the instance, the window surface and the renderer's Vulkan 1.3 device (Gpu::CreateDevice) with the swapchain.
-void Initialize(SDL_Window* window, bool hdr);
+void Initialize(SDL_Window* window, bool hdr, bool msaa_2x);
 const Device& Get();
 std::mutex& QueueMutex();  // every use of the shared queue (renderer and presentation threads)
 void Check(VkResult result, const char* what);

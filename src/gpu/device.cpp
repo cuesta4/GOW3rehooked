@@ -4,6 +4,7 @@
 #include "gpu/renderer_impl.h"
 #include <cctype>
 #include <cstdlib>
+#include <string_view>
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -27,6 +28,21 @@ namespace Gow3::Vulkan {
 namespace {
 Device context;
 std::mutex queue_mutex;
+#ifdef _WIN32
+bool AffectedAmdDepth2x(const VkPhysicalDeviceProperties& props, VkDriverId driver) {
+    if (props.vendorID != 0x1002 || driver != VK_DRIVER_ID_AMD_PROPRIETARY) return false;
+    std::string_view name = props.deviceName;
+    if (name.ends_with(" Graphics")) name.remove_suffix(sizeof(" Graphics") - 1);
+    // PCI IDs are shared with unreported models. Match the Windows driver name as well (#117, SpartanPort #65/#70).
+    switch (props.deviceID) {
+    case 0x73ff: return name.ends_with(" RX 6600") || name.ends_with(" RX 6600 XT") || name.ends_with(" RX 6600M");
+    case 0x73ef: return name.ends_with(" RX 6650 XT");
+    case 0x73bf: return name.ends_with(" RX 6800 XT") || name.ends_with(" RX 6900 XT");
+    case 0x73af: return name.ends_with(" RX 6900 XT");
+    default: return false;
+    }
+}
+#endif
 } // namespace
 
 void Check(VkResult result, const char* what) {
@@ -36,7 +52,7 @@ void Check(VkResult result, const char* what) {
 const Device& Get() { return context; }
 std::mutex& QueueMutex() { return queue_mutex; }
 
-void Initialize(SDL_Window* window, bool hdr) {
+void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
     u32 extension_count{};
     const auto* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!extensions) throw std::runtime_error(std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError());
@@ -208,8 +224,14 @@ void Initialize(SDL_Window* window, bool hdr) {
     vkGetPhysicalDeviceProperties2(context.physical, &properties);
     std::string requested;
     Gpu::DynamicCaps caps{};
+    Gpu::AmdDepth2x* amd_depth_2x = nullptr;
+#ifdef _WIN32
+    if (msaa_2x && AffectedAmdDepth2x(properties.properties, driver.driverID)) amd_depth_2x = &context.amd_depth_2x;
+#else
+    (void)msaa_2x;
+#endif
     const VkResult created = Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
-                                               &context.reflex, &unified_layouts, &requested, &caps);
+                                               &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x);
     Log(std::format("Vulkan device: {} ({} {}); extensions:{}", properties.properties.deviceName, driver.driverName, driver.driverInfo, requested));
     {  // VRAM: the largest device-local heap (AMD's 256 MB BAR window is another one over the same VRAM)
         VkPhysicalDeviceMemoryProperties mp;
@@ -476,7 +498,7 @@ std::string MissingExtensions(VkPhysicalDevice pd) {
 }
 
 VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* const> extensions, VkDevice* device, bool* present_wait, bool* reflex, bool* unified_layouts,
-                      std::string* requested, DynamicCaps* caps) {
+                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x) {
     const auto available = DeviceExtensions(pd);
     const DynamicCaps dc = QueryDynamicCaps(pd, available);
     if (caps) *caps = dc;
@@ -570,6 +592,28 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     f.logicOp = sup.logicOp;
     f.pipelineStatisticsQuery = sup.pipelineStatisticsQuery;
     f.occlusionQueryPrecise = sup.occlusionQueryPrecise;
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT compression{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
+    if (amd_depth_2x) {
+        *amd_depth_2x = {};
+        const char* env = std::getenv("GOW3_AMD_DEPTH_2X");
+        const std::string_view mode = env ? env : "";
+        const bool automatic = mode.empty() || mode == "auto";
+        if (automatic && HasExtension(available, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &compression};
+            vkGetPhysicalDeviceFeatures2(pd, &query);
+            if (compression.imageCompressionControl) {
+                ext.push_back(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+                compression.pNext = dcc.pNext, dcc.pNext = &compression;
+                amd_depth_2x->disable_compression = true;
+            }
+        }
+        if (sup.sparseBinding && sup.sparseResidencyAliased && (automatic || mode == "aliased")) {
+            f.sparseResidencyAliased = VK_TRUE;
+            amd_depth_2x->sparse_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+        } else if (sup.sparseBinding && mode == "sparse") {
+            amd_depth_2x->sparse_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+        }
+    }
     const float prio[2]{1.0f, 1.0f};
     const auto fp = QueueFamilies(pd);
     // The second queue (when the family has one) uploads the next frame while this one renders; two of the copy engine's
@@ -649,9 +693,15 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
         std::fprintf(stderr, "TEMP fault: device_fault %d checkpoints %d diagnostics %d binding report %d\n",
                      has_fault, has_ckpt, has_diag && DebugDeep("GOW3_TEMP_FAULT"), has_abr);
     }
+    const VkResult result = vkCreateDevice(pd, &dci, nullptr, device);
+    if (result != VK_SUCCESS && amd_depth_2x && (amd_depth_2x->disable_compression || amd_depth_2x->sparse_flags)) {
+        *amd_depth_2x = {};
+        Gow3::Log(std::format("AMD 2x depth: device creation failed with the workaround ({}). Retrying with standard features.", int(result)));
+        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps);
+    }
     if (requested)
         for (const char* name : ext) *requested += std::format(" {}{}", name, HasExtension(available, name) ? "" : " (MISSING)");
-    return vkCreateDevice(pd, &dci, nullptr, device);
+    return result;
 }
 
 // ---- Renderer device setup and fault diagnostics ----

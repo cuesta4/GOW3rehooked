@@ -419,6 +419,7 @@ Renderer::~Renderer() {
 bool Renderer::Init(const External& e, std::string& error) {
     d->owned = false;
     d->inst = e.instance, d->pd = e.physical, d->dev = e.device, d->queue = e.queue, d->family = e.family, d->queue_lock = e.queue_lock;
+    d->amd_depth_2x = e.amd_depth_2x ? *e.amd_depth_2x : AmdDepth2x{};
     return d->Setup(error);
 }
 void Renderer::SetTracker(std::function<bool(std::uint64_t, std::uint64_t)> track) { d->track = std::move(track); }

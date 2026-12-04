@@ -1639,6 +1639,10 @@ bool Renderer::Impl::SetupTextures() {
 
 void Renderer::Impl::DestroyTextures() {
     auto free_tex = [&](Tex& t) { FreeImage(t); };
+    if (auto& [fence, image] = unconfirmed_depth_bind; fence) {
+        vkDestroyFence(dev, fence, nullptr);
+        free_tex(image);
+    }
     for (auto& [k, t] : targets) {
         for (auto v : t.owned_views) vkDestroyImageView(dev, v, nullptr);
         for (auto& [f, v] : t.attach)
@@ -1707,6 +1711,74 @@ Renderer::Impl::Tex Renderer::Impl::MakeImage(VkImageType type, VkImageViewType 
         return Tex{};
     }
     return t;
+}
+
+Renderer::Impl::Tex Renderer::Impl::MakeAmdDepth2x(u32 w, u32 h, VkImageUsageFlags usage, VkImageCreateFlags sparse_flags) {
+    // XGL disables depth metadata for sparse aliasing or an explicit compression-disable request. Binding only
+    // is useful for testing whether PAL's ITERATE_256 selection alone accounts for the 8x4 artifacts.
+    constexpr auto fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    constexpr auto samples = VK_SAMPLE_COUNT_2_BIT;
+    const VkImageCompressionControlEXT compression{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, nullptr, VK_IMAGE_COMPRESSION_DISABLED_EXT};
+    const void* next = sparse_flags ? nullptr : &compression;
+    const VkPhysicalDeviceImageFormatInfo2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, next, fmt,
+                                               VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, sparse_flags};
+    VkImageFormatProperties2 supported{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    if (vkGetPhysicalDeviceImageFormatProperties2(pd, &query, &supported) != VK_SUCCESS ||
+        !(supported.imageFormatProperties.sampleCounts & samples) ||
+        w > supported.imageFormatProperties.maxExtent.width || h > supported.imageFormatProperties.maxExtent.height) return {};
+
+    const VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, next, sparse_flags, VK_IMAGE_TYPE_2D, fmt,
+                               {w, h, 1}, 1, 1, samples, VK_IMAGE_TILING_OPTIMAL, usage, VK_SHARING_MODE_EXCLUSIVE,
+                               0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    Tex t{.usage = usage};
+    VkResult result = vkCreateImage(dev, &ci, nullptr, &t.img);
+    if (result != VK_SUCCESS) return TempLost("AMD 2x depth image creation", result), Tex{};
+
+    VkMemoryRequirements r;
+    vkGetImageMemoryRequirements(dev, t.img, &r);
+    if (sparse_flags) {
+        t.mem = Alloc(r, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, true);
+        if (t.mem) t.alloc_size = r.size, dedicated_images += r.size;
+    } else {
+        ImageMemory(r, t, true);
+    }
+    if (!t.mem) return vkDestroyImage(dev, t.img, nullptr), Tex{};
+
+    if (sparse_flags) {
+        const VkSparseMemoryBind bind{0, r.size, t.mem, 0, 0};
+        const VkSparseImageOpaqueMemoryBindInfo image_bind{t.img, 1, &bind};
+        const VkBindSparseInfo bind_info{.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .imageOpaqueBindCount = 1, .pImageOpaqueBinds = &image_bind};
+        const VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence = VK_NULL_HANDLE;
+        result = vkCreateFence(dev, &fence_info, nullptr, &fence);
+        if (result == VK_SUCCESS) {
+            {
+                std::scoped_lock lock(*queue_lock);
+                result = vkQueueBindSparse(queue, 1, &bind_info, fence);
+            }
+            if (result == VK_SUCCESS) {
+                // Sparse binding is unordered with graphics commands, even on the same queue.
+                result = vkWaitForFences(dev, 1, &fence, VK_TRUE, ~0ull);
+                if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                    unconfirmed_depth_bind = {fence, t};
+                    amd_depth_2x = {};
+                    return Report(std::format("AMD 2x depth: sparse bind wait failed ({})", int(result))), Tex{};
+                }
+            }
+            vkDestroyFence(dev, fence, nullptr);
+        }
+    } else {
+        result = vkBindImageMemory(dev, t.img, t.mem, t.mem_offset);
+    }
+    if (result == VK_SUCCESS) {
+        t.view = View(t.img, VK_IMAGE_VIEW_TYPE_2D, fmt, {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}, {}, usage);
+        if (t.view) return t;
+    } else {
+        TempLost("AMD 2x depth image binding", result);
+        Report(std::format("AMD 2x depth: image binding failed ({})", int(result)));
+    }
+    FreeImage(t);
+    return {};
 }
 
 void Renderer::Impl::ImageMemory(const VkMemoryRequirements& r, Tex& t, bool lasting) {
@@ -2064,9 +2136,23 @@ const Renderer::Impl::Target* Renderer::Impl::GetTarget(u64 base, u32 pitch, u32
             storage = true, flags = extended;
     }
     if (storage) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    Tex workaround;
+    if (depth && stencil && fmt == VK_FORMAT_D32_SFLOAT_S8_UINT && guest_samples == 2 && samples == 2 &&
+        (amd_depth_2x.disable_compression || amd_depth_2x.sparse_flags)) {
+        const char* method = "compression disabled";
+        if (amd_depth_2x.disable_compression) workaround = MakeAmdDepth2x(w, h, usage, 0);
+        if (!workaround.img && amd_depth_2x.sparse_flags && !temp_lost.load(std::memory_order_relaxed)) {
+            const auto sparse_flags = amd_depth_2x.sparse_flags;
+            method = sparse_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT ? "sparse aliased" : "sparse binding";
+            workaround = MakeAmdDepth2x(w, h, usage, sparse_flags);
+        }
+        if (temp_lost.load(std::memory_order_relaxed)) return nullptr;
+        if (!std::exchange(logged_amd_depth_2x, true))
+            Gow3::Log(std::format("AMD 2x depth: {}", workaround.img ? method : "using the standard image after the workaround failed"));
+    }
     Target t{base, w, h, pitch, height, samples, fmt, depth, stencil,
-             MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, fmt, w, h, 1, 1, VkSampleCountFlagBits(samples), usage, aspect, 1,
-                       flags, true),
+             workaround.img ? workaround : MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, fmt, w, h, 1, 1, VkSampleCountFlagBits(samples),
+                                                       usage, aspect, 1, flags, true),
              frame, frame};
     if (!t.t.img) return Note("render target allocation failed"), nullptr;
     // New targets start cleared, in GENERAL for their whole life (phase 3 simplicity).

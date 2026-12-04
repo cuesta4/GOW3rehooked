@@ -271,7 +271,7 @@ Gpu::Renderer* Renderer() {
     if (!vk.device) return nullptr;
     auto r = std::make_unique<Gpu::Renderer>();
     std::string error;
-    if (!r->Init(Gpu::External{vk.instance, vk.physical, vk.device, vk.queue, vk.family, &Vulkan::QueueMutex()}, error)) {
+    if (!r->Init(Gpu::External{vk.instance, vk.physical, vk.device, vk.queue, vk.family, &Vulkan::QueueMutex(), &vk.amd_depth_2x}, error)) {
         Log("Renderer: " + error + "; the GPU stays null");
         render_off = true;
         return nullptr;

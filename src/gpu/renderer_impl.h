@@ -460,6 +460,10 @@ struct Renderer::Impl {
     void DestroyTextures();
     Tex MakeImage(VkImageType type, VkImageViewType vtype, VkFormat fmt, u32 w, u32 h, u32 depth, u32 layers, VkSampleCountFlagBits samples,
                   VkImageUsageFlags usage, VkImageAspectFlags aspect, u32 levels = 1, VkImageCreateFlags flags = 0, bool lasting = false);
+    AmdDepth2x amd_depth_2x;
+    Tex MakeAmdDepth2x(u32 w, u32 h, VkImageUsageFlags usage, VkImageCreateFlags sparse_flags);
+    std::pair<VkFence, Tex> unconfirmed_depth_bind{};  // an exceptional failed wait, held until the device is idle
+    bool logged_amd_depth_2x = false;
     // Image memory, suballocated from 128 MB blocks (first fit, aligned; freed ranges merge): vkAllocateMemory is a kernel
     // call that zeroes the pages, which held the recording for up to milliseconds per new texture. The next block is made
     // on another thread when less than half a block is free; meanwhile, and above 32 MB, an image gets its own allocation.
