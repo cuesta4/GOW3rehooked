@@ -82,11 +82,12 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
     const float hud_width = 32.f + 2.f * hud_edge_offset;
     const float aspect_scale = hud_width / 32.f;
     const bool wider = hud_edge_offset > 0.f;
-    const auto patch = [&](u64 name_offset, std::string_view name, u64 field_offset, u32 original, float value) {
+    const auto patch = [&](u64 name_offset, std::string_view name, u64 field_offset, auto original, auto value) {
+        static_assert(sizeof(original) == sizeof(value));
         if (name_offset < offset || name_offset - offset + field_offset + sizeof(value) > bytes.size()) return;
         auto* record = bytes.data() + (name_offset - offset);
         if (std::memcmp(record, name.data(), name.size()) || record[name.size()] != 0) return;
-        u32 current;
+        decltype(original) current;
         std::memcpy(&current, record + field_offset, sizeof(current));
         if (current == original) std::memcpy(record + field_offset, &value, sizeof(value));
     };
@@ -291,18 +292,35 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
     for (const auto& [at, name, x] : {std::tuple<u64, std::string_view, u32>{0x1974a98, "gohitbonus", 0xbe4ccccd},
                                       {0x1971b38, "gohitbonusorb", 0xc04ccccd}})
         patch(at, name, 0x9c, x, std::bit_cast<float>(x) + hud_edge_offset);
-    // The L1/R1 buttons and their press flashes have separate joints. Move their model and animation poses together.
-    constexpr struct { u64 model, translation, skeleton; u32 original; float side; } mash_joints[]{
-        {0x478, 0x2a0, 0x568, 0x412fc710,  1.f}, // MainR1
-        {0x4b8, 0x2ac, 0x598, 0xc12fbda4, -1.f}, // MainL1
-        {0x4f8, 0x2b8, 0x5c8, 0xc018f5c3,  1.f}, // EffectR1
-        {0x538, 0x2c4, 0x5f8, 0xc1c30572, -1.f}, // Effect_L2 (left press flash)
+    // Move each paired prompt's buttons and fire together in the model and the animation.
+    constexpr struct {
+        u64 model_offset, clip_offset;
+        std::string_view model_name, clip_name;
+        struct Joint { u64 model, translation, skeleton; u32 original; float side; u16 half_translation = 0; } joints[4];
+    } paired_prompts[]{
+        {0x19f0d98, 0x19ed828, "gopb_l1_r1", "ANM_pb_l1_r1", {
+            {0x478, 0x2a0, 0x568, 0x412fc710,  1.f}, // MainR1
+            {0x4b8, 0x2ac, 0x598, 0xc12fbda4, -1.f}, // MainL1
+            {0x4f8, 0x2b8, 0x5c8, 0xc018f5c3,  1.f}, // EffectR1
+            {0x538, 0x2c4, 0x5f8, 0xc1c30572, -1.f}, // Effect_L2 (left press flash)
+        }},
+        {0x1a25ca8, 0x1a1f688, "gopb_l2_r2", "ANM_pb_l2_r2", {
+            {0x3f8, 0x2a4, 0x4f8, 0x412f8139,  1.f}, // R2
+            {0x438, 0x2b0, 0x528, 0xc13090ef, -1.f}, // L2
+            {0x478, 0x312, 0x558, 0x41300000,  1.f, 0x4980}, // EffectR2
+            {0x4b8, 0x318, 0x588, 0xc1300000, -1.f, 0xc980}, // EffectL2
+        }},
     };
-    for (const auto& [model, translation, skeleton, x, side] : mash_joints) {
-        const float shifted = std::bit_cast<float>(x) + side * hud_edge_offset;
-        patch(0x19f0d98, "gopb_l1_r1", model, x, shifted);
-        patch(0x19ed828, "ANM_pb_l1_r1", translation, x, shifted);
-        patch(0x19ed828, "ANM_pb_l1_r1", skeleton, x, shifted);
+    for (const auto& prompt : paired_prompts) {
+        for (const auto& [model, translation, skeleton, x, side, half_translation] : prompt.joints) {
+            const float shifted = std::bit_cast<float>(x) + side * hud_edge_offset;
+            patch(prompt.model_offset, prompt.model_name, model, x, shifted);
+            if (half_translation)
+                patch(prompt.clip_offset, prompt.clip_name, translation, half_translation, std::bit_cast<u16>(static_cast<_Float16>(shifted)));
+            else
+                patch(prompt.clip_offset, prompt.clip_name, translation, x, shifted);
+            patch(prompt.clip_offset, prompt.clip_name, skeleton, x, shifted);
+        }
     }
     // The top/bottom edge flashes (gopb_trianglebg, gopb_xbg) span x = +-16.2: stretch their outer vertices to the edges.
     for (const u64 at : {0x199b528, 0x199b578, 0x199b58c, 0x199b5a0, 0x199b5c8, 0x199b618, 0x199b62c, 0x199b640,
