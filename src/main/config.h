@@ -149,14 +149,6 @@ static_assert([] {
         if (Config c{.resolution = i, .msaa = MsaaLevels.back()}; VideoArenaHighByte(c) > 0xff) return false;
     return true;
 }(), "a resolution preset overflows the Video Arena");
-// Minimum output pixel count that enables half-resolution particles and distortion (Layer 2).
-// Presets: 1080p = 1920*1080 (2'073'600), 1440p = 2560*1440 (3'686'400),
-//          1800p = 3200*1800 (5'760'000), 4K = 3840*2160 (8'294'400), 5K = 5120*2880 (14'745'600).
-inline constexpr std::uint64_t kHalfResParticlesMinPixels = 1920ull * 1080ull;
-inline constexpr bool UseHalfResParticles(const Config& config) {
-    const auto& r = Resolutions[config.resolution];
-    return static_cast<std::uint64_t>(r.width) * r.height >= kHalfResParticlesMinPixels;
-}
 Config LoadConfig(const std::filesystem::path& path);
 void SaveMenuConfig(const std::filesystem::path& path, const Config& config);
 void SaveExtrasConfig(const std::filesystem::path& path, const Config& config);
