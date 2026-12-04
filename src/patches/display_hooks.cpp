@@ -291,10 +291,18 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
     for (const auto& [at, name, x] : {std::tuple<u64, std::string_view, u32>{0x1974a98, "gohitbonus", 0xbe4ccccd},
                                       {0x1971b38, "gohitbonusorb", 0xc04ccccd}})
         patch(at, name, 0x9c, x, std::bit_cast<float>(x) + hud_edge_offset);
-    // The L1/R1 mash icons are joints of gopb_l1_r1 (x at its origin): follow their fire frames to the edges.
-    for (const auto& [field, x] : {std::pair<u64, u32>{0x478, 0x412fc710}, {0x4b8, 0xc12fbda4}}) {
-        const float v = std::bit_cast<float>(x);
-        patch(0x19f0d98, "gopb_l1_r1", field, x, v + (v < 0.f ? -hud_edge_offset : hud_edge_offset));
+    // The L1/R1 buttons and their press flashes have separate joints. Move their model and animation poses together.
+    constexpr struct { u64 model, translation, skeleton; u32 original; float side; } mash_joints[]{
+        {0x478, 0x2a0, 0x568, 0x412fc710,  1.f}, // MainR1
+        {0x4b8, 0x2ac, 0x598, 0xc12fbda4, -1.f}, // MainL1
+        {0x4f8, 0x2b8, 0x5c8, 0xc018f5c3,  1.f}, // EffectR1
+        {0x538, 0x2c4, 0x5f8, 0xc1c30572, -1.f}, // Effect_L2 (left press flash)
+    };
+    for (const auto& [model, translation, skeleton, x, side] : mash_joints) {
+        const float shifted = std::bit_cast<float>(x) + side * hud_edge_offset;
+        patch(0x19f0d98, "gopb_l1_r1", model, x, shifted);
+        patch(0x19ed828, "ANM_pb_l1_r1", translation, x, shifted);
+        patch(0x19ed828, "ANM_pb_l1_r1", skeleton, x, shifted);
     }
     // The top/bottom edge flashes (gopb_trianglebg, gopb_xbg) span x = +-16.2: stretch their outer vertices to the edges.
     for (const u64 at : {0x199b528, 0x199b578, 0x199b58c, 0x199b5a0, 0x199b5c8, 0x199b618, 0x199b62c, 0x199b640,
