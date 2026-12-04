@@ -293,6 +293,21 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
     for (const auto& [at, name, x] : {std::tuple<u64, std::string_view, u32>{0x1974a98, "gohitbonus", 0xbe4ccccd},
                                       {0x1971b38, "gohitbonusorb", 0xc04ccccd}})
         patch(at, name, 0x9c, x, std::bit_cast<float>(x) + hud_edge_offset);
+    // The L1/R1 mash icons are joints of gopb_l1_r1 (x at its origin): follow their fire frames to the edges.
+    for (const auto& [field, x] : {std::pair<u64, u32>{0x478, 0x412fc710}, {0x4b8, 0xc12fbda4}}) {
+        const float v = std::bit_cast<float>(x);
+        patch(0x19f0d98, "gopb_l1_r1", field, x, v + (v < 0.f ? -hud_edge_offset : hud_edge_offset));
+    }
+    // The top/bottom edge flashes (gopb_trianglebg, gopb_xbg) span x = +-16.2: stretch their outer vertices to the edges.
+    for (const u64 at : {0x199b528, 0x199b578, 0x199b58c, 0x199b5a0, 0x199b5c8, 0x199b618, 0x199b62c, 0x199b640,
+                         0x19be5ac, 0x19be5c0, 0x19be5fc, 0x19be610}) {
+        if (at < offset || at - offset + sizeof(float) > bytes.size()) continue;
+        float x;
+        std::memcpy(&x, bytes.data() + (at - offset), sizeof(x));
+        if (std::abs(x) != std::bit_cast<float>(0x4181999au)) continue;
+        x += x < 0.f ? -hud_edge_offset : hud_edge_offset;
+        std::memcpy(bytes.data() + (at - offset), &x, sizeof(x));
+    }
 }
 
 using ParticleNodeInitFn = void(PS4_SYSV_ABI*)(u8*, const u8*, void*, u32);
