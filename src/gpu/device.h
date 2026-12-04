@@ -62,6 +62,8 @@ bool SupportsBlendInterlock(VkPhysicalDevice pd);
 bool SupportsMaintenance5(VkPhysicalDevice pd);
 // The extensions the renderer cannot run without that `pd` lacks, each after a space (empty: none).
 std::string MissingExtensions(VkPhysicalDevice pd);
+// The features the renderer cannot run without that `pd` lacks, each after a space (empty: none).
+std::string MissingFeatures(VkPhysicalDevice pd);
 // Vulkan 1.3 device with every feature and extension the renderer uses, plus `extensions` (e.g. the swapchain);
 // `requested` receives each extension asked for, " (MISSING)" after those the device does not list.
 VkResult CreateDevice(VkPhysicalDevice pd, std::uint32_t family, std::span<const char* const> extensions, VkDevice* device,

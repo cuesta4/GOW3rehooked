@@ -155,7 +155,8 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(context.instance, &count, devices.data());
     int best = -1;
-    std::string lacking;  // presenting devices skipped for a required extension
+    std::string lacking;  // presenting devices skipped for a required extension or feature
+    bool lacks_extension = false, lacks_feature = false;
 #ifdef __linux__
     constexpr u32 amd_vendor_id = 0x1002;
     bool best_radeon = false, best_radv = false, missing_radeon_maintenance5 = false;
@@ -164,16 +165,27 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
         VkPhysicalDeviceProperties info{};
         vkGetPhysicalDeviceProperties(candidate, &info);
         const int score = info.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 0;
-        if (info.apiVersion < VK_API_VERSION_1_3 || score < best) continue;
+        if (info.apiVersion < VK_API_VERSION_1_3) {
+            Log(std::format("Vulkan: skipped {}: Vulkan {}.{} (1.3 required)", info.deviceName, VK_API_VERSION_MAJOR(info.apiVersion),
+                            VK_API_VERSION_MINOR(info.apiVersion)));
+            continue;
+        }
+        if (score < best) continue;
 
         const auto properties = Gpu::QueueFamilies(candidate);
+        bool presenting = false;
         for (u32 i = 0; i < properties.size(); ++i) {
             if (!Gpu::QueueFamilySuitable(properties[i].queueFlags)) continue;
             VkBool32 presents{};
             vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, context.surface, &presents);
             if (!presents) continue;
-            if (const auto missing = Gpu::MissingExtensions(candidate); !missing.empty()) {
-                lacking += std::format("{}{} lacks{}", lacking.empty() ? "" : "; ", info.deviceName, missing);
+            presenting = true;
+            const auto extensions = Gpu::MissingExtensions(candidate), features = Gpu::MissingFeatures(candidate);
+            if (!extensions.empty() || !features.empty()) {
+                const auto why = std::format("{} lacks{}{}", info.deviceName, extensions, features);
+                Log("Vulkan: skipped " + why);
+                lacking += (lacking.empty() ? "" : "; ") + why;
+                lacks_extension |= !extensions.empty(), lacks_feature |= !features.empty();
                 break;
             }
 
@@ -197,12 +209,14 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
             if (preferred) best = score, context.physical = candidate, context.family = i;
             break;
         }
+        if (!presenting) Log(std::format("Vulkan: skipped {}: no graphics queue presents to the window", info.deviceName));
     }
     if (best < 0 && !lacking.empty()) {
-        if (requested_shader_path.has_value())
+        if (requested_shader_path.has_value() && !lacks_feature)
             throw std::runtime_error(std::format("{} (required because GOW3_SHADER_PATH={} is set). Update the GPU's Vulkan driver or unset GOW3_SHADER_PATH.",
                                                  lacking, Gpu::ShaderPathName(*requested_shader_path)));
-        throw std::runtime_error(lacking + ". Update the GPU's Vulkan driver (on Linux, Mesa 24.1 or newer).");
+        throw std::runtime_error(lacking + "." + (lacks_extension ? " Missing extensions (VK_*): update the GPU's Vulkan driver (on Linux, Mesa 24.1 or newer)." : "") +
+                                 (lacks_feature ? " Missing features: the GPU (or its driver) cannot run the game." : ""));
     }
 #ifdef __linux__
     if (best < 0 && missing_radeon_maintenance5)
@@ -497,6 +511,36 @@ std::string MissingExtensions(VkPhysicalDevice pd) {
     return missing;
 }
 
+// Features Vulkan 1.3 does not guarantee that the renderer uses without a fallback.
+std::string MissingFeatures(VkPhysicalDevice pd) {
+    const auto available = DeviceExtensions(pd);
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceConditionalRenderingFeaturesEXT cr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+    // An extension's features are only queried when it is listed (MissingExtensions reports it otherwise).
+    const bool has_dcc = HasExtension(available, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+    const bool has_cr = HasExtension(available, VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
+    if (has_dcc) dcc.pNext = f12.pNext, f12.pNext = &dcc;
+    if (has_cr) cr.pNext = f12.pNext, f12.pNext = &cr;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    const auto& f = f2.features;
+    std::string missing;
+#define NEED(s, m) if (!(s).m) missing += " " #m
+    NEED(f, sparseBinding); NEED(f, sparseResidencyBuffer);  // the guest memory mirror
+    NEED(f, shaderInt64); NEED(f, shaderStorageImageWriteWithoutFormat); NEED(f, fragmentStoresAndAtomics); NEED(f, sampleRateShading);
+    NEED(f, geometryShader);  // RectGs
+    NEED(f, shaderInt16); NEED(f11, storageBuffer16BitAccess); NEED(f12, shaderInt8); NEED(f12, storageBuffer8BitAccess);  // 8/16 bpp tiling
+    NEED(f12, scalarBlockLayout); NEED(f12, shaderStorageImageArrayNonUniformIndexing);
+    NEED(f, independentBlend); NEED(f, dualSrcBlend); NEED(f, depthClamp); NEED(f, depthBiasClamp);
+    NEED(f, samplerAnisotropy); NEED(f, occlusionQueryPrecise);
+    if (has_dcc) NEED(dcc, depthClipControl);
+    if (has_cr) NEED(cr, conditionalRendering);
+#undef NEED
+    return missing;
+}
+
 VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* const> extensions, VkDevice* device, bool* present_wait, bool* reflex, bool* unified_layouts,
                       std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x) {
     const auto available = DeviceExtensions(pd);
@@ -584,6 +628,7 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     f.fragmentStoresAndAtomics = sup.fragmentStoresAndAtomics;
     f.vertexPipelineStoresAndAtomics = sup.vertexPipelineStoresAndAtomics;
     f.depthClamp = sup.depthClamp;
+    f.sampleRateShading = sup.sampleRateShading;  // per-sample interpolants (DecorationSample)
     f.depthBounds = dc.depth_bounds ? VK_TRUE : VK_FALSE;
     f.shaderStorageImageReadWithoutFormat = dc.storage_image_read_without_format ? VK_TRUE : VK_FALSE;
     f.shaderStorageImageWriteWithoutFormat = sup.shaderStorageImageWriteWithoutFormat;
