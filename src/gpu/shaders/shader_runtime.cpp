@@ -157,12 +157,11 @@ static std::span<const u32> FetchProgram(u64 addr, const CpuRead& cpu) {
 
 // Translated program for a draw stage; fills `table` with user data and the slots' bindless indices.
 ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, const CpuRead& cpu, u32 rsrc1, u32 rsrc2, u64& out_mask,
-                                 bool rect, std::vector<u32>& table, u32 blend, bool identified, u8 particle_mode) {
+                                 bool rect, std::vector<u32>& table, u32 blend, bool identified) {
     RenderProbe::Scope shader_time(RenderProbe::Shader);
     Prepared& p = prep;
     if (!identified && !Identify(stage, prog, user, cpu, rsrc1, rsrc2, rect, p)) return {};
     p.in.blend_interlock = blend;
-    p.in.particle_mode = particle_mode;
     u64 mat_lo = lazy_writes_lo, mat_hi = lazy_writes_hi;
     if (disp_pending) mat_lo = std::min(mat_lo, pend_lo), mat_hi = std::max(mat_hi, pend_hi);
     if (horizon > first_gpu_lazy) mat_lo = std::min(mat_lo, gpu_lazy_lo), mat_hi = std::max(mat_hi, gpu_lazy_hi);
@@ -338,7 +337,7 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
         if (n + k <= kInputs) std::memcpy(inputs + n, w, k * 4);
         n += k;
     };
-    const u32 head[7]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend | (u32(particle_mode) << 16)};
+    const u32 head[7]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend};
     put(head, 7);
     if (stage == Gcn::Stage::Pixel) {  // input enables, COL_FORMAT, the 8 CB_COLOR*_INFO (15 registers apart), input controls
         const u32 ps[11]{ctx[0x1B3], ctx[0x1B4], ctx[0x1C5], ctx[0x31C], ctx[0x32B], ctx[0x33A], ctx[0x349], ctx[0x358], ctx[0x367], ctx[0x376], ctx[0x385]};
@@ -628,7 +627,6 @@ u64 TranslationKey(u64 program_key, const Gcn::Input& in, std::span<const Gcn::S
     if (in.blend_interlock) key = ::Gpu::PieceHash::ShaderKey(&in.blend_interlock, sizeof(in.blend_interlock), key);
     if (in.no_storage_read_nofmt) key ^= 0x53544F524E4F5244ull;
     if (in.no_float_controls) key ^= 0x464C544354524C30ull;
-    if (in.particle_mode) key ^= u64(in.particle_mode) * 0x5052544D4F444531ull;
     return key;
 }
 

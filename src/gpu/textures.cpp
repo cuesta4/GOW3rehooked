@@ -2202,14 +2202,6 @@ u32 Renderer::Impl::TargetBlendElement(const Target& t) {
                       VK_IMAGE_ASPECT_COLOR_BIT, {}, t.t.usage);
 }
 
-u32 Renderer::Impl::TargetDepthElement(const Target& t) {
-    std::scoped_lock lock(res_lock);
-    const u32 binding = t.samples > 1 ? 12u : 0u;
-    const u64 key = u64(binding) << 44 | (1ull << 43) | u64(t.fmt);
-    return TargetView(const_cast<Target&>(t), key, binding, t.t.img, VK_IMAGE_VIEW_TYPE_2D, t.fmt,
-                      VK_IMAGE_ASPECT_DEPTH_BIT, {}, t.t.usage);
-}
-
 u32 Renderer::Impl::TargetTexture(Target& rt, const u32* t, int kind, u32 binding, u64& sub) {
     std::scoped_lock res(res_lock);
     const bool storage = binding >= kStorageBinding;

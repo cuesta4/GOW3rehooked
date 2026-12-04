@@ -33,8 +33,7 @@ std::uint64_t KeyOf(const Recipe& r, bool no_storage_read_nofmt, bool no_float_c
 }
 // The variant holds to the sample count it was met with: it reads multisampled images or blends through the interlock (by that count).
 bool HoldsSamples(const Recipe& r) {
-    return (r.h.reserved & 0xFFFFu) || (r.h.reserved >> 18 & 3u) == 2u ||
-           std::ranges::any_of(r.spec, [](std::uint64_t w) { return Gcn::Unpack(w).dim >= Gcn::Dim::D2Ms; });
+    return (r.h.reserved & 0xFFFFu) || std::ranges::any_of(r.spec, [](std::uint64_t w) { return Gcn::Unpack(w).dim >= Gcn::Dim::D2Ms; });
 }
 } // namespace
 
@@ -44,7 +43,6 @@ Gcn::Input Recipe::Input() const {
     in.blend_interlock = h.reserved & 0xFFFFu;
     in.no_storage_read_nofmt = (h.reserved >> 16 & 1) != 0;
     in.no_float_controls = (h.reserved >> 17 & 1) != 0;
-    in.particle_mode = std::uint8_t(h.reserved >> 18 & 3u);
     in.ps_input_ena = h.ps_input_ena, in.ps_input_addr = h.ps_input_addr, in.col_format = h.col_format;
     std::memcpy(in.ps_input_cntl, h.cntl, sizeof(h.cntl)), std::memcpy(in.threads, h.threads, sizeof(h.threads));
     std::memcpy(in.mrt_class, h.mrt_class, 8), std::memcpy(in.mrt_map, h.mrt_map, 8);
@@ -75,8 +73,7 @@ Recipe Recipe::From(const Gcn::Input& in, std::uint64_t code_hash, std::uint64_t
     std::memcpy(h.cntl, in.ps_input_cntl, sizeof(h.cntl)), std::memcpy(h.threads, in.threads, sizeof(h.threads));
     std::memcpy(h.mrt_class, in.mrt_class, 8), std::memcpy(h.mrt_map, in.mrt_map, 8);
     h.nspec = std::uint16_t(spec.size()), h.stage = std::uint8_t(in.stage), h.rect = in.rect;
-    h.reserved = (in.blend_interlock & 0xFFFFu) | (in.no_storage_read_nofmt ? (1u << 16) : 0u) |
-                 (in.no_float_controls ? (1u << 17) : 0u) | (std::uint32_t(in.particle_mode & 3u) << 18);
+    h.reserved = (in.blend_interlock & 0xFFFFu) | (in.no_storage_read_nofmt ? (1u << 16) : 0u) | (in.no_float_controls ? (1u << 17) : 0u);
     for (const Gcn::SlotSpec& s : spec) r.spec.push_back(Gcn::Pack(s));
     return r;
 }

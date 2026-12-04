@@ -24,7 +24,6 @@
 namespace Gow3::Hooks {
 namespace {
 float configured_frame_rate;
-bool half_res_particles_active = false;
 
 using InputUpdate = void(PS4_SYSV_ABI*)();
 InputUpdate original_input_update;
@@ -53,11 +52,6 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
     HoldSlowMotionOnset();
     GuardPlayerStalls();
     PromptModels::Update();
-    if (half_res_particles_active) {
-        *Guest<u32*>(0x476304) = 1;
-        *Guest<u32*>(0x476300) = 1;
-        *Guest<u32*>(0x3cd8ac) = 1;
-    }
     original_frame_loop(mode);
 }
 
@@ -501,7 +495,6 @@ void AddFrameHooks(Detours& detours, const Config& config) {
     EventRegister(&kFrameProvider, nullptr, nullptr, &frame_events);
 #endif
     configured_frame_rate = GameFrameRate(config.fps);
-    half_res_particles_active = true;
     constexpr u8 frame_loop[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x41, 0x89, 0xfe, 0xe8, 0x1e, 0xf9, 0x0f, 0x00};
     original_frame_loop = reinterpret_cast<FrameLoop>(PrepareTrampoline(0x1ea670, frame_loop, 13));
     constexpr u8 frame_step[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0xe8, 0xb0, 0xa5, 0x0f, 0x00};
