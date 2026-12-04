@@ -61,12 +61,6 @@ u64 resting[4]{};            // SetSpareArenas (game main thread, like Submit an
 std::atomic<bool> cinematic_active{false};
 std::atomic<bool> retire_pending{false};
 std::atomic<u64> wait_reg_mem_addr{0};
-struct RayResult {
-    std::atomic<u64> submit{0};
-    std::atomic<u32> count{0};
-};
-RayResult ray_results[64];
-std::atomic<u64> ray_base{0};
 
 // The renderer, created on the GPU thread at the first submit after the window's device exists. GOW3_NULL_GPU=1 keeps
 // the GPU null (fences only). Never destroyed: process exit tears the device down.
@@ -293,14 +287,6 @@ Gpu::Renderer* Renderer() {
             if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::NoteGpuRead(lo, hi);
         });
     r->SetReadback(GuestMemory::Store);
-    r->SetQueryCallback([](u64 addr, u64 count, u64 submit_id) {
-        const u64 base = ray_base.load(std::memory_order_relaxed);
-        if (!base || !submit_id || addr < base) return;
-        const u64 idx = (addr - base) >> 7;
-        if (idx >= 64) return;
-        ray_results[idx].count.store(u32(std::min<u64>(count, 0xFFFFFFFFull)), std::memory_order_relaxed);
-        ray_results[idx].submit.store(submit_id, std::memory_order_release);
-    });
     r->SetFenceReady([] {
         {
             std::scoped_lock lk(queue_mutex);
@@ -405,8 +391,7 @@ void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buf
     if (!replay) GOW3_DIAG FrameDump::Begin(stats, dump_requested);
     const bool live_cap = replay || LiveFrame::Wanted(LiveFrame::kCapture);
     if (live_cap) LiveFrame::Begin(stats);
-    if (!replay && mem.rays) ray_base.store(mem.rays, std::memory_order_relaxed);
-    r.SetQueries(mem.rays, mem.rays ? mem.rays + 0x2000 : 0, replay ? 0 : n);
+    r.SetQueries(mem.rays, mem.rays ? mem.rays + 0x2000 : 0);
     r.SetMotionBlurFrameTime(mem.motion_blur_dt);
     if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeginGpuFrame(replay ? 0 : n);
     // Once Submit has staged the deferred arenas, the game may reset them (AwaitCopies).
@@ -655,14 +640,6 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
           if (S4::enabled) S4::Arm();
       }); }
     queue_cv.notify_one();
-}
-
-u64 Submitted() { return submitted.load(std::memory_order_acquire); }
-
-bool GodRayCount(u32 slot_idx, u64 expected_submit, u32& out) {
-    if (slot_idx >= 64 || !expected_submit || ray_results[slot_idx].submit.load(std::memory_order_acquire) != expected_submit) return false;
-    out = ray_results[slot_idx].count.load(std::memory_order_relaxed);
-    return true;
 }
 
 void NotifyWaitRegMem(u64 address) {

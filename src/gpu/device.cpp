@@ -316,6 +316,11 @@ DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionPro
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, has_eds3 ? static_cast<void*>(&eds3_p) : &fc_p};
     vkGetPhysicalDeviceProperties2(pd, &p2);
     c.signed_zero_inf_nan_preserve = fc_p.shaderSignedZeroInfNanPreserveFloat32 != VK_FALSE;
+    const bool intel_win = driver_p.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+    // Intel Windows proprietary (e.g. 30.0.101.2079, issue #157): vkCmdBeginRendering sets an internal hasDepthStencil
+    // flag on depth/stencil passes, and neither vkCmdEndRendering nor a later depthless vkCmdBeginRendering clears it;
+    // rotating to a fresh command buffer resets the flag.
+    c.reset_cmd_after_depth = intel_win;
 
     // Pre-Turing NVIDIA (Maxwell/Pascal/Volta) on the proprietary driver: VK_EXT_shader_object triggers intermittent SM
     // WRITE_INVALID device-lost faults (e.g. GTX 1080 Ti on R580); Turing+ exposes mesh shaders. Fall back to GPL/monolithic.
@@ -355,7 +360,6 @@ DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionPro
             // clobbers DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE on pipeline switches with dynamic alphaToCoverageEnable.
             // Intel Windows proprietary: dynamic depthClipNegativeOneToOne is ignored (clips Z to [0, 1] instead of [-1, 1],
             // dropping UI and close-up geometry), and dynamic rasterizationSamples hangs on 2x -> 1x switches across a reused GPL pipeline.
-            const bool intel_win = driver_p.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
             const bool bake_msaa = intel_win ||
                                    driver_p.driverID == VK_DRIVER_ID_AMD_PROPRIETARY ||
                                    driver_p.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
@@ -823,9 +827,9 @@ void Renderer::Impl::TempDeviceReport(std::span<const VkQueueFamilyProperties> f
     for (const auto& x : ext) s += std::format(" {}", x.extensionName + (std::strncmp(x.extensionName, "VK_", 3) ? 0 : 3));
     Report(std::format("Extensions ({}), fragment interlock used {}, sized index binding {}:{}", ext.size(), blend_interlock, BindIndex2 != nullptr, s));
     Report(std::format(
-        "ShaderPath: {} (forced {}), cache_control {}, gpl_fast_link {}, unrestricted_topology {}, depth_bounds {}, storage_read_nofmt {}, eds3[neg1to1 {} clamp {} samples {} a2c {} blend_en {} blend_eq {} mask {}]",
+        "ShaderPath: {} (forced {}), cache_control {}, gpl_fast_link {}, unrestricted_topology {}, depth_bounds {}, storage_read_nofmt {}, reset_cmd_after_depth {}, eds3[neg1to1 {} clamp {} samples {} a2c {} blend_en {} blend_eq {} mask {}]",
         ShaderPathName(caps.path), caps.forced, caps.cache_control, caps.gpl_fast_link, caps.unrestricted_topology,
-        caps.depth_bounds, caps.storage_image_read_without_format,
+        caps.depth_bounds, caps.storage_image_read_without_format, caps.reset_cmd_after_depth,
         caps.depth_clip_negative_one_to_one, caps.depth_clamp_enable, caps.rasterization_samples,
         caps.alpha_to_coverage_enable, caps.color_blend_enable, caps.color_blend_equation, caps.color_write_mask));
 }

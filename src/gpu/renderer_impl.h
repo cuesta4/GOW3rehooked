@@ -1068,7 +1068,7 @@ struct Renderer::Impl {
         std::vector<u64> query_blocks, query_counts;
         std::vector<RbHash> rb_hashes;
         bool busy = false, published = false, replay = false;
-        u64 frame = 0, query_submit = 0, timeline_val = 0;  // frame: its number (Submit's count)
+        u64 frame = 0, timeline_val = 0;  // frame: its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
         u32 prof_base = kProfQueries, prof_n = 0;  // profile
         std::vector<std::string> prof_label;
@@ -1106,9 +1106,8 @@ struct Renderer::Impl {
     static constexpr u32 kRays = 32, kQueries = 4096;
     static inline const bool predication = [] { const char* e = std::getenv("GOW3_PREDICATION"); return !e || std::strcmp(e, "0"); }();
     VkQueryPool query_pool[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    u64 query_lo = 0, query_hi = 0, query_submit = 0;
+    u64 query_lo = 0, query_hi = 0;
     std::vector<u64> query_blocks;
-    std::function<void(u64, u64, u64)> on_query;
     bool query_open = false;
     std::unordered_map<u64, u32> mesh;
     u32 mesh_copied = kRays;
@@ -1278,6 +1277,7 @@ struct Renderer::Impl {
         u64 draws = 0;
         bool serial = false;  // recorded by the walk itself (dispatches, draws to linear targets)
         VkCommandBuffer cb = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> prior_cbs;  // command buffers rotated mid-block (reset_cmd_after_depth)
         u64 first = 0;  // its first draw among the frame's parallel ones
         std::pair<u32, u32> copy;  // mesh queries it copies first (CopyQueries), for its predicated draws
         double us = 0;  // recording time
@@ -1299,6 +1299,9 @@ struct Renderer::Impl {
         b.out_wv = hz.wv, b.vs_in = hz.vs_in, b.wide = hz.wide;
     }
     static inline thread_local Block* block_now = nullptr;  // the parallel block this thread records
+    static inline thread_local Block* split_block = nullptr;  // active block (parallel or serial) receiving rotated CBs; nullptr in pure-serial mode
+    static inline thread_local u32 split_rec = 0;             // recorder index owning the active secondary CB
+    static inline thread_local bool cmd_had_depth = false;    // active CB has begun a rendering pass with depth or stencil
     std::vector<Block> blocks;
     std::vector<BlockRegs> block_regs;  // kept across frames
     std::span<const Segment> chain_now;
@@ -1332,7 +1335,9 @@ struct Renderer::Impl {
     // repeat it, so the cuts aim at equal shares of it (draws differ by more than twice in cost).
     std::vector<std::pair<u64, double>> last_cost;
     double last_total = 0;
-    VkCommandBuffer Secondary(u32 rec);  // begun, with the descriptor set bound
+    VkCommandBuffer BeginSecondary(u32 rec);  // begun, with descriptor set 0 bound (keeps hazards)
+    VkCommandBuffer Secondary(u32 rec);       // BeginSecondary + resets hazards and pass_w
+    void RotateCmdBuffer();                   // ends current secondary CB and begins a fresh one on the same recorder
     void RecordBlocks(u32 rec);
     void Draw(u32 op, const u32* b, const CpuRead& cpu);
     void Dispatch(const u32* b, const CpuRead& cpu);

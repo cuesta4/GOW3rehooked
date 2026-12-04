@@ -27,6 +27,8 @@ using ChargedPressFn = void(PS4_SYSV_ABI*)(uintptr_t);
 ChargedPressFn original_charged_press;
 using EntrySensor = void(PS4_SYSV_ABI*)(const u8*, uintptr_t, int);
 EntrySensor original_entry_sensor;
+using BindSoundDefinitionFn = void(PS4_SYSV_ABI*)(u8*, const u8*, const u8*);
+BindSoundDefinitionFn original_bind_sound_definition;
 struct CornerMotion { uintptr_t actor; __m128 offset; bool valid{}; };
 thread_local CornerMotion* corner_motion{};
 struct AirFrame { uintptr_t actor, context; __m128 offset; float weight; bool applied{}; };
@@ -35,6 +37,24 @@ thread_local AirFrame* air_frame{};
 uintptr_t MainActor() {
     const auto table = *Guest<const uintptr_t*>(0x44c098);
     return table ? *reinterpret_cast<const uintptr_t*>(table + 0x18) : 0;
+}
+
+uintptr_t ActorForHandle(u32 handle) {
+    const auto table = *Guest<const uintptr_t*>(0x44c098);
+    const auto slot = (handle >> 23) * 0x18;
+    if ((handle & 7) || !table || *reinterpret_cast<const u32*>(table + 8 + slot) != handle) return 0;
+    return *reinterpret_cast<const uintptr_t*>(table + 0x18 + slot);
+}
+
+void PS4_SYSV_ABI BindSoundDefinition(u8* sound, const u8* owner, const u8* bank) {
+    original_bind_sound_definition(sound, owner, bank);
+    // The turn event queues a one-shot. These banks mark it repeatable (#153).
+    // 053H is shared by HDS350 and HDS375. Bank IDs are stored little-endian.
+    if ((sound[0x3d] & 1) && bank &&
+        (!std::memcmp(bank + 0xc, "009O", 4) || !std::memcmp(bank + 0xc, "053H", 4)) &&
+        !std::memcmp(sound + 4, "SND_PUSHBLOCK_Rotate", sizeof("SND_PUSHBLOCK_Rotate"))) {
+        sound[0x3d] &= 0xfe;
+    }
 }
 
 // The forge approach replaces the active WAD list. Returning to the dock bypasses LoadHds125,
@@ -256,12 +276,7 @@ void PS4_SYSV_ABI ChargedPressUpdate(uintptr_t script) {
     const float dt = *Guest<const float*>(0x3cdca0);
     if (!(rate > 0.f) || !(dt > 0.f)) return;
 
-    const auto handle = *reinterpret_cast<const u64*>(script + 0xb0);
-    const auto table = *Guest<const uintptr_t*>(0x44c098);
-    if ((handle & 7) || !table) return;
-    const auto slot = ((handle >> 23) & 0x1ff) * 0x18;
-    if (*reinterpret_cast<const u32*>(table + 8 + slot) != u32(handle)) return;
-    const auto actor = *reinterpret_cast<const uintptr_t*>(table + 0x18 + slot);
+    const auto actor = ActorForHandle(*reinterpret_cast<const u32*>(script + 0xb0));
     if (!actor) return;
 
     const auto anim_comp = (*reinterpret_cast<uintptr_t(PS4_SYSV_ABI* const*)(uintptr_t)>(
@@ -336,25 +351,16 @@ u32 PS4_SYSV_ABI QueryLedgeSupport(__m128 start, __m128 end, u64 a, u64 b, u64 c
     std::memcpy(Guest<void*>(0x466330), &original, sizeof(original));
     return result;
 }
-} // namespace
-
-void GuardPushKickStall() {
+void GuardPushKickStall(uintptr_t actor, uintptr_t move, u32 hash, uintptr_t controller) {
     static uintptr_t tracked_move{};
     static u32 tracked_hash{};
     static float last_t = -1.f, stalled = 0.f;
     constexpr u32 kPushKick = 0x74698b11u, kPushKickExit = 0x35710e92u;
     const auto reset = [&] { tracked_move = 0; tracked_hash = 0; last_t = -1.f; stalled = 0.f; };
 
-    if (*Guest<const u32*>(0x44cbb0) != 5 || *Guest<const u32*>(0x420550) != 0) return reset();
-    const auto actor = MainActor();
-    const auto mc = actor ? *reinterpret_cast<const uintptr_t*>(actor + 0x250) : 0;
-    const auto move = mc ? *reinterpret_cast<const uintptr_t*>(mc + 0xd8) : 0;
-    const auto md = move ? *reinterpret_cast<const uintptr_t*>(move + 0xa8) : 0;
-    const u32 hash = md ? *reinterpret_cast<const u32*>(md + 0xc) : 0;
     if (hash != kPushKick && hash != kPushKickExit) return reset();
 
-    const auto anim_comp = *reinterpret_cast<const uintptr_t*>(actor + 0x508);
-    const auto anim = anim_comp ? *reinterpret_cast<const uintptr_t*>(anim_comp + 0xe0) : 0;
+    const auto anim = controller ? *reinterpret_cast<const uintptr_t*>(controller + 0xe0) : 0;
     const auto clip = anim ? *reinterpret_cast<const uintptr_t*>(anim + 0x40) : 0;
     if (!clip) return reset();
 
@@ -388,6 +394,83 @@ void GuardPushKickStall() {
     stalled = 0.f;
 }
 
+void GuardCrankStall(uintptr_t actor, u32 hash, uintptr_t controller) {
+    static uintptr_t recent_crank_actor{}, tracked_actor{}, tracked_crank{};
+    static float furthest{}, stalled{};
+    const auto reset = [&] { tracked_actor = tracked_crank = 0; furthest = stalled = 0.f; };
+    if (!controller) {
+        recent_crank_actor = 0;
+        return reset();
+    }
+
+    auto& index = *reinterpret_cast<u16*>(controller + 0x164);
+    auto& pending = *reinterpret_cast<u16*>(controller + 0x166);
+    auto& threshold = *reinterpret_cast<float*>(controller + 0xd4);
+    auto& flags = *reinterpret_cast<u32*>(actor + 0x4a8);
+    auto& motion = *reinterpret_cast<u32*>(actor + 0x1c0);
+    const u32 interaction = *reinterpret_cast<const u32*>(actor + 0x20c) & 0xff;
+    const auto crank = *reinterpret_cast<const uintptr_t*>(actor + 0x1f8);
+    constexpr u16 kKickStart = 0xbb, kKickReady = 0xbc, kKick = 0xbd, kNoIndex = 0xffff;
+    constexpr u32 kCrankEnd = 0x400, kSyncMotion = 0x2000, kInteractHeld = 0x100;
+    const bool attached = interaction == 2 && crank && (*reinterpret_cast<const u8*>(actor + 0x1c4) & 2);
+    const bool waiting = attached && (flags & kCrankEnd) && index != kKickReady;
+    const bool lost_sync = (attached || (interaction == 0 && actor == recent_crank_actor)) && (motion & kSyncMotion) &&
+                           !(*reinterpret_cast<const u32*>(actor + 0x4fc) & kInteractHeld) &&
+                           !ActorForHandle(*reinterpret_cast<const u32*>(actor + 0x240));
+    recent_crank_actor = (attached || lost_sync) ? actor : 0;
+    const bool queued = (interaction == 0 || interaction == 2) && index == kKick && threshold >= 1.f &&
+                        pending != kNoIndex && pending != index;
+    if (!waiting && !lost_sync && !queued) return reset();
+
+    constexpr u32 crank_moves[]{0xacc19255, 0x51546bac, 0xa1885ad7, 0xa1887271, 0x4ebfed1c, 0x4f4c5b5d, 0x4f4c73fb};
+    const bool crank_move = std::ranges::find(crank_moves, hash) != std::ranges::end(crank_moves);
+    const bool stale_queue = queued && crank_move;
+    if (!waiting && !stale_queue && !lost_sync) return reset();
+
+    if (actor != tracked_actor || crank != tracked_crank) {
+        tracked_actor = actor;
+        tracked_crank = crank;
+        furthest = stalled = 0.f;
+    }
+    const auto anim = *reinterpret_cast<const uintptr_t*>(controller + 0xe0);
+    if (!lost_sync && !crank_move && anim && !(*reinterpret_cast<const u8*>(anim + 0x38) & 1)) {
+        const float time = *reinterpret_cast<const float*>(anim + 0x18);
+        if (time > furthest + 1e-4f) {
+            furthest = time;
+            stalled = 0.f;
+            return;
+        }
+    }
+    stalled += std::clamp(*Guest<const float*>(0x3cdca0), 0.f, 0.1f);
+    if (stalled < 0.25f) return;
+
+    // 012B13E0 skips the normal motion update even when its sync actor no longer resolves.
+    if (lost_sync) motion &= ~kSyncMotion;
+    // A rejected 0xbb kick can leave the crank loop playing while 01094FB0 waits for 0xbc. The remapped 0xbd kick
+    // can also leave a 1.0 gate in front of stand. Drop the stale selection and let the game detach normally (#156).
+    if (waiting || stale_queue) {
+        if (waiting) flags &= ~kCrankEnd;
+        if (pending == kKickStart || pending == kKick) pending = kNoIndex;
+        *reinterpret_cast<uintptr_t*>(controller + 0xc8) = 0;
+        threshold = 0.f;
+        *reinterpret_cast<u16*>(controller + 0x162) = index = kNoIndex;
+    }
+    reset();
+}
+} // namespace
+
+void GuardPlayerStalls() {
+    const bool gameplay = *Guest<const u32*>(0x44cbb0) == 5 && *Guest<const u32*>(0x420550) == 0;
+    const auto actor = gameplay ? MainActor() : 0;
+    const auto mc = actor ? *reinterpret_cast<const uintptr_t*>(actor + 0x250) : 0;
+    const auto move = mc ? *reinterpret_cast<const uintptr_t*>(mc + 0xd8) : 0;
+    const auto md = move ? *reinterpret_cast<const uintptr_t*>(move + 0xa8) : 0;
+    const u32 hash = md ? *reinterpret_cast<const u32*>(md + 0xc) : 0;
+    const auto controller = actor ? *reinterpret_cast<const uintptr_t*>(actor + 0x508) : 0;
+    GuardPushKickStall(actor, move, hash, controller);
+    GuardCrankStall(actor, hash, controller);
+}
+
 void AddGameplayHooks(Detours& detours, const Config& config) {
     constexpr u8 ray[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
                        0x53, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00};
@@ -409,6 +492,8 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
     original_charged_press = reinterpret_cast<ChargedPressFn>(PrepareTrampoline(0x12bce0, charged_press));
     constexpr u8 resample_cut[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10};
     original_resample_cut = reinterpret_cast<ResampleCut>(PrepareTrampoline(0x14f890, resample_cut));
+    constexpr u8 bind_sound[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xd7, 0x49, 0x89, 0xf6};
+    original_bind_sound_definition = reinterpret_cast<BindSoundDefinitionFn>(PrepareTrampoline(0x1db8d0, bind_sound));
     detours.insert(detours.end(), {
         {0x156d10, reinterpret_cast<const void*>(QueryLedgeSupport)},
         {0x597a0, reinterpret_cast<const void*>(HangContact)},
@@ -418,6 +503,7 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
         {0x11180, reinterpret_cast<const void*>(EnterHadesRopeZone)},
         {0x12bce0, reinterpret_cast<const void*>(ChargedPressUpdate)},
         {0x14f890, reinterpret_cast<const void*>(ResampleCameraCut)},
+        {0x1db8d0, reinterpret_cast<const void*>(BindSoundDefinition)},
     });
     if (config.fps > 60) {
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,

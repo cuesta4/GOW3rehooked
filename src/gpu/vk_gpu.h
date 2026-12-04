@@ -169,9 +169,9 @@ public:
     // color targets), for the caller to store in guest memory.
     void SetReadback(std::function<std::uint64_t(std::uint64_t addr, const void* data, std::uint64_t size)> readback);
     // Live: the 128-byte occlusion query result blocks in [lo, hi) the CPU reads (8 {begin, end} pairs of sample counts).
-    // Their queries run on the GPU; counts are written into each frame's own query blocks upon GPU completion.
-    void SetQueries(std::uint64_t lo, std::uint64_t hi, std::uint64_t submit_id = 0);
-    void SetQueryCallback(std::function<void(std::uint64_t addr, std::uint64_t count, std::uint64_t submit_id)> on_query);
+    // Their queries run on the GPU; counts are written into each frame's own query blocks upon GPU completion, as
+    // {1, count + 1}: a block the CPU zeroed when it began the query reads nonzero once written.
+    void SetQueries(std::uint64_t lo, std::uint64_t hi);
     // The single-sampled color target at `base`; callable from any thread.
     bool FindTarget(std::uint64_t base, Surface& out);
     // Each of its queues idle, one at a time under that queue's own lock; callable from any thread. The worst result.

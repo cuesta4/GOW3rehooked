@@ -4,17 +4,27 @@
 01011340	HandleEntityZoneExit	Event 4 invokes the level exit sensor. HDS600 ExitSensor1 leads to evtDieGrp-evtDie (#130).
 01013a80	SendScriptActorMessage	Evaluates the level script message ID and queues it. HDS600 evtDieGrp-evtDie sends 0x2730 (#130).
 0103e500	UpdateCameraStack	Camera director blend stack (DAT_0144BF68): weights, blend times
+0104d9c0	DetachInteractionActor	Clears the player and object links and emits event 0x272d (#156)
+0104e5c0	QueueActorSoundEvent	Queues a move event's cue by hash on the actor's primary emitter (#153)
 01050160	SubtractActorHealth	Actor vtable+0x58. Clamps current HP (float +0x1CC) to [0, max HP (float +0x1D0)].
+010507e0	AttachInteractionActor	Links the player and object and sets the interaction mode (#156)
 0105f920	RebaseActor	vtable+0x28 rebase: copies the translation into actor+0xA0 and shifts +0x2E0/+0x150/+0xF0/+0x100 (#41)
 01073180	ActorController	actor's controller: actor+0x238 when actor+0x1C7 & 0x10
 0107c710	MoveCollisionStep	ledge/grapple release: candidate position in xmm0, collision query at 0107CAF4 (#41)
+01094720	SelectInteractionAnimation	Queues the crank loop or kick transition in the animation selector (#156)
+01094fb0	UpdateInteractionRelease	Releases the object or waits for its completion animation (#156)
+0109e820	UpdateActorMotionSound	Starts or stops a cue according to actor displacement. Handles SND_PUSHPULL_LP on the water puzzle pillar (#153).
+010cb650	SelectMotionAnimation	Updates the selector index even if the selected move cannot play (#156)
+010cb8a0	AdvanceMotionAnimation	Reads the current clip ratio and applies queued transitions that reach their threshold (#156)
+010e1810	DispatchMoveEvents	Dispatches timed move events. The call at 010E22CF queues SND_PUSHBLOCK_Rotate on the pillar (#153).
 010e7840	ApplyActorDamage	Damage in xmm0, target combat context in rdi. Reads actor from context+0x20 and calls its damage vfunc.
+010e9660	ApplyMoveBranch	Resolves the branch's clip before installing the new move (#156)
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
 01145720	SetHolderAnimTime	Sets every controller's layer time of an anim holder (holder+0x38 list)
 0114f890	ResampleCameraCut	Resamples a pose off a 30 Hz key span holding a camera cut (ctl+0xF0[ctl+0x12C] channel fractional): half a key before or 1.5 after; port keeps the frame's channel (#cut A-B-A)
 01150c60	EvaluateAnimController	Anim controller evaluation (ICE AnimateJoints); sets ctl+0x128 = floor(cut channel) from the last evaluation
-011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta (detoured by the port for #116)
+011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta
 011538d0	UpdateCutResample	Per holder: if pose+0x42&4 and ctl+0x12C>=0 calls ResampleCameraCut
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
@@ -29,6 +39,9 @@
 011c99b0	TextureHeapStreamerUpdate	Non-blocking check on label slot 0x16 (DAT_024f18a4), then defrags/streams texture heap and emits next slot 0x16 EOP
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011cc470	FinalizeCamera	Camera world matrix (cam+0x180, eye +0x1B0) from its scene node
+011d7cf0	QueueEmitterSoundByHash	Resolves a sound definition by hash and links a new entry at emitter+0x98 (#153)
+011d8230	UpdateSoundEmitter	Retains entries with sound flags +0x3D bit 0 and starts a new Scream handle when the previous one ends (#153)
+011db8d0	BindSoundDefinitionToBank	Writes the Scream bank pointer and copies the bank's repeat flag to sound definition +0x3D bit 0 (#153)
 011ea670	RunFrame	frame loop (detoured by the port)
 011ef9e0	StepFrame	frame step (detoured by the port)
 011efe10	SetFrameRate	rate 013CDC80, int rate 02A77F30, dt 013CDCA0 = 1/rate and the 4 channels 013CDCB0 (detoured by the port)
@@ -37,7 +50,11 @@
 011f07d0	WaitGpuFrame	waits until the GPU frame label [024B92F0] >= frame counter 02A780A4 + arg (-1 from 011F0930), polling usleep(30); accumulates the wait TSC in 02A78098
 011f0930	FrameGpuSync	RunFrame mid-frame: WaitGpuFrame(-1) when mode > 1, then job kicks
 0120c350	PadRead	scePadReadState -> PS3-style mask + pressures
+01245be0	ScreamPlayBankSound	Starts a sound by bank and index and returns its handle (#153)
+01247cf0	ScreamBankSoundLoopFlag	Reads bit 0 of the bank entry's 16-bit flags. OLY900 index 64 has this bit set (#153).
+012b13e0	UpdateSynchronizedActor	Alternate actor update for motion flags & 0x2000. Requires actor+0x240 to resolve to the sync partner (#156)
 012b66c0	HandleActorDamageMessage	Message 0x2730 applies 10000 damage and 0x272A takes the amount from message+4.
+01356f70	GodRaysSunGridPixels	f32 96: FxGodRaysRender passes (96/W, 96/H) to the sun window pass, whose 11x11 depth taps sit this/32 px apart; patched to 2% of a 16:9 width (memory_patcher.cpp)
 014203d0	InShell	Script global 0x111; main menu is open
 014203d4	InPauseMenu	Script global 0x112; pause menu is open
 014203d8	InPowerUpMenu	Script global 0x113; power-up menu is open

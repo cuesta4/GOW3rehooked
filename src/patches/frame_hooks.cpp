@@ -50,7 +50,7 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
     }
 #endif
     HoldSlowMotionOnset();
-    GuardPushKickStall();
+    GuardPlayerStalls();
     PromptModels::Update();
     original_frame_loop(mode);
 }
@@ -432,16 +432,15 @@ void HoldSlowMotionOnset() {
     target = holding ? 1 : scale, applied = std::max(target, 0.001f), inverse = 1 / applied;
 }
 
-// fxGodRays reads its occlusion query buffer (DAT_0146a8e8) during update (~0.94 ms), before the GPU finishes frame
-// N-2, while rendering consumes the count later (~1.90 ms) and overwrites the slot. Refresh the list from the latest
-// retired query results (or the last known count per light ID if a GPU spike ran past 1.90 ms) right before rendering.
+// fxGodRays reads its occlusion query blocks (DAT_0146a8e8) during update (~0.94 ms), before the GPU finishes frame
+// N-2, while rendering consumes the count later (~1.90 ms). Right before rendering, recount each light from its block
+// once the renderer wrote it (begin 1, vk_gpu.h SetQueries), or keep the last known count per light ID while unwritten.
 using GodRaysUpdateFn = void(PS4_SYSV_ABI*)(u64, u64, u64);
 GodRaysUpdateFn original_godrays_update;
 using GodRaysRenderFn = u64(PS4_SYSV_ABI*)(u64, u64);
 GodRaysRenderFn original_godrays_render;
 u32 godray_slot = 0, godray_prev_count = 0;
 u8 godray_prev_ids[32][16]{};
-u64 godray_last_submit[2]{0, 0};
 struct RayCache {
     u64 lo;
     u16 hi;
@@ -460,8 +459,8 @@ void PS4_SYSV_ABI OnGodRaysUpdate(u64 a0, u64 a1, u64 a2) {
 u64 PS4_SYSV_ABI OnGodRaysRender(u64 param_1, u64 param_2) {
     if (param_2 == 0) {
         if (u8* node = *Guest<u8**>(0x46a8d0)) {
-            const u64 expected = godray_last_submit[godray_slot];
-            for (u8* cur = node; cur; cur = *reinterpret_cast<u8**>(cur + 0x58)) {
+            const u64* blocks = *Guest<const u64* const*>(0x46a8e8);
+            for (u8* cur = node; cur && blocks; cur = *reinterpret_cast<u8**>(cur + 0x58)) {
                 const u64 id_lo = *reinterpret_cast<const u64*>(cur + 0x40);
                 const u16 id_hi = *reinterpret_cast<const u16*>(cur + 0x48);
                 for (u32 idx = 0; idx < godray_prev_count; ++idx) {
@@ -470,23 +469,21 @@ u64 PS4_SYSV_ABI OnGodRaysRender(u64 param_1, u64 param_2) {
                     std::memcpy(&prev_lo, godray_prev_ids[idx], sizeof(prev_lo));
                     std::memcpy(&prev_hi, godray_prev_ids[idx] + 8, sizeof(prev_hi));
                     if (id_lo != prev_lo || id_hi != prev_hi) continue;
-                    u32 count = 0;
-                    if (GpuThread::GodRayCount(godray_slot * 32u + idx, expected, count)) {
-                        auto it = std::find_if(ray_cache.begin(), ray_cache.end(), [&](const RayCache& c) { return c.lo == id_lo && c.hi == id_hi; });
-                        if (it != ray_cache.end()) it->count = count;
-                        else {
+                    const u64* q = blocks + (godray_slot * 32u + idx) * 16u;  // 8 {begin, end} pairs, as FUN_011a4ed0 sums
+                    auto it = std::find_if(ray_cache.begin(), ray_cache.end(), [&](const RayCache& c) { return c.lo == id_lo && c.hi == id_hi; });
+                    if (q[0] && q[1]) {
+                        u64 count = 0;
+                        for (u32 p = 0; p < 8; ++p) count += q[2 * p + 1] - q[2 * p];
+                        if (it == ray_cache.end()) {
                             if (ray_cache.size() >= 64) ray_cache.erase(ray_cache.begin());
-                            ray_cache.push_back({id_lo, id_hi, count});
+                            it = ray_cache.insert(ray_cache.end(), {id_lo, id_hi, 0});
                         }
-                        *reinterpret_cast<u16*>(cur + 0x54) = u16(std::min<u32>(count, 0xFFFFu));
-                    } else if (auto it = std::find_if(ray_cache.begin(), ray_cache.end(), [&](const RayCache& c) { return c.lo == id_lo && c.hi == id_hi; });
-                               it != ray_cache.end()) {
-                        *reinterpret_cast<u16*>(cur + 0x54) = u16(std::min<u32>(it->count, 0xFFFFu));
+                        it->count = u32(std::min<u64>(count, 0xFFFFu));
                     }
+                    if (it != ray_cache.end()) *reinterpret_cast<u16*>(cur + 0x54) = u16(it->count);
                     break;
                 }
             }
-            godray_last_submit[godray_slot] = GpuThread::Submitted() + 1;
         }
     }
     return original_godrays_render(param_1, param_2);

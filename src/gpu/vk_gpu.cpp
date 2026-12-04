@@ -424,10 +424,7 @@ bool Renderer::Init(const External& e, std::string& error) {
 void Renderer::SetTracker(std::function<bool(std::uint64_t, std::uint64_t)> track) { d->track = std::move(track); }
 void Renderer::SetReadObserver(void (*observe)(std::uint64_t, std::uint64_t)) { d->read_observer = observe; }
 void Renderer::SetReadback(std::function<std::uint64_t(std::uint64_t, const void*, std::uint64_t)> readback) { d->readback = std::move(readback); }
-void Renderer::SetQueries(std::uint64_t lo, std::uint64_t hi, std::uint64_t submit_id) { d->query_lo = lo, d->query_hi = hi, d->query_submit = submit_id; }
-void Renderer::SetQueryCallback(std::function<void(std::uint64_t addr, std::uint64_t count, std::uint64_t submit_id)> on_query) {
-    d->on_query = std::move(on_query);
-}
+void Renderer::SetQueries(std::uint64_t lo, std::uint64_t hi) { d->query_lo = lo, d->query_hi = hi; }
 void Renderer::SetAnisotropy(unsigned level) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(d->pd, &properties);
@@ -463,10 +460,12 @@ Stats& Renderer::GetStats() {
 void Renderer::Impl::Query(u64 a) {
     FlushStores();
     EndRendering(false);
-    if (!(a & 8) && !query_open && query_blocks.size() < kRays)
+    if (!(a & 8) && !query_open && query_blocks.size() < kRays) {
+        if (caps.reset_cmd_after_depth && cmd_had_depth) RotateCmdBuffer();
         vkCmdBeginQuery(cmd, query_pool[slot], (u32)query_blocks.size(), VK_QUERY_CONTROL_PRECISE_BIT), query_blocks.push_back(a), query_open = true;
-    else if (a & 8 && query_open)
+    } else if (a & 8 && query_open) {
         vkCmdEndQuery(cmd, query_pool[slot], (u32)query_blocks.size() - 1), query_open = false;
+    }
 }
 
 // A mesh query's dump. The begin numbers it in walk order (the walk maps its block to it) and leaves it to the next draw,
@@ -668,6 +667,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         };
         if (same && !conflict()) return use();
         EndRendering(false);
+        if (caps.reset_cmd_after_depth && !depth && cmd_had_depth && !query_open) RotateCmdBuffer();
         bool raw = conflict(), war = false, waw = false;
         for (const Target* t : color)
             if (t) war |= In(hz.r, t->t.img), waw |= In(hz.w, t->t.img);
@@ -707,6 +707,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             TempLabel(cmd, std::format("pass c0 {:x} {}x{} z {:x}", color[0] ? color[0]->base : 0, rw, rh, depth ? depth->base : 0).c_str());
         TempCheck(cmd, 1, (color[0] ? color[0]->base : depth ? depth->base : 0) >> 8);
         vkCmdBeginRendering(cmd, &ri);
+        if (depth) cmd_had_depth = true;
         clear_pending &= ~load_clear;  // a later texture upload may reopen this pass without clearing again
         color_clear_pending = false;
         std::copy(color_view, color_view + 8, bound_color), bound_depth = depth, rendering = true;
@@ -755,6 +756,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             ri.renderArea = {{0, 0}, {clear_apart->w, clear_apart->h}}, ri.layerCount = 1, ri.pDepthAttachment = &da[0];
             ri.pStencilAttachment = clear_apart->stencil ? &da[1] : nullptr;
             vkCmdBeginRendering(cmd, &ri);
+            cmd_had_depth = true;
             if (!full_depth_clear) clear(clear_apart, sc);
             clear_pending = 0;
             vkCmdEndRendering(cmd);
@@ -1346,7 +1348,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
 
 // ---- Parallel recording, retirement and submission ----
 
-VkCommandBuffer Renderer::Impl::Secondary(u32 rec) {
+VkCommandBuffer Renderer::Impl::BeginSecondary(u32 rec) {
     Recorder& w = recorders[rec];
     if (w.used[slot] == w.cbs[slot].size()) {
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, w.pool[slot], VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1};
@@ -1357,8 +1359,28 @@ VkCommandBuffer Renderer::Impl::Secondary(u32 rec) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, &ii};
     vkBeginCommandBuffer(c, &bi);
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-    dyn = {}, rendering = false, hz.Reset(), pass_w.clear();
+    dyn = {}, rendering = false, cmd_had_depth = false;
     return c;
+}
+
+VkCommandBuffer Renderer::Impl::Secondary(u32 rec) {
+    hz.Reset(), pass_w.clear();
+    return BeginSecondary(rec);
+}
+
+void Renderer::Impl::RotateCmdBuffer() {
+    if (split_block) {
+        TempLabelEnd(cmd);
+        vkEndCommandBuffer(cmd);
+        split_block->prior_cbs.push_back(cmd);
+        cmd = BeginSecondary(split_rec);
+        split_block->cb = cmd;
+        if (temp_label_begin) TempLabel(cmd, split_block->serial ? "serial" : "block");
+    } else {
+        vkEndCommandBuffer(cmd);
+        vkCmdExecuteCommands(primary, 1, &cmd);
+        cmd = BeginSecondary(split_rec);
+    }
 }
 
 // Takes the parallel blocks not yet taken, any order: each from its registers, seeing the GPU writes before its cut.
@@ -1370,7 +1392,7 @@ void Renderer::Impl::RecordBlocks(u32 rec) {
         if (b.serial) continue;
         ClearOwnWrites();
         const auto t = std::chrono::steady_clock::now();
-        cmd = Secondary(rec), LoadRegs(block_regs[b.regs]), horizon = b.horizon, synced.clear(), block_now = &b, block_discovered = false;
+        cmd = Secondary(rec), LoadRegs(block_regs[b.regs]), horizon = b.horizon, synced.clear(), block_now = split_block = &b, split_rec = rec, block_discovered = false;
         if (temp_label_begin) TempLabel(cmd, std::format("block {} draws {}", k, b.draws).c_str());
         TempCheck(cmd, 2, k);
         if (b.copy.second) CopyQueries(b.copy);
@@ -1384,7 +1406,7 @@ void Renderer::Impl::RecordBlocks(u32 rec) {
         if (rendering) b.open = true, b.tail.depth = bound_depth, std::copy(bound_color, bound_color + 8, b.tail.color);
         EndRendering(false);
         SaveHazards(b);
-        block_now = nullptr;
+        block_now = split_block = nullptr;
         TempLabelEnd(cmd);
         vkEndCommandBuffer(cmd);
         b.cb = cmd;
@@ -1414,9 +1436,8 @@ std::function<void()> Renderer::Impl::PublishFlightLocked() {
                               flight.query_counts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     if (!flight.replay && readback)
         for (size_t k = 0; k < std::min(flight.query_blocks.size(), flight.query_counts.size()); ++k) {
-            const u64 block[16]{0, flight.query_counts[k]};  // 8 {begin, end} pairs: one count
+            const u64 block[16]{1, flight.query_counts[k] + 1};  // 8 {begin, end} pairs: one count, nonzero once written
             readback(flight.query_blocks[k], block, sizeof(block));
-            if (on_query) on_query(flight.query_blocks[k], flight.query_counts[k], flight.query_submit);
         }
     flight.rb_hashes.clear();
     if (!flight.replay && readback)
@@ -1620,6 +1641,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     vkResetCommandBuffer(r.primary, 0);
     vkBeginCommandBuffer(r.primary, &bi);
     r.cmd = r.primary, r.tables_used = 0, r.draw_seq = 0, r.dyn = {}, r.lin_syncs.clear(), r.stage_sends.clear(), Impl::hz.Reset(), Impl::pass_w.clear();
+    Impl::cmd_had_depth = false, Impl::split_block = nullptr, Impl::split_rec = 0;
     for (auto& w : r.recorders) vkResetCommandPool(r.dev, w.pool[r.slot], 0), w.used[r.slot] = 0;
     ++r.frame;
     GOW3_DIAG Impl::temp_bars[0] = Impl::temp_bars[1] = 0;
@@ -1726,8 +1748,9 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     std::chrono::steady_clock::time_point temp_walked{}, temp_recorded{};
     const auto saved_regs = r.stats.replay ? std::make_unique<Impl::Regs>() : nullptr;
     if (saved_regs) Impl::SaveRegs(*saved_regs);
-    if (r.threads.empty() || r.stats.trace || r.prof) {  // serial: everything in the primary
-        vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
+    if (r.threads.empty() || r.stats.trace || r.prof) {  // serial: everything in the primary (or secondary CBs when rotating after depth)
+        if (r.caps.reset_cmd_after_depth) r.cmd = r.Secondary(0), Impl::split_block = nullptr, Impl::split_rec = 0;
+        else vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
             if (Impl::Effect(op)) r.Collect(op, b);
             switch (op) {
@@ -1767,7 +1790,13 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             }
         });
         if (r.query_open) r.Query(8);
-        r.FlushStores(), r.EndRendering(), Impl::Barrier(r.cmd);  // the next frame starts after this one
+        r.FlushStores(), r.EndRendering();
+        if (r.caps.reset_cmd_after_depth) {
+            vkEndCommandBuffer(r.cmd);
+            vkCmdExecuteCommands(r.primary, 1, &r.cmd);
+            r.cmd = r.primary;
+        }
+        Impl::Barrier(r.primary);  // the next frame starts after this one
     } else {
         // Parallel: this walk applies the registers, records itself dispatches, draws to linear targets (the GPU writes
         // that order what follows) and the queries the CPU reads with their draws (both ends in one command buffer), and
@@ -1781,7 +1810,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         u32 nregs = 0;  // parallel blocks opened
         size_t ci = 0;
         double cost = 0;
-        auto end_serial = [&] { r.FlushStores(), r.EndRendering(false), Impl::SaveHazards(r.blocks.back()), r.TempLabelEnd(r.cmd), vkEndCommandBuffer(r.cmd); };
+        auto end_serial = [&] {
+            r.FlushStores(), r.EndRendering(false), Impl::SaveHazards(r.blocks.back()), r.TempLabelEnd(r.cmd), vkEndCommandBuffer(r.cmd);
+            r.blocks.back().cb = r.cmd, Impl::split_block = nullptr;
+        };
         auto open = [&](Impl::Pos at, bool serial) {
             if (!r.blocks.empty()) {
                 r.blocks.back().to = at;
@@ -1789,8 +1821,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             }
             Impl::Block& b = r.blocks.emplace_back();
             b.from = at, b.to = end, b.serial = serial, b.horizon = r.gpu_writes.size();
-            if (serial) b.cb = r.cmd = r.Secondary(last), r.TempLabel(r.cmd, "serial"), r.TempCheck(r.cmd, 3, r.blocks.size() - 1);
-            else {
+            if (serial) {
+                b.cb = r.cmd = r.Secondary(last), Impl::split_block = &b, Impl::split_rec = last;
+                r.TempLabel(r.cmd, "serial"), r.TempCheck(r.cmd, 3, r.blocks.size() - 1);
+            } else {
                 if (b.regs = nregs++; b.regs == r.block_regs.size()) r.block_regs.emplace_back();
                 Impl::SaveRegs(r.block_regs[b.regs]);
             }
@@ -1885,7 +1919,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 }
                 r.TempLabelEnd(r.primary);
             }
-            if (!b.cb) continue;
+            if (!b.cb && b.prior_cbs.empty()) continue;
             // What the block did before its first full barrier against what is pending: a full barrier for a written
             // target sampled, the attachment barrier for one written again or overwritten after shader reads.
             // Its vertex shaders sampling a target written before: a barrier for every stage.
@@ -1915,7 +1949,8 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             for (VkImage x : b.out_w) Impl::Add(pend_w, x);
             for (VkImage x : b.out_r) Impl::Add(pend_r, x);
             if (b.serial || b.started) left_open = nullptr;
-            cbs.push_back(b.cb);
+            for (VkCommandBuffer c : b.prior_cbs) cbs.push_back(c);
+            if (b.cb) cbs.push_back(b.cb);
             if (b.open) left_open = &b;
         }
         execute();
@@ -2135,7 +2170,6 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         std::scoped_lock lk(r.flight_publish_lock);
         r.flight.busy = true, r.flight.published = false, r.flight.replay = r.stats.replay;
         r.flight.queries = (u32)r.query_blocks.size(), r.flight.frame = r.frame;
-        r.flight.query_submit = r.query_submit;
         r.flight.timeline_val = (r.timeline && next_tv) ? next_tv : 0;
         r.flight.query_blocks.swap(r.query_blocks);
         r.flight.on_retired = {};

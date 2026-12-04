@@ -36,6 +36,7 @@ struct DynamicCaps {
     bool depth_bounds = false;                       // VkPhysicalDeviceFeatures::depthBounds
     bool storage_image_read_without_format = false;  // VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat
     bool signed_zero_inf_nan_preserve = false;       // VkPhysicalDeviceFloatControlsProperties::shaderSignedZeroInfNanPreserveFloat32
+    bool reset_cmd_after_depth = false;              // Intel Windows proprietary: depthless vkCmdBeginRendering leaves hasDepthStencil set
 };
 
 // Always-active runtime override from GOW3_SHADER_PATH (independent of GOW3_DEBUG).

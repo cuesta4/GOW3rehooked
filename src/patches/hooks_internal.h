@@ -27,7 +27,7 @@ void* PrepareTrampoline(u64 rva, std::span<const u8> prologue, u32 branch = 0);
 void AddFrameHooks(Detours& detours, const Config& config);
 void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, const Config& config);
 void AddGameplayHooks(Detours& detours, const Config& config);
-void GuardPushKickStall();
+void GuardPlayerStalls();
 void AddDisplayHooks(Detours& detours, const Config& config);
 void AddDisplayPatches(std::vector<MemoryPatch>& patches);
 void AddDiagnosticHooks(Detours& detours);
