@@ -602,7 +602,12 @@ void Renderer::Impl::SpecifySlots(Prepared& p) {
 }
 
 u64 ProgramKey(Gcn::Stage stage, u64 code_hash, u64 fetch_hash, u32 rsrc2, bool probe, bool boom) {
-    if (stage == Gcn::Stage::Pixel && code_hash == Gcn::MotionBlurCodeHash()) code_hash ^= 0x6d6f74696f6e3031ull;
+    if (stage == Gcn::Stage::Pixel) {
+        if (code_hash == Gcn::MotionBlurCodeHash()) code_hash ^= 0x6d6f74696f6e3031ull;
+        else if (code_hash == Gcn::ParticleDistortionCodeHash()) code_hash ^= 0x7064697374303031ull;
+        else if (code_hash == Gcn::ParticleSoft1CodeHash()) code_hash ^= 0x70736f6674303031ull;
+        else if (code_hash == Gcn::ParticleDiffuse1CodeHash()) code_hash ^= 0x7064696666303031ull;
+    }
     if (stage == Gcn::Stage::Compute && code_hash == Gcn::SplitMulHiCodeHash()) code_hash ^= 0x6d756c6869303031ull;
     const u64 hashes[2]{code_hash, fetch_hash};
     // Probe and exploded-vertex variants apart: each writes its own record, which only its frames push.

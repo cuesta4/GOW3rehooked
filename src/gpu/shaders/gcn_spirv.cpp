@@ -33,8 +33,13 @@ struct Gen : Ops {
     std::string error;
     const bool ps = in.stage == Stage::Pixel;
     const u32 res = a.const_dwords;  // the slots' place in the draw table
-    const bool motion_blur = ps && ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes()) == MotionBlurCodeHash();
-    const bool split_mul_hi = in.stage == Stage::Compute && ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes()) == SplitMulHiCodeHash();
+    const u64 code_hash = ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes());
+    const bool motion_blur = ps && code_hash == MotionBlurCodeHash();
+    const bool split_mul_hi = in.stage == Stage::Compute && code_hash == SplitMulHiCodeHash();
+    const bool particle_distortion = ps && code_hash == ParticleDistortionCodeHash();
+    const bool particle_soft1 = ps && code_hash == ParticleSoft1CodeHash();
+    const bool particle_diffuse1 = ps && code_hash == ParticleDiffuse1CodeHash();
+    bool distort_skip_srgb = false;
 
 
     // Registers: variables of main, created on first use.
@@ -1428,7 +1433,7 @@ void Gen::Mimg(const Inst& i) {
     case Dim::D3: { const Id x = fa(), y = fa(); coords = v3(x, y, fa()); break; }
     default: { const Id x = fa(), y = fa(); coords = CubeDir(x, y, fa()); break; }
     }
-    const Id level = lod ? fa() : lz ? CF(0.f) : Id(0);
+    const Id level = lod ? fa() : (lz || (particle_distortion && i.pc == 64) || (particle_soft1 && i.pc == 30)) ? CF(0.f) : Id(0);
     if (clampv) a_next++;
     if ((unorm || spec[i.smp].unnormalized) && kind <= 2) {
         if (kind <= 1) {
@@ -1484,18 +1489,22 @@ void Gen::Mimg(const Inst& i) {
     else e = R(spv::OpImageSampleExplicitLod, vec4t, sampled, coords, 0x2u, CF(0.f));
     // FORCE_DEGAMMA (shadPS4 ApplyForceDegamma): after the filter, the swizzled texel's RGB goes sRGB -> linear, alpha untouched.
     if (cls == 0 && spec[i.smp].degamma && !t.srgb && (dmask & 7)) {
-        Id comps[4];
-        for (u32 c = 0; c < 4; ++c) comps[c] = Extract(tF32, e, c);
-        // Above the linear piece, a minimax polynomial of the sRGB curve: under 0.15% off, less than one 8-bit step, without the pow.
-        static constexpr float k[]{0.000953839544f, 0.0311568489f, 0.540141674f, 0.571112918f, -0.144809437f};
-        for (u32 c = 0; c < 3; ++c)
-            if (dmask >> c & 1) {
-                const Id x = comps[c];
-                Id hi = CF(k[4]);
-                for (int n = 3; n >= 0; --n) hi = FAdd(FMul(hi, x), CF(k[n]));
-                comps[c] = SelF(FGt(x, CF(0.04045f)), hi, FMul(x, CF(1.f / 12.92f)));
-            }
-        e = R(spv::OpCompositeConstruct, tV4F, comps[0], comps[1], comps[2], comps[3]);
+        if (particle_distortion && i.pc == 64) {
+            distort_skip_srgb = true;  // pc=67..105 immediately re-encodes linear -> sRGB
+        } else {
+            Id comps[4];
+            for (u32 c = 0; c < 4; ++c) comps[c] = Extract(tF32, e, c);
+            // Above the linear piece, a minimax polynomial of the sRGB curve: under 0.15% off, less than one 8-bit step, without the pow.
+            static constexpr float k[]{0.000953839544f, 0.0311568489f, 0.540141674f, 0.571112918f, -0.144809437f};
+            for (u32 c = 0; c < 3; ++c)
+                if (dmask >> c & 1) {
+                    const Id x = comps[c];
+                    Id hi = CF(k[4]);
+                    for (int n = 3; n >= 0; --n) hi = FAdd(FMul(hi, x), CF(k[n]));
+                    comps[c] = SelF(FGt(x, CF(0.04045f)), hi, FMul(x, CF(1.f / 12.92f)));
+                }
+            e = R(spv::OpCompositeConstruct, tV4F, comps[0], comps[1], comps[2], comps[3]);
+        }
     }
     if (motion_blur && i.pc == 14) {
         // Move the frame-rate compensation ahead of the velocity clamp; preserve the original sample at 60 Hz.
@@ -1735,9 +1744,19 @@ void Gen::Op(const Inst& i, bool last, bool loop) {
 }
 
 void Gen::OneInst(const Inst& i, bool last, bool loop) {
+    if (particle_distortion && distort_skip_srgb && i.pc >= 67 && i.pc <= 105) return;
     if (!lane_masks.empty() && (p.labels.count(i.pc) || WritesExec(i) || IsBranch(i))) lane_masks.clear();
     touched.clear(), lane_set.clear();
     Op(i, last, loop);
+    if (particle_distortion && i.pc == 50) {
+        const IfCtx c = IfBegin(FLt(Fu(LdU(Vr(0))), CF(0.5f / 255.f)));
+        b.Kill();
+        IfEnd(c);
+    } else if (particle_diffuse1 && i.pc == 43) {
+        const IfCtx c = IfBegin(FGt(CF(0.f), FAdd(Fu(LdU(Vr(0))), CF(-0.01f))));
+        b.Kill();
+        IfEnd(c);
+    }
     // A pair stored by any other path (scalar loads, moves, lane reads) holds something else now.
     if (!lane_masks.empty())
         std::erase_if(lane_masks, [&](const auto& e) {
@@ -1817,6 +1836,27 @@ bool Gen::Block(size_t from, size_t to, bool emit) {
             continue;
         }
         const Inst& i = I[k];
+        if (particle_soft1 && i.pc == 26 && k + 3 < to && I[k + 1].pc == 27 && I[k + 2].pc == 28 && I[k + 3].pc == 29) {
+            if (emit) {
+                const IfCtx c = IfBegin(FGt(CF(0.f), Fu(LdU(Vr(7)))));
+                b.Kill();
+                IfEnd(c);
+            }
+            k += 4;
+            continue;
+        }
+        if (particle_soft1 && i.pc == 147) {
+            ++k;
+            continue;
+        }
+        if (particle_diffuse1 && i.pc == 106 && k + 3 < to && I[k + 1].pc == 107 && I[k + 2].pc == 108 && I[k + 3].pc == 109) {
+            k += 4;
+            continue;
+        }
+        if (particle_diffuse1 && i.pc == 126) {
+            ++k;
+            continue;
+        }
         if (!IsBranch(i)) {
             if (emit) OneInst(i, k + 1 == I.size(), false);
             ++k;

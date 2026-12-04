@@ -38,6 +38,10 @@ inline std::uint64_t SplitMulHiCodeHash() { return Gpu::PieceHash::UsesAes() ? 0
 // R_FX depth-fog composite: decodes the scene (WhiteBuffer, sampler FORCE_UNNORMALIZED) and fogs it by depth (normalized
 // sampler), both at its one interpolant.
 inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xad42431c3ee677e5ull : 0xbf5405573f1a0f3dull; }
+// R_FX particle shaders: early discard, explicit Lod 0 on 1-mip targets, and redundant sRGB/WQM elimination.
+inline std::uint64_t ParticleDistortionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbc027c52a0f99b41ull : 0xcfb699171cbda853ull; }
+inline std::uint64_t ParticleSoft1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x2be83e9b3760e0d3ull : 0x27a0de0a3f150121ull; }
+inline std::uint64_t ParticleDiffuse1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1aa9f792f32d6f3full : 0xf71539b44336e0c4ull; }
 
 // User data register `reg`, then `depth` loads through the 64-bit pointer at the current place plus `offset[i]` bytes.
 struct Path {

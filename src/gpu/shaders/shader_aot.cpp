@@ -88,8 +88,13 @@ bool LoadKept(const std::filesystem::path& path, u64 stamp, std::vector<Kept>& o
         std::memcpy(v.recipe.fetch.data(), bytes.data() + at + spec_bytes, fetch_bytes);
         at += spec_bytes + fetch_bytes;
         v.key = fixed.key, v.code_start = fixed.code_start, v.fetch_start = fixed.fetch_start;
-        // Refresh the translation key in existing contracts after the multiply lowering changed.
-        if (v.recipe.h.stage == u8(Gcn::Stage::Compute) && v.recipe.h.code_hash == Gcn::SplitMulHiCodeHash()) v.key = v.recipe.Key();
+        // Refresh the translation key in existing contracts after lowering changes.
+        if ((v.recipe.h.stage == u8(Gcn::Stage::Compute) && v.recipe.h.code_hash == Gcn::SplitMulHiCodeHash()) ||
+            (v.recipe.h.stage == u8(Gcn::Stage::Pixel) &&
+             (v.recipe.h.code_hash == Gcn::ParticleDistortionCodeHash() ||
+              v.recipe.h.code_hash == Gcn::ParticleSoft1CodeHash() ||
+              v.recipe.h.code_hash == Gcn::ParticleDiffuse1CodeHash())))
+            v.key = v.recipe.Key();
         v.file = fixed.file, v.paths = fixed.paths, v.code_size = fixed.code_size, v.fetch_size = fixed.fetch_size;
     }
     return at == bytes.size() || (out.clear(), false);
