@@ -1677,12 +1677,12 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (!r.stats.replay) {
         if (const u32 pressed = r.PressureAge(); r.frame % 64 == 0 || r.evict_soon || pressed)
             Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] {
-                if (!r.evict_soon) return r.EvictTextures(pressed ? pressed : 64);
+                if (!r.evict_soon) return r.EvictTextures(pressed ? pressed : 64, false, pressed != 0);
                 const u32 cap = r.evict_binding >= kStorageBinding ? kStorage : kTextures;
                 if (r.free_elements[r.evict_binding].size() < cap / 8)
                     for (u32 age : {16u, 4u, 1u})
                         if (r.EvictTextures(age), r.free_elements[r.evict_binding].size() >= cap / 8) break;
-                if (pressed) r.EvictTextures(pressed);
+                if (pressed) r.EvictTextures(pressed, false, true);
             }), r.evict_soon = false;
         if (r.frame % (r.Pressed() ? 32 : 128) == 0) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.CompactImageBlocks(); });
     }

@@ -154,6 +154,9 @@ struct Renderer::Impl {
     // Integrated GPU with VK_EXT_memory_budget: its device-local heap is a carve-out of the same RAM (1 GiB by default on the
     // Steam Deck), so DeviceType takes the largest heap once that budget is spent.
     bool uma_budget = false;
+    // Discrete GPU with <= 4 GiB VRAM and a budget (issue #163: GT 1030, 2 GB): DeviceType sends guest textures to system
+    // memory once VRAM is within an eighth of its budget; targets and the mirror keep VRAM.
+    bool vram_spill = false;
     bool uma_single_heap = false;  // integrated GPU with one DEVICE_LOCAL+HOST_VISIBLE heap
     bool use_stage_dev = true;     // false on integrated GPUs (host and device heaps are the same RAM): stage -> mirror directly
     bool direct_tables = false;    // single-heap UMA: write draw tables directly into host-visible device memory
@@ -177,9 +180,11 @@ struct Renderer::Impl {
             if (bits >> i & 1 && (mem.memoryTypes[i].propertyFlags & want) == want) return i;
         return ~0u;
     }
-    u32 DeviceType(u32 bits, VkDeviceSize size);  // for `size` more bytes of device memory
-    // `sparse`: memory for the mirror's sparse binds, device-local only (never spilled to another heap).
-    VkDeviceMemory Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address, bool sparse = false);
+    u32 DeviceType(u32 bits, VkDeviceSize size, bool texture = false);  // for `size` more bytes of device memory
+    // `sparse`: memory for the mirror's sparse binds, device-local only (never spilled to another heap). `texture`: a guest
+    // texture (vram_spill).
+    VkDeviceMemory Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address, bool sparse = false, bool texture = false,
+                         u32* type_out = nullptr);
     // One-off command buffer, waited for.
     template <class F> void Once(F&& f) {
         std::scoped_lock res(res_lock);
@@ -456,6 +461,7 @@ struct Renderer::Impl {
         VkImageUsageFlags usage = 0;
         VkDeviceSize mem_offset = 0, mem_size = 0;  // mem_size: a range of an image block (ImageMemory), else mem is its own
         VkDeviceSize alloc_size = 0;                // the size of that own allocation
+        bool host = false;                          // vram_spill put it in system memory
     };
     std::vector<Tex> dummies;
     std::atomic<u64> dedicated_images{0};  // debug: device memory held outside image blocks (bytes)
@@ -631,7 +637,8 @@ struct Renderer::Impl {
     }
     // Guest textures unused for more than `age` frames: bindless elements freed (no frame samples them), views and images
     // destroyed by Reap once the frame being recorded has retired (it and the frame in flight may still copy from them).
-    void EvictTextures(u32 age, bool defer_elements = false);
+    // `vram`: for VRAM pressure, which those in system memory do not add to: they keep the usual 64 frames.
+    void EvictTextures(u32 age, bool defer_elements = false, bool vram = false);
     // Texture blocks left mostly empty (a level's textures went, a few survivors hold each one): the textures of the emptiest
     // are evicted, loaded again from guest memory on their next use into the fuller blocks, and the emptied blocks go back.
     void CompactImageBlocks();

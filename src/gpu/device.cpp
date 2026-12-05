@@ -780,6 +780,10 @@ void Renderer::Impl::LoadDeviceFunctions() {
         stage_chunk_size = 32ull << 20;
         temp_chunk_size = 16ull << 20;
     }
+    vram_spill = !integrated && has_budget && compact_memory;
+    // 2 GB of VRAM: 32 MB mirror chunks fit the gaps of a nearly full heap and leave less of the last one unused; 16 MB
+    // staging chunks halve their VRAM twins.
+    if (!integrated && mem.memoryHeaps[vram_heap].size <= (2560ull << 20)) chunk_size = chunk_used = 32ull << 20, stage_chunk_size = 16ull << 20;
     image_copy_via_temp = apu_paths || p13.maxBufferSize < kMirrorMax;  // before SetupMirror: against the largest mirror
 #define LOAD(var, name) var = (PFN_##name)vkGetDeviceProcAddr(dev, #name)
     if (caps.path == ShaderPath::Objects) {
@@ -886,10 +890,10 @@ void Renderer::Impl::TempDeviceReport(std::span<const VkQueueFamilyProperties> f
     Report(std::format("Subgroup: size {} (from {} to {}) stages {:x} sized stages {:x} operations {:x} quad in all stages {}", p11.subgroupSize, p13.minSubgroupSize,
                        p13.maxSubgroupSize, (u32)p11.subgroupSupportedStages, (u32)p13.requiredSubgroupSizeStages, (u32)p11.subgroupSupportedOperations,
                        p11.subgroupQuadOperationsInAllStages));
-    Report(std::format("Sparse: binding {} residency buffer {} aliased {} non-resident strict {}; mirror page {:x} memory types {:x}, integrated with budget {}, budget heaps {:x}, single_heap {}, stage_dev {}, direct_tables {}, compact {} [chunk {} MB, img {} MB x{}, table {} MB, scratch {} MB, temp {} MB, stage {} MB], image copies through a temp buffer {}",
+    Report(std::format("Sparse: binding {} residency buffer {} aliased {} non-resident strict {}; mirror page {:x} memory types {:x}, integrated with budget {}, budget heaps {:x}, single_heap {}, stage_dev {}, direct_tables {}, compact {} [chunk {} MB, img {} MB x{}, table {} MB, scratch {} MB, temp {} MB, stage {} MB], image copies through a temp buffer {}, textures to system memory near the VRAM budget {}",
                        f.sparseBinding, f.sparseResidencyBuffer, f.sparseResidencyAliased, p.sparseProperties.residencyNonResidentStrict, page, mirror_bits, uma_budget,
                        budget_heaps, uma_single_heap, use_stage_dev, direct_tables, compact_memory, chunk_size >> 20, image_block_size >> 20, image_reserve_blocks,
-                       table_bytes >> 20, scratch_reserve >> 20, temp_chunk_size >> 20, stage_chunk_size >> 20, image_copy_via_temp));
+                       table_bytes >> 20, scratch_reserve >> 20, temp_chunk_size >> 20, stage_chunk_size >> 20, image_copy_via_temp, vram_spill));
     std::string s;
     for (u32 i = 0; i < fp.size(); ++i)
         s += std::format(" [{}: flags {:x} x{} timestamp bits {} granularity {}x{}x{}]", i, (u32)fp[i].queueFlags, fp[i].queueCount, fp[i].timestampValidBits,

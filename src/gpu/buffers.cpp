@@ -14,10 +14,11 @@ namespace Gpu {
 // ---- Buffers and sparse guest mirror ----
 
 // Device-local, unless the GPU is integrated and that heap's budget is spent: then the largest heap with room, the same RAM
-// (no PCIe in between). Write-combined over host-cached, which the GPU snoops.
-u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size) {
+// (no PCIe in between). Write-combined over host-cached, which the GPU snoops. A guest `texture` on a small discrete GPU
+// (vram_spill) goes to system memory the same way: slower over PCIe, but VRAM past its budget broke issue #163's GT 1030.
+u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size, bool texture) {
     const u32 local = Type(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!uma_budget || local == ~0u) return local;
+    if (!(uma_budget || (texture && vram_spill)) || local == ~0u) return local;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
     vkGetPhysicalDeviceMemoryProperties2(pd, &query);
@@ -29,17 +30,20 @@ u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size) {
     if (room(heap)) return local;
     constexpr VkMemoryPropertyFlags kAvoid = VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT |
                                              VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    // A discrete GPU's other device-local heap (the BAR window) is VRAM too.
+    const VkMemoryPropertyFlags avoid = kAvoid | (uma_budget ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     u32 best = ~0u;
     for (u32 i = 0; i < mem.memoryTypeCount; ++i) {
         const auto& t = mem.memoryTypes[i];
-        if (bits >> i & 1 && t.heapIndex != heap && !(t.propertyFlags & kAvoid) && room(t.heapIndex) &&
+        if (bits >> i & 1 && t.heapIndex != heap && !(t.propertyFlags & avoid) && room(t.heapIndex) &&
             (best == ~0u || mem.memoryHeaps[t.heapIndex].size > mem.memoryHeaps[mem.memoryTypes[best].heapIndex].size))
             best = i;
     }
     if (best == ~0u) return local;  // no heap has room: the driver decides
     if (!spilled.exchange(true))
-        Gow3::Log(std::format("Renderer: device-local heap {} ({} MB) is at its budget; device memory now also comes from heap {} ({} MB, type {})", heap,
-                              mem.memoryHeaps[heap].size >> 20, mem.memoryTypes[best].heapIndex, mem.memoryHeaps[mem.memoryTypes[best].heapIndex].size >> 20, best));
+        Gow3::Log(std::format("Renderer: device-local heap {} ({} MB) is at its budget; {} now also comes from heap {} ({} MB, type {})", heap,
+                              mem.memoryHeaps[heap].size >> 20, uma_budget ? "device memory" : "texture memory", mem.memoryTypes[best].heapIndex,
+                              mem.memoryHeaps[mem.memoryTypes[best].heapIndex].size >> 20, best));
     return best;
 }
 
@@ -66,15 +70,16 @@ u32 Renderer::Impl::PressureAge() {
 
 // Mirror chunks stay device-local on an integrated GPU too: AMD's Vega APUs (issues #81, #104) drew exploded geometry and
 // garbage once its local heap was spent and sparse binds got memory of the host heap; images and buffers still spill.
-VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address, bool sparse) {
+VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFlags want, bool address, bool sparse, bool texture, u32* type_out) {
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     const u32 primary = sparse ? Type(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                        : want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? DeviceType(r.memoryTypeBits, r.size) : Type(r.memoryTypeBits, want);
+                        : want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? DeviceType(r.memoryTypeBits, r.size, texture) : Type(r.memoryTypeBits, want);
     auto try_alloc = [&](u32 type, VkResult& err) -> VkDeviceMemory {
         if (type == ~0u) return err = VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE;
         const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, address ? &flags : nullptr, r.size, type};
         VkDeviceMemory m = VK_NULL_HANDLE;
         err = vkAllocateMemory(dev, &ai, nullptr, &m);
+        if (err == VK_SUCCESS && type_out) *type_out = type;
         return err == VK_SUCCESS ? m : VK_NULL_HANDLE;
     };
     VkResult e = VK_SUCCESS;
@@ -280,21 +285,21 @@ bool Renderer::Impl::BindPages(u64 lo, u64 hi) {
             if (!m) return bind_failed = frame, lost.push_back({p, std::min(hi, mirror_size)}), false;
             chunks.push_back(m), chunk_used = 0, mirror_chunks += chunk_size;
         }
+        word |= bit;
         if (!pending_binds.empty() && pending_binds.back().resourceOffset + pending_binds.back().size == p &&
             pending_binds.back().memory == chunks.back() &&
             pending_binds.back().memoryOffset + pending_binds.back().size == chunk_used)
             pending_binds.back().size += page;
         else
-        word |= bit;
             pending_binds.push_back({p, page, chunks.back(), chunk_used, 0});
         chunk_used += page;
     }
+    return true;
 }
 
 // ---- Staging chunks and guest-to-mirror uploads ----
 
 Renderer::Impl::Pending Renderer::Impl::AllocateStage(u64 n) {
-    return true;
     while (stage_at < stage.size() && stage_used + n > stage[stage_at].size) ++stage_at, stage_used = 0;
     if (stage_at == stage.size()) {
         auto make_pair = [&](u64 sz) -> bool {
@@ -404,11 +409,6 @@ void Renderer::Impl::NoteTear(u64 addr, const u8* staged, const u8* live, u64 n)
     if (tears.size() < 4096) tears.push_back({addr, 0, 0, 0, u32(n), first, last, bytes, 0});
 }
 
-bool Renderer::Write(u64 addr, const void* data, u64 size) {
-    WriteRange w{addr, data, size};
-    Write({&w, 1});
-    return w.changed;
-}
 std::vector<std::pair<u64, u64>> Renderer::TakeLost() {
     std::vector<std::pair<u64, u64>> out;
     {
@@ -423,6 +423,11 @@ std::vector<std::pair<u64, u64>> Renderer::TakeLost() {
     return out;
 }
 
+bool Renderer::Write(u64 addr, const void* data, u64 size) {
+    WriteRange w{addr, data, size};
+    Write({&w, 1});
+    return w.changed;
+}
 
 void Renderer::Write(std::span<WriteRange> ranges) {
     // Unchanged 4 KB pieces are skipped (the same guest memory is offered every frame). So are the bytes the frame in
@@ -1103,13 +1108,13 @@ u32 BeginFrame(Gpu::Renderer& renderer, const std::vector<Range>& offer) {
     for (Live d : dynamic) write(d.page * kPage, reinterpret_cast<const void*>(d.page * kPage), kPage);
     for (auto [lo, hi] : offer)
         if (hi > lo && Readable(lo, hi - lo)) writes.push_back({lo, reinterpret_cast<const void*>(lo), hi - lo, false, true});
+    for (auto [lo, hi] : renderer.TakeLost())  // bytes a full VRAM kept from the mirror: their hashes are forgotten
+        if (Readable(lo, hi - lo)) writes.push_back({lo, reinterpret_cast<const void*>(lo), hi - lo, false, true});
     renderer.Write(writes);
     for (size_t i = 0; i < dynamic.size(); ++i) dynamic[i].quiet = writes[live + i].changed ? 0 : dynamic[i].quiet + 1;
     return u32(pages.size());
 }
 
-    for (auto [lo, hi] : renderer.TakeLost())  // bytes a full VRAM kept from the mirror: their hashes are forgotten
-        if (Readable(lo, hi - lo)) writes.push_back({lo, reinterpret_cast<const void*>(lo), hi - lo, false, true});
 bool Track(Gpu::Renderer& renderer, u64 lo, u64 hi) {
     lo &= ~(kPage - 1), hi = std::min((hi + kPage - 1) & ~(kPage - 1), kPages * kPage);
     // Recording threads call this per draw: ranges without untracked pages return without the lock.

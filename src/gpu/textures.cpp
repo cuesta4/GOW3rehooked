@@ -1785,9 +1785,11 @@ void Renderer::Impl::ImageMemory(const VkMemoryRequirements& r, Tex& t, bool las
     const u32 type = Type(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (r.size <= image_block_size / 4 && type != ~0u) {
         std::scoped_lock lock(image_lock);
-        if (image_free[lasting] < image_block_size / 2 && (!image_growing.valid() || image_growing.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+        // Under memory pressure no block is made ahead of need.
+        if (!Pressed() && image_free[lasting] < image_block_size / 2 &&
+            (!image_growing.valid() || image_growing.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
             image_growing = std::async(std::launch::async, [this, bits = r.memoryTypeBits, lasting] {
-                const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, image_block_size, DeviceType(bits, image_block_size)};
+                const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, image_block_size, DeviceType(bits, image_block_size, !lasting)};
                 VkDeviceMemory m = VK_NULL_HANDLE;
                 if (vkAllocateMemory(dev, &ai, nullptr, &m) != VK_SUCCESS) return alloc_pressure.store(true, std::memory_order_relaxed);
                 std::scoped_lock lock(image_lock);
@@ -1803,12 +1805,15 @@ void Renderer::Impl::ImageMemory(const VkMemoryRequirements& r, Tex& t, bool las
                 if (at > lo) b.free.emplace(lo, at - lo);
                 if (lo + n > at + r.size) b.free.emplace(at + r.size, lo + n - at - r.size);
                 image_free[lasting] -= r.size, t.mem = b.mem, t.mem_offset = at, t.mem_size = r.size;
+                t.host = vram_spill && !(mem.memoryTypes[b.type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 return;
             }
         }
     }
-    t.mem = Alloc(r, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
-    if (t.mem) t.alloc_size = r.size, dedicated_images += r.size;
+    u32 type_used = ~0u;
+    t.mem = Alloc(r, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, false, !lasting, &type_used);
+    if (t.mem)
+        t.alloc_size = r.size, dedicated_images += r.size, t.host = vram_spill && !(mem.memoryTypes[type_used].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 }
 
 void Renderer::Impl::FreeImage(const Tex& t) {
@@ -1892,8 +1897,10 @@ u32 Renderer::Impl::Bindless(u32 binding, VkImageView view, VkSampler smp) {
 
 // Guest textures unused for more than `age` frames: bindless elements freed (no frame samples them), views and images
 // destroyed by Reap once the frame being recorded has retired (it and the frame in flight may still copy from them).
-void Renderer::Impl::EvictTextures(u32 age, bool defer_elements) {
-    const auto old = [&](const GuestTex& g) { return g.checked == ~0u || frame - g.checked > age || std::binary_search(doomed.begin(), doomed.end(), &g); };
+void Renderer::Impl::EvictTextures(u32 age, bool defer_elements, bool vram) {
+    const auto old = [&](const GuestTex& g) {
+        return g.checked == ~0u || frame - g.checked > (vram && g.t.host ? std::max(age, 64u) : age) || std::binary_search(doomed.begin(), doomed.end(), &g);
+    };
     std::vector<const GuestTex*> gone;
     for (auto& [h, g] : textures)
         if (old(g)) gone.push_back(&g);
@@ -1948,7 +1955,11 @@ void Renderer::Impl::CompactImageBlocks() {
     constexpr u64 kBudget = 32ull << 20;  // texture bytes moved per call
     const bool pressed = Pressed();
     const auto idle = [](const ImageBlock& b) { VkDeviceSize n = 0; for (auto& [lo, s] : b.free) n += s; return n; };
-    const auto candidate = [&](const ImageBlock& b) { const VkDeviceSize used = image_block_size - idle(b); return !b.lasting && !b.draining && used > 0 && used <= image_block_size / 4; };
+    const auto candidate = [&](const ImageBlock& b) {  // a discrete GPU's block in system memory takes no VRAM: draining it frees none
+        const VkDeviceSize used = image_block_size - idle(b);
+        return !b.lasting && !b.draining && used > 0 && used <= image_block_size / 4 &&
+               (!vram_spill || (mem.memoryTypes[b.type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    };
     {
         std::scoped_lock lock(image_lock);
         if (image_free[0] < (pressed ? 2 : 4) * image_block_size || !std::any_of(image_blocks.begin(), image_blocks.end(), candidate)) return;
