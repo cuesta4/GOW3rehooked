@@ -18,17 +18,24 @@ Actor	0x4fc	actionFlags	u32	0x100 while the interact action is held
 Actor	0x508	animationSelector	AnimationSelector*	current clip and queued animation indices
 Actor	0x3f08	move	MoveRecord*	active move record
 Actor	0x50f8	moveFrames	u32	frames since the move started
-MoveRecord	0xc	nameHash	u32	move name hash (names from R_HERO00.WAD)
-MoveController	0xd8	active	MoveState*	active physical move
-MoveState	0xa8	record	MoveRecord*	move definition
 AnimationSelector	0xc8	transition	ptr	entry holding the next index and index remaps
 AnimationSelector	0xd4	threshold	f32	normalized clip time required to consume the next index
 AnimationSelector	0x164	current	u16	selected index, may differ from the move playing
 AnimationSelector	0x166	pending	u16	queued index, 0xffff when absent
+Camera	base	ptr("0x2075b0860")		Live address from the captured session. Use Camera@ADDR in another session.
+Camera	0x0	view	f32	view matrix (row-major 4x4)
+Camera	0x40	viewProj	f32	current view*proj, built by FinalizeCamera after BuildCameraProjection
+Camera	0xc0	proj	f32	projection 4x4; +0xE0/+0xE4 = row-2 x/y offset (jitter slot, verified: shifts 3D only)
+Camera	0x180	world	f32	camera world matrix
+Camera	0x1c0	invProj	f32	inverse projection (FUN_011440b0 inside BuildCameraProjection)
+Camera	0x200	prevViewProj	f32	previous frame viewProj (PrepareMotionVectorResolve)
+MoveController	0xd8	active	MoveState*	active physical move
+MoveRecord	0xc	nameHash	u32	move name hash (names from R_HERO00.WAD)
+MoveState	0xa8	record	MoveRecord*	move definition
 PlayerStats	base	va(0x0144c0e0).readPointer()		Main player stats
 PlayerStats	0x1e8	redOrbs	f32	Red orb balance exposed as script ctx0[0x7f]
+SoundDefinition	0x3d	flags	u8	bit 0 keeps the emitter entry eligible to restart after playback ends (#153)
+SoundDefinition	0x40	bankIndex	u16	index passed to ScreamPlayBankSound (#153)
 SoundEmitter	0x98	firstSound	SoundEmitterEntry*	circular list. Points to emitter+0x98 when empty (#153).
 SoundEmitterEntry	0x10	handle	u32	current Scream handle, zero while no voice is assigned (#153)
 SoundEmitterEntry	0x18	sound	SoundDefinition*	cleared to stop the entry (#153)
-SoundDefinition	0x3d	flags	u8	bit 0 keeps the emitter entry eligible to restart after playback ends (#153)
-SoundDefinition	0x40	bankIndex	u16	index passed to ScreamPlayBankSound (#153)

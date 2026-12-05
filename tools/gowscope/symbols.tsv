@@ -15,6 +15,8 @@
 01094720	SelectInteractionAnimation	Queues the crank loop or kick transition in the animation selector (#156)
 01094fb0	UpdateInteractionRelease	Releases the object or waits for its completion animation (#156)
 0109e820	UpdateActorMotionSound	Starts or stops a cue according to actor displacement. Handles SND_PUSHPULL_LP on the water puzzle pillar (#153).
+010bf9d0	PhotoModeCtor	installs vtable 013d6b80 on DAT_0144cdb0
+010bfb40	PhotoModeCameraUpdate	Photo Mode (DAT_0144cdb0, vtable 013d6b80 slot 0): zoom 0.2..1 x FOV; yaw limit (max-cur)/2 linear, pitch via atan(tan*9/16): yaw too tight in ultrawide
 010cb650	SelectMotionAnimation	Updates the selector index even if the selected move cannot play (#156)
 010cb8a0	AdvanceMotionAnimation	Reads the current clip ratio and applies queued transitions that reach their threshold (#156)
 010e1810	DispatchMoveEvents	Dispatches timed move events. The call at 010E22CF queues SND_PUSHBLOCK_Rotate on the pillar (#153).
@@ -32,14 +34,29 @@
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
 0115d550	UpdateScriptEvents	Processes timed events and broadcasts 0x64 once per game frame; PandoraMenu DumpOrbs handles it
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
+01164520	FxBloomReduction	fxBloom reduction chain (viewport/scissor per level)
+01166090	FxColorCorrection	fxColorCorrection, LUT + draw 60B
+011677d0	FxDepthOfField	fxDoF, 6 draws, shared 24B fullscreen stream
+011687f0	FxFadeSubmit	queues FadeFX only when fade alpha (DAT_0146a890.w) > 0
+01168870	FxFade	FadeFX, indexed 3-vertex fullscreen triangle
 01168f00	FxGodRaysUpdate	Updates active godrays light list, reads occlusion query counts from slot 1-DAT_013cd788 (DAT_0146a8e8), queues render
 01169570	FxGodRaysEmitQueries	Clears 128-byte query blocks in DAT_0146a8e8 for current slot and emits occlusion queries per light
 01169870	FxGodRaysRender	Calls FxGodRaysEmitQueries then draws fxGodRays passes using *(u16*)(light+0x54)
+0116b0e0	FxMotionBlur	MotionBlurFX, variants by AA, stencil state
+0116c030	PrepareMotionVectorResolve	Once per frame copies cam+0x40 (viewProj) to cam+0x200 (previous viewProj), then A+0x30=prev, A+0x70=cur for MotionVectorResolve (live-confirmed 2026-12-03)
+0116f810	FxRescaleRender	RescaleFX, triangle/strip with filter constants
+0116fc60	FxRescaleSetup	resets aspect DAT_02a78034 to 16:9 (imm at 0x0116fd53) when the second aspect field is 4:3
+01170100	FxRescaleBorders	RescaleFX, per-border screen scissors then full body
 011711d0	AutoExposureUpdate	Reads 1x1 R16G16F luminance target (0x2b9a02c00) and updates exposure constants
 0117b6d0	AnimationDelta	returns the frame dt for the animation (xmm0)
 0118dd90	PoolFree	spinlocked free-list push: *node = pool->head(+8); pool->head = node; lock at [[pool+0x18]+0x168]; ~100 callers, pools DAT_0141ed10..ed70, DAT_0146a450, DAT_0141f570
+01198950	FxParticleBlender	fxParticleBlender, two colour targets and depth
+01198cd0	ParticleHalfResAutoSwitch	picks ParticleHalfResMode from particle GPU time (DAT_0135a15c..64 thresholds)
 011a4fa0	EmitGpuFrameLabel	Emits non-interrupt EVENT_WRITE_EOP (0x28) writing frame counter to slot 0 (*DAT_024b92f0)
 011a52a0	GpuFrameDone	label [024B92F0] - n >= 0
+011b34a0	PassSetupFastStencil	WBCascade.fx SetupFastStencil: depth bounds + stencil
+011b4ce0	PassReceiveRender0	Shadow receiver pass, depth bounds
+011b8290	PassDepthBuffer	Depth-buffer pass, depth bounds
 011c99b0	TextureHeapStreamerUpdate	Non-blocking check on label slot 0x16 (DAT_024f18a4), then defrags/streams texture heap and emits next slot 0x16 EOP
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011cc470	FinalizeCamera	Camera world matrix (cam+0x180, eye +0x1B0) from its scene node
@@ -54,7 +71,20 @@
 011f0560	QueueTrophyUnlock	Queues an unlock by trophy ID for the game worker
 011f07d0	WaitGpuFrame	waits until the GPU frame label [024B92F0] >= frame counter 02A780A4 + arg (-1 from 011F0930), polling usleep(30); accumulates the wait TSC in 02A78098
 011f0930	FrameGpuSync	RunFrame mid-frame: WaitGpuFrame(-1) when mode > 1, then job kicks
+01206290	FxAaDownsample1	AADownsampleFX, fog/AA variant 1
+012083e0	FxAaDownsample2	AADownsampleFX, fog/AA variant 2
+01208d50	FxDepthReconstruct	fxDepthReconstruct, one 24B draw
+01209ca0	FxLightScatter	fxLightScatter, indexed 3 draws, inherited attachments
+0120a670	FxUnderwater	UnderwaterFX, 24B stream + blit of the input view
+0120b160	FxSsao	fxSSAO, five draws, stencil/blend between operations
 0120c350	PadRead	scePadReadState -> PS3-style mask + pressures
+01239b20	GnmSetDepthBounds	PM4 0x08/0x09; shadow passes 011b34a0/011b4ce0/011b8290
+01239c50	GnmSetScreenOffset	PM4 0x8d PA_SU_HARDWARE_SCREEN_OFFSET, 16px units
+01239cd0	GnmSetClipGuardBand	PM4 0x2fa/0x2fc
+01239d50	GnmSetDiscardGuardBand	PM4 0x2fb/0x2fd, 1.0 in this game
+0123ad20	GnmSetViewport	PM4 0xb4+2*id (dmin/dmax) and 0x10f+6*id scale/offset; game uses id 0
+0123ae20	GnmSetScreenScissor	PM4 SET_CONTEXT_REG 0x0c/0x0d (absolute, signed TL)
+0123b310	GnmSetScanModeControl	PM4 0x292: bit0 MSAA (target samples>0), bit1 viewport scissor enable (always 1)
 01245be0	ScreamPlayBankSound	Starts a sound by bank and index and returns its handle (#153)
 01247cf0	ScreamBankSoundLoopFlag	Reads bit 0 of the bank entry's 16-bit flags. OLY900 index 64 has this bit set (#153).
 012b13e0	UpdateSynchronizedActor	Alternate actor update for motion flags & 0x2000. Requires actor+0x240 to resolve to the sync partner (#156)
@@ -64,3 +94,6 @@
 014203d4	InPauseMenu	Script global 0x112; pause menu is open
 014203d8	InPowerUpMenu	Script global 0x113; power-up menu is open
 0144c0e0	MainPlayerStats	Pointer to the main player stats, including redOrbs at +0x1e8
+01476300	ParticleHalfResMode	1 = particles render to half-res targets 0xd/0xe (else 0xb/0xc); auto-chosen in 01198cd0 by GPU time unless 01476304 locks it
+01476304	ParticleHalfResLock	nonzero skips 01198cd0's GPU-time auto switch of ParticleHalfResMode
+02a78b2c	ScreenOffsetX	PS4 display-area calibration (50 = centered); shifts projection row 2 AND the HUD
