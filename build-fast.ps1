@@ -150,6 +150,10 @@ try {
     & cmake @configure
     Assert-Exit 'Configuration'
     if ($ConfigureOnly) { exit 0 }
+    # An object whose header dependencies ninja never recorded (a compile that left no .d file: smaa.cpp via sccache) is
+    # not rebuilt when a header changes and keeps stale struct layouts: delete it so this build compiles it again.
+    & ninja -C $BuildDirectory -t deps 2>$null | Select-String '^(\S+\.obj): #deps 0,' |
+        ForEach-Object { Remove-Item -LiteralPath (Join-Path $BuildDirectory $_.Matches[0].Groups[1].Value) -ErrorAction SilentlyContinue }
     & cmake --build $BuildDirectory --parallel $Jobs --target gow3 -- -k 0
     Assert-Exit 'Incremental build'
     $output = Join-Path $Root $(if ($IvyBridge) { 'build\ivybridge' } else { 'build' })
