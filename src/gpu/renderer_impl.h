@@ -1353,7 +1353,25 @@ struct Renderer::Impl {
     void FlushLinearSyncs();
 
     // ---- Anti-aliasing after the scene's resolve (smaa.cpp) ----
-    const Target* SampledDepth(size_t from, const Target& scene);  // the depth target of the scene's size among draw_rts[from..]
+    struct Smaa {
+        bool on = false;
+        VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pass[3]{};                        // edges, blending weights, neighborhood blending (smaa/smaa.comp)
+        VkSampler linear = VK_NULL_HANDLE, point = VK_NULL_HANDLE;
+        VkFormat edges_fmt = VK_FORMAT_R8G8_UNORM;
+        Tex area, search;               // SMAA's lookup textures
+        Tex edges, weights, copy;       // of the scene's size; copy: the scene before blending
+        VkImageView copy_srgb = VK_NULL_HANDLE;
+        u32 size = 0;                   // width | height << 16 of those
+        std::atomic<u32> want{0};       // the scene's at its last resolve: the next frame's start makes them that size
+    } smaa;
+    bool SetupSmaa();
+    void ResizeSmaa();  // a frame's start
+    void DestroySmaa();
+    // The resolve's depth: not the depth buffer but an R32F target of the scene's size among draw_rts[from..] (the
+    // opaque passes write each pixel's depth there too).
+    const Target* SampledDepth(size_t from, const Target& scene);
     void SceneResolved(const Target& scene, const Target* depth);   // right after the resolve draw
     std::atomic<bool> scene_resolve_logged{false};
 

@@ -140,6 +140,20 @@ foreach(shader cmaa2/cmaa2_0 cmaa2/cmaa2_1 cmaa2/cmaa2_2 cmaa2/cmaa2_3 faaa/faaa
         DEPENDS ${SRC}/present/${shader}.comp VERBATIM)
     target_sources(gow3 PRIVATE ${spv})
 endforeach()
+foreach(pass 0 1 2)  # SMAA: edges, blending weights, neighborhood blending
+    set(spv ${CMAKE_CURRENT_BINARY_DIR}/smaa${pass}_spv.inc)
+    add_custom_command(OUTPUT ${spv}
+        COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -DPASS=${pass} ${SRC}/gpu/smaa/smaa.comp -o ${spv}
+        DEPENDS ${SRC}/gpu/smaa/smaa.comp ${SRC}/gpu/smaa/SMAA.hlsl VERBATIM)
+    target_sources(gow3 PRIVATE ${spv})
+endforeach()
+foreach(lut area_tex search_tex)
+    set(lut_file ${SRC}/gpu/smaa/${lut}.bin)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${lut_file})
+    file(READ ${lut_file} lut_hex HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," lut_bytes "${lut_hex}")
+    file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/smaa_${lut}.inc CONTENT "@lut_bytes@\n" @ONLY)
+endforeach()
 set(ui_font ${SRC}/ui/fonts/NotoSansCJKtc-RehookedSubset.otf)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ui_font})
 file(READ ${ui_font} ui_font_hex HEX)

@@ -99,7 +99,7 @@ constexpr auto resolution_names = [] {
 }();
 constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
-    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA"},
+    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2"},
     compilation[]{"Sync", "Async"}, mechanisms[]{"JIT", "AOT"};
 Setting settings[OptionCount]{
@@ -148,7 +148,7 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
+        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);

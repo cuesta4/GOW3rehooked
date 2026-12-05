@@ -382,6 +382,7 @@ Renderer::~Renderer() {
     for (auto& [k, p] : d->gpl_foi)
         if (p) vkDestroyPipeline(d->dev, p, nullptr);
     if (d->q_stat) vkDestroyQueryPool(d->dev, d->q_stat, nullptr), vkDestroyQueryPool(d->dev, d->q_occ, nullptr);
+    d->DestroySmaa();
     d->DestroyTextures();
     for (int k = 0; k < 2; ++k, d->SwapFrame()) {
         for (auto* v : {&d->stage, &d->stage_dev, &d->frame_temp})
@@ -1686,6 +1687,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         if (r.frame % (r.Pressed() ? 32 : 128) == 0) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.CompactImageBlocks(); });
     }
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
+    if (r.smaa.want.load(std::memory_order_relaxed) != r.smaa.size) r.ResizeSmaa();
     if (r.stats.trace) r.BeginTraceProbes();
     // Guest ranges the CPU wrote since the last frame, and the last frame's GPU writes: textures over them are uploaded again.
     r.dirty.clear();

@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SMAA 1x (Jimenez et al., SMAA.hlsl) on the scene right after its resolve, before transparents, post and HUD. PASS 0:
+// edges, and a copy of the scene; 1: blending weights; 2: neighborhood blending, stored only where it changes a pixel.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    vec4 metrics;    // 1 / width, 1 / height, width, height
+    vec4 subsample;  // SMAA's subsampleIndices (zero for 1x)
+} pc;
+layout(binding = 0) uniform sampler2D tex0;
+layout(binding = 1) uniform sampler2D tex1;
+layout(binding = 2) writeonly uniform image2D out0;
+layout(binding = 3) uniform sampler2D tex3;
+layout(binding = 4) writeonly uniform image2D out1;
+
+#define SMAA_CUSTOM_SL
+#define SMAA_PRESET_ULTRA
+#define SMAA_RT_METRICS pc.metrics
+#define SMAATexture2D(tex) sampler2D tex
+#define SMAATexturePass2D(tex) tex
+#define SMAASampleLevelZero(tex, coord) textureLod(tex, coord, 0.0)
+#define SMAASampleLevelZeroPoint(tex, coord) textureLod(tex, coord, 0.0)
+#define SMAASampleLevelZeroOffset(tex, coord, offset) textureLodOffset(tex, coord, 0.0, offset)
+#define SMAASample(tex, coord) textureLod(tex, coord, 0.0)
+#define SMAASamplePoint(tex, coord) textureLod(tex, coord, 0.0)
+#define SMAASampleOffset(tex, coord, offset) textureLodOffset(tex, coord, 0.0, offset)
+#define SMAA_FLATTEN
+#define SMAA_BRANCH
+#define lerp(a, b, t) mix(a, b, t)
+#define saturate(a) clamp(a, 0.0, 1.0)
+#define mad(a, b, c) fma(a, b, c)
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define int2 ivec2
+#define int3 ivec3
+#define int4 ivec4
+#define bool2 bvec2
+#define bool3 bvec3
+#define bool4 bvec4
+#define discard return vec2(0.0)  // SMAA's edge detection functions, unused (PASS 0 is its own): no discard in compute
+#include "SMAA.hlsl"
+#undef discard
+
+#if PASS == 0
+// tex0: the scene as stored (sRGB-encoded, as SMAA's color edge detection wants it), tex1: its depth; out0: edges, out1: the copy.
+// A color step counts as an edge from kThreshold, or from kGeometric where the depth is not continuous (SMAA's predication):
+// the step between b and c is one when neither keeps the plane of its side across it. A plane's depth is affine on the
+// screen, as is 1 / z; the game's projection (near 0.25, far 625) gives 1 / z ~ 1.0004 - depth, compared relative to it.
+const float kThreshold = 0.05, kGeometric = 0.025, kPlanar = 0.02, kContrast = 2.0;  // kContrast: SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR
+
+ivec2 size;
+vec3 Color(ivec2 q) { return texelFetch(tex0, clamp(q, ivec2(0), size - 1), 0).rgb; }
+float W(ivec2 q) { return 1.0004 - texelFetch(tex1, clamp(q, ivec2(0), size - 1), 0).r; }
+float Delta(vec3 a, vec3 b) {
+    const vec3 t = abs(a - b);
+    return max(max(t.r, t.g), t.b);
+}
+bool Discontinuous(ivec2 q, ivec2 dir) {  // between q - dir and q
+    const float a = W(q - 2 * dir), b = W(q - dir), c = W(q), e = W(q + dir);
+    return min(abs(a - 2.0 * b + c), abs(b - 2.0 * c + e)) > kPlanar * max(b, c);
+}
+
+void main() {
+    size = ivec2(pc.metrics.zw);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    const vec4 c = texelFetch(tex0, p, 0);
+    imageStore(out1, p, c);
+    const vec3 left = Color(p - ivec2(1, 0)), top = Color(p - ivec2(0, 1));
+    const vec2 delta = vec2(Delta(c.rgb, left), Delta(c.rgb, top));
+    vec2 edges = step(kThreshold, delta);
+    if (edges.x == 0.0 && delta.x >= kGeometric && Discontinuous(p, ivec2(1, 0))) edges.x = 1.0;
+    if (edges.y == 0.0 && delta.y >= kGeometric && Discontinuous(p, ivec2(0, 1))) edges.y = 1.0;
+    if (edges.x + edges.y > 0.0) {  // local contrast adaptation: a step much weaker than its neighbors' is no edge
+        vec2 m = max(delta, vec2(Delta(c.rgb, Color(p + ivec2(1, 0))), Delta(c.rgb, Color(p + ivec2(0, 1)))));
+        m = max(m, vec2(Delta(left, Color(p - ivec2(2, 0))), Delta(top, Color(p - ivec2(0, 2)))));
+        edges *= step(max(m.x, m.y), kContrast * delta);
+    }
+    imageStore(out0, p, vec4(edges, 0.0, 0.0));
+}
+
+#elif PASS == 1
+// tex0: edges, tex1: AreaTex, tex3: SearchTex (point sampled); out0: blending weights.
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.metrics.zw)))) return;
+    const vec2 texcoord = (vec2(p) + 0.5) * pc.metrics.xy;
+    vec2 pixcoord;
+    vec4 offset[3];
+    SMAABlendingWeightCalculationVS(texcoord, pixcoord, offset);
+    imageStore(out0, p, SMAABlendingWeightCalculationPS(texcoord, pixcoord, offset, tex0, tex1, tex3, pc.subsample));
+}
+
+#else
+// tex0: the scene through an sRGB view (blended in linear), tex1: blending weights; out0: the scene, sRGB-encoded here.
+vec3 Srgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.metrics.zw)))) return;
+    const vec2 texcoord = (vec2(p) + 0.5) * pc.metrics.xy;
+    vec4 offset;
+    SMAANeighborhoodBlendingVS(texcoord, offset);
+    const vec4 a = vec4(textureLod(tex1, offset.xy, 0.0).a, textureLod(tex1, offset.zw, 0.0).g, textureLod(tex1, texcoord, 0.0).zx);
+    if (dot(a, vec4(1.0)) < 1e-5) return;  // SMAANeighborhoodBlendingPS's own test: the pixel stays
+    const vec4 c = SMAANeighborhoodBlendingPS(texcoord, offset, tex0, tex1);
+    imageStore(out0, p, vec4(Srgb(c.rgb), c.a));
+}
+#endif

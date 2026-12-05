@@ -510,7 +510,7 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     p.stencil_resolve = stage == Gcn::Stage::Pixel && pm.hash == Gcn::MotionVectorResolveCodeHash();
     p.dof_composite = stage == Gcn::Stage::Pixel && pm.orb_hash == kDofCompositeOrbHash;
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
-    p.scene_resolve = stage == Gcn::Stage::Pixel && pm.orb_hash == kSceneResolveOrbHash;
+    p.scene_resolve = stage == Gcn::Stage::Pixel && (pm.orb_hash == kSceneResolveOrbHash || pm.orb_hash == kSceneResolve1xOrbHash);
     Gcn::Input& in = p.in;
     in.stage = stage, in.code = code, in.fetch = fetch, in.rsrc1 = rsrc1, in.rsrc2 = rsrc2;
     in.probe = stage == Gcn::Stage::Vertex && stats.trace && vertex_probe.buf && probes.size() < kProbes && stat_count < kProbes;
