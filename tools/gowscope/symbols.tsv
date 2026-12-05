@@ -9,6 +9,7 @@
 01050160	SubtractActorHealth	Actor vtable+0x58. Clamps current HP (float +0x1CC) to [0, max HP (float +0x1D0)].
 010507e0	AttachInteractionActor	Links the player and object and sets the interaction mode (#156)
 0105f920	RebaseActor	vtable+0x28 rebase: copies the translation into actor+0xA0 and shifts +0x2E0/+0x150/+0xF0/+0x100 (#41)
+0106a9e0	SetPlayerRedOrbs	Writes a new balance from xmm0 to PlayerStats.redOrbs (script variable ctx0[0x7f])
 01073180	ActorController	actor's controller: actor+0x238 when actor+0x1C7 & 0x10
 0107c710	MoveCollisionStep	ledge/grapple release: candidate position in xmm0, collision query at 0107CAF4 (#41)
 01094720	SelectInteractionAnimation	Queues the crank loop or kick transition in the animation selector (#156)
@@ -26,7 +27,10 @@
 01150c60	EvaluateAnimController	Anim controller evaluation (ICE AnimateJoints); sets ctl+0x128 = floor(cut channel) from the last evaluation
 011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta
 011538d0	UpdateCutResample	Per holder: if pose+0x42&4 and ctl+0x12C>=0 calls ResampleCameraCut
+01154150	DispatchScriptEvent	Dispatches the event in rsi to the script object in rdi
+011558a0	BroadcastScriptEvent	Dispatches a script event to loaded groups
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
+0115d550	UpdateScriptEvents	Processes timed events and broadcasts 0x64 once per game frame; PandoraMenu DumpOrbs handles it
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
 01168f00	FxGodRaysUpdate	Updates active godrays light list, reads occlusion query counts from slot 1-DAT_013cd788 (DAT_0146a8e8), queues render
 01169570	FxGodRaysEmitQueries	Clears 128-byte query blocks in DAT_0146a8e8 for current slot and emits occlusion queries per light
@@ -39,6 +43,7 @@
 011c99b0	TextureHeapStreamerUpdate	Non-blocking check on label slot 0x16 (DAT_024f18a4), then defrags/streams texture heap and emits next slot 0x16 EOP
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011cc470	FinalizeCamera	Camera world matrix (cam+0x180, eye +0x1B0) from its scene node
+011d5980	ExecuteScriptBytecode	Script VM interpreter; PandoraMenu DumpOrbs tick at code offset 0x44ce in R_UI.WAD
 011d7cf0	QueueEmitterSoundByHash	Resolves a sound definition by hash and links a new entry at emitter+0x98 (#153)
 011d8230	UpdateSoundEmitter	Retains entries with sound flags +0x3D bit 0 and starts a new Scream handle when the previous one ends (#153)
 011db8d0	BindSoundDefinitionToBank	Writes the Scream bank pointer and copies the bank's repeat flag to sound definition +0x3D bit 0 (#153)
@@ -58,3 +63,4 @@
 014203d0	InShell	Script global 0x111; main menu is open
 014203d4	InPauseMenu	Script global 0x112; pause menu is open
 014203d8	InPowerUpMenu	Script global 0x113; power-up menu is open
+0144c0e0	MainPlayerStats	Pointer to the main player stats, including redOrbs at +0x1e8

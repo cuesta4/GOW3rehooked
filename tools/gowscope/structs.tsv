@@ -25,6 +25,8 @@ AnimationSelector	0xc8	transition	ptr	entry holding the next index and index rem
 AnimationSelector	0xd4	threshold	f32	normalized clip time required to consume the next index
 AnimationSelector	0x164	current	u16	selected index, may differ from the move playing
 AnimationSelector	0x166	pending	u16	queued index, 0xffff when absent
+PlayerStats	base	va(0x0144c0e0).readPointer()		Main player stats
+PlayerStats	0x1e8	redOrbs	f32	Red orb balance exposed as script ctx0[0x7f]
 SoundEmitter	0x98	firstSound	SoundEmitterEntry*	circular list. Points to emitter+0x98 when empty (#153).
 SoundEmitterEntry	0x10	handle	u32	current Scream handle, zero while no voice is assigned (#153)
 SoundEmitterEntry	0x18	sound	SoundDefinition*	cleared to stop the entry (#153)

@@ -32,6 +32,7 @@ void AddDisplayHooks(Detours& detours, const Config& config);
 void AddDisplayPatches(std::vector<MemoryPatch>& patches);
 void AddDiagnosticHooks(Detours& detours);
 void AddTitleMenuHooks(Detours& detours, const Config& config);
+void AddPowerUpMenuPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches);
 bool RefreshMenuLanguage();
 void AddPromptHooks(Detours& detours);
 } // namespace Gow3::Hooks

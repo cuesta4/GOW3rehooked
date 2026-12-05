@@ -3,6 +3,7 @@
 #include "gpu/device.h"
 #include "input/controller.h"
 #include "main/host.h"
+#include "orbis/core/memory.h"
 #include "orbis/internals/audio/audioout.h"
 #include "orbis/internals/save_data/dialog/savedatadialog.h"
 #include "patches/extras.h"
@@ -16,7 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <format>
+#include <stdexcept>
 #include <tuple>
 
 namespace Gow3::Hooks {
@@ -1045,6 +1048,54 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
     original_goto(script, state);
 }
 } // namespace TitleMenu
+
+bool IsDumpingOrbs(const u8* script) {
+    const u8 depth = script[0xb0];
+    return depth < 16 && reinterpret_cast<const u32*>(script + 0x70)[depth] == 0x4e4;
+}
+
+// R_UI.WAD's PandoraMenu transfers orbs in DumpOrbs on event 0x64, broadcast once per frame.
+void PS4_SYSV_ABI DispatchPowerUpEvent(const u8* script, const u16* event) {
+    const auto dispatch = Guest<void(PS4_SYSV_ABI*)(const u8*, const u16*)>(0x154150);
+    if (*event != 0x64 || *reinterpret_cast<const u32*>(script + 0x58) != 0x138)
+        return dispatch(script, event);
+
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point previous;
+    static thread_local s64 remainder;
+    static thread_local const u8* owner;
+    const auto* blob = *reinterpret_cast<const u8* const*>(script + 0x50);
+    constexpr u32 handler = TitleMenu::kResidentCodeBase + 0x44ce;
+    constexpr u8 dump_orbs_tick[]{0x03, 0xe0, 0x56, 0x0b, 0xe0, 0x26, 0x0b, 0x00, 0x94};
+    if (!IsDumpingOrbs(script) || !blob || *reinterpret_cast<const u32*>(blob + 8) < handler + sizeof(dump_orbs_tick) ||
+        *reinterpret_cast<const u32*>(blob + 0xc) != TitleMenu::kResidentCodeBase - 4 ||
+        std::memcmp(blob + handler, dump_orbs_tick, sizeof(dump_orbs_tick))) {
+        previous = {};
+        return dispatch(script, event);
+    }
+
+    constexpr s64 ticks_per_second = 120, ns_per_second = std::nano::den;
+    const auto now = Clock::now();
+    u32 ticks = 1;
+    if (owner == script && previous != Clock::time_point{}) {
+        // Keep the fractional tick and cap catch-up at one second after a stall.
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous).count();
+        const s64 scaled = remainder + std::clamp<s64>(elapsed, 0, ns_per_second) * ticks_per_second;
+        ticks = u32(scaled / ns_per_second);
+        remainder = scaled % ns_per_second;
+    } else {
+        remainder = 0;
+    }
+    owner = script;
+    previous = now;
+    for (; ticks != 0; --ticks) {
+        dispatch(script, event);
+        if (!IsDumpingOrbs(script)) {
+            previous = {};
+            break;
+        }
+    }
+}
 } // namespace
 
 bool RefreshMenuLanguage() { return TitleMenu::RefreshLanguage(); }
@@ -1057,5 +1108,29 @@ void AddTitleMenuHooks(Detours& detours, const Config& config) {
     TitleMenu::original_goto = reinterpret_cast<TitleMenu::GotoFn>(PrepareTrampoline(0x154970, shell_goto));
     detours.insert(detours.end(), {{0x154c40, reinterpret_cast<const void*>(TitleMenu::Init)},
                                    {0x154970, reinterpret_cast<const void*>(TitleMenu::Goto)}});
+}
+
+void AddPowerUpMenuPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches) {
+    // Replace only the call inside BroadcastScriptEvent. Other callers use the original dispatcher.
+    constexpr u64 site = 0x15598d, page_size = 0x4000;
+    void* page{};
+    if (eboot.memory->MapMemory(&page, guest_base, page_size, Core::MemoryProt::CpuReadWrite,
+                                Core::MemoryMapFlags::NoFlags, Core::VMAType::System, "gow3 power-up menu"))
+        throw std::runtime_error("Map power-up menu stub");
+    const auto stub = reinterpret_cast<uintptr_t>(page);
+    const s64 distance = s64(stub) - s64(guest_base + site + 5);
+    if (!std::in_range<s32>(distance)) throw std::runtime_error("Power-up menu stub out of rel32 range");
+
+    u8 jump[14]{0xff, 0x25}; // jmp [rip+0]
+    const auto hook = reinterpret_cast<uintptr_t>(DispatchPowerUpEvent);
+    std::memcpy(jump + 6, &hook, sizeof(hook));
+    std::memcpy(page, jump, sizeof(jump));
+    if (eboot.memory->Protect(stub, page_size, Core::MemoryProt::CpuRead | Core::MemoryProt::CpuExec))
+        throw std::runtime_error("Protect power-up menu stub");
+
+    std::vector<u8> call{0xe8, 0, 0, 0, 0};
+    const s32 relative = s32(distance);
+    std::memcpy(call.data() + 1, &relative, sizeof(relative));
+    patches.push_back({site, {0xe8, 0xbe, 0xe7, 0xff, 0xff}, std::move(call)});
 }
 } // namespace Gow3::Hooks
