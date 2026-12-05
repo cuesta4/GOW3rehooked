@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// SMAA 1x (Jimenez et al., SMAA.hlsl) on the scene right after its resolve, before transparents, post and HUD. PASS 0:
-// edges, and a copy of the scene; 1: blending weights; 2: neighborhood blending, stored only where it changes a pixel.
+// SMAA 1x (Jimenez et al., SMAA.hlsl) on the scene right after its resolve, before transparents, post and HUD; with MSAA,
+// on its resolved image. PASS 0: edges, and a copy of the scene (3: the same with a multisampled depth); 1: blending
+// weights; 2: neighborhood blending, stored only where it changes a pixel.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -9,7 +10,13 @@ layout(push_constant) uniform Push {
     vec4 subsample;  // SMAA's subsampleIndices (zero for 1x)
 } pc;
 layout(binding = 0) uniform sampler2D tex0;
+#if PASS == 3
+#undef PASS
+#define PASS 0
+layout(binding = 1) uniform sampler2DMS tex1;  // sample 0 for the predication
+#else
 layout(binding = 1) uniform sampler2D tex1;
+#endif
 layout(binding = 2) writeonly uniform image2D out0;
 layout(binding = 3) uniform sampler2D tex3;
 layout(binding = 4) writeonly uniform image2D out1;

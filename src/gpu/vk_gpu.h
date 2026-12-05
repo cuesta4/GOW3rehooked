@@ -147,7 +147,7 @@ public:
     bool Init(const External& device, std::string& error);
     void SetAnisotropy(unsigned level);
     void SetMotionBlurFrameTime(float seconds);
-    void SetSmaa(bool on);  // SMAA on the scene right after its resolve, without MSAA (smaa.cpp)
+    void SetSmaa(bool on);  // SMAA on the scene right after its resolve (smaa.cpp)
 
     // ---- Guest memory, occlusion queries and display surfaces ----
     // Guest memory the GPU may read; staged and copied to the mirror at the next Submit. True when any of it changed.

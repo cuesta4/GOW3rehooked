@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The pass after the scene's resolve (kSceneResolveOrbHash): the resolved scene before transparents, particles, post and
-// HUD. SMAA 1x (smaa/smaa.comp) anti-aliases it there, its edges found in color and predicated by the depth.
+// HUD. SMAA 1x (smaa/smaa.comp) anti-aliases it there, its edges found in color and predicated by the depth; with MSAA,
+// what the resolve averaged.
 #include "gpu/renderer_impl.h"
 #include "main/host.h"
 #include <algorithm>
@@ -18,6 +19,9 @@ constexpr u32 kWeightsSpv[]{
 };
 constexpr u32 kBlendSpv[]{
 #include "smaa2_spv.inc"
+};
+constexpr u32 kEdgesMsSpv[]{
+#include "smaa3_spv.inc"
 };
 constexpr u8 kAreaTex[]{  // 160x560 RG8
 #include "smaa_area_tex.inc"
@@ -48,8 +52,8 @@ bool Renderer::Impl::SetupSmaa() {
     const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SmaaPush)};
     const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &smaa.set, 1, &pc};
     if (vkCreatePipelineLayout(dev, &lci, nullptr, &smaa.layout) != VK_SUCCESS) return false;
-    const std::span<const u32> code[]{kEdgesSpv, kWeightsSpv, kBlendSpv};
-    for (u32 k = 0; k < 3; ++k) {
+    const std::span<const u32> code[]{kEdgesSpv, kWeightsSpv, kBlendSpv, kEdgesMsSpv};
+    for (u32 k = 0; k < 4; ++k) {
         const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code[k].size_bytes(), code[k].data()};
         VkShaderModule mod = VK_NULL_HANDLE;
         if (vkCreateShaderModule(dev, &mi, nullptr, &mod) != VK_SUCCESS) return false;
@@ -131,7 +135,7 @@ void Renderer::Impl::SceneResolved(const Target& scene, const Target* depth) {
         Gow3::Log(std::format("Renderer: scene resolve into {:#x} ({}x{}, format {}), depth {}", scene.base, scene.w, scene.h, int(scene.fmt),
                               depth ? std::format("{:#x} ({} samples)", depth->base, depth->samples) : "not found"));
     // The scene: 8-bit RGBA written through an sRGB view (its image UNORM or SRGB).
-    if (!smaa.on || !depth || depth->samples != 1 || (scene.fmt != VK_FORMAT_R8G8B8A8_UNORM && scene.fmt != VK_FORMAT_R8G8B8A8_SRGB)) return;
+    if (!smaa.on || !depth || (scene.fmt != VK_FORMAT_R8G8B8A8_UNORM && scene.fmt != VK_FORMAT_R8G8B8A8_SRGB)) return;
     if (const u32 size = scene.w | scene.h << 16; size != smaa.size) return smaa.want.store(size, std::memory_order_relaxed);
     const VkImageView z = depth->t.view;
     // Blended into the scene in place where it has storage usage, else into the copy, then copied back (Intel's SRGB).
@@ -150,7 +154,7 @@ void Renderer::Impl::SceneResolved(const Target& scene, const Target* depth) {
             if (in[b].imageView)
                 w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
                           b == 2 || b == 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, smaa.pass[k]);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, smaa.pass[k == 0 && depth->samples > 1 ? 3 : k]);
         PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, smaa.layout, 0, n, w);
         vkCmdDispatch(cmd, (scene.w + 7) / 8, (scene.h + 7) / 8, 1);
         if (k < 2)

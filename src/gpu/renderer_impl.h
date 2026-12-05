@@ -1357,7 +1357,7 @@ struct Renderer::Impl {
         bool on = false;
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkPipeline pass[3]{};                        // edges, blending weights, neighborhood blending (smaa/smaa.comp)
+        VkPipeline pass[4]{};                        // edges, blending weights, neighborhood blending, edges with MSAA (smaa/smaa.comp)
         VkSampler linear = VK_NULL_HANDLE, point = VK_NULL_HANDLE;
         VkFormat edges_fmt = VK_FORMAT_R8G8_UNORM;
         Tex area, search;               // SMAA's lookup textures

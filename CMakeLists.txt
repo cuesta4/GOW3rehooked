@@ -140,7 +140,7 @@ foreach(shader cmaa2/cmaa2_0 cmaa2/cmaa2_1 cmaa2/cmaa2_2 cmaa2/cmaa2_3 faaa/faaa
         DEPENDS ${SRC}/present/${shader}.comp VERBATIM)
     target_sources(gow3 PRIVATE ${spv})
 endforeach()
-foreach(pass 0 1 2)  # SMAA: edges, blending weights, neighborhood blending
+foreach(pass 0 1 2 3)  # SMAA: edges, blending weights, neighborhood blending; edges with a multisampled depth
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/smaa${pass}_spv.inc)
     add_custom_command(OUTPUT ${spv}
         COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -DPASS=${pass} ${SRC}/gpu/smaa/smaa.comp -o ${spv}
