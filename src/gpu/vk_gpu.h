@@ -162,6 +162,9 @@ public:
         const std::uint64_t* blocks = nullptr;  // capture, page-aligned: only the 512-byte blocks set here (a bit each from addr)
     };
     void Write(std::span<WriteRange> ranges);
+    // Ranges whose staged bytes found no mirror memory (a chunk allocation failed), with their hashes forgotten: the caller
+    // offers them again. GPU thread, between frames.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeLost();
     // Live: called with every guest range [lo, hi) a frame's GPU work reads (textures, index and vertex/constant buffers,
     // descriptor tables), from every recording thread at once; it Writes what the mirror lacks (serialized) and returns
     // true when it staged new bytes.

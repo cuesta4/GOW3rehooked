@@ -265,21 +265,19 @@ bool Renderer::Impl::SetupTables() {
     return true;
 }
 
-// Gives memory to every mirror page in [lo, hi) that has none.
-void Renderer::Impl::BindPages(u64 lo, u64 hi) {
+// Gives memory to every mirror page in [lo, hi) that has none. Without a new chunk the rest stays without memory: its
+// copies and GPU writes are dropped, so it goes to `lost` (no readback of it; TakeLost forgets its hashes and the next
+// frame offers it again).
+bool Renderer::Impl::BindPages(u64 lo, u64 hi) {
     std::scoped_lock bind(bind_lock);
     for (u64 p = lo / page * page; p < std::min(hi, mirror_size); p += page) {
         u64& word = bound[p / page / 64];
         const u64 bit = 1ull << (p / page % 64);
         if (word & bit) continue;
-        word |= bit;
         if (chunk_used + page > chunk_size) {
             const VkMemoryRequirements req{chunk_size, page, mirror_bits};
-            const VkDeviceMemory m = Alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, true);
-            if (!m) {
-                word &= ~bit;  // the rest stays without memory (reads zero); the next write there tries again
-                break;
-            }
+            const VkDeviceMemory m = bind_failed == frame ? VK_NULL_HANDLE : Alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, true);
+            if (!m) return bind_failed = frame, lost.push_back({p, std::min(hi, mirror_size)}), false;
             chunks.push_back(m), chunk_used = 0, mirror_chunks += chunk_size;
         }
         if (!pending_binds.empty() && pending_binds.back().resourceOffset + pending_binds.back().size == p &&
@@ -287,6 +285,7 @@ void Renderer::Impl::BindPages(u64 lo, u64 hi) {
             pending_binds.back().memoryOffset + pending_binds.back().size == chunk_used)
             pending_binds.back().size += page;
         else
+        word |= bit;
             pending_binds.push_back({p, page, chunks.back(), chunk_used, 0});
         chunk_used += page;
     }
@@ -295,6 +294,7 @@ void Renderer::Impl::BindPages(u64 lo, u64 hi) {
 // ---- Staging chunks and guest-to-mirror uploads ----
 
 Renderer::Impl::Pending Renderer::Impl::AllocateStage(u64 n) {
+    return true;
     while (stage_at < stage.size() && stage_used + n > stage[stage_at].size) ++stage_at, stage_used = 0;
     if (stage_at == stage.size()) {
         auto make_pair = [&](u64 sz) -> bool {
@@ -409,6 +409,20 @@ bool Renderer::Write(u64 addr, const void* data, u64 size) {
     Write({&w, 1});
     return w.changed;
 }
+std::vector<std::pair<u64, u64>> Renderer::TakeLost() {
+    std::vector<std::pair<u64, u64>> out;
+    {
+        std::scoped_lock lock(d->bind_lock);
+        out.swap(d->lost);
+    }
+    for (const auto [lo, hi] : out) {
+        for (u64 p = lo >> 12, end = std::min((hi + 0xFFF) >> 12, Impl::kPieces); p < end; ++p) std::atomic_ref(d->written[p]).store(0, std::memory_order_relaxed);
+        d->InvalidateBlocks(lo, hi - lo);
+        std::erase_if(d->written_partial, [&](const auto& e) { return e.first >> 12 >= lo && e.first >> 12 < hi; });
+    }
+    return out;
+}
+
 
 void Renderer::Write(std::span<WriteRange> ranges) {
     // Unchanged 4 KB pieces are skipped (the same guest memory is offered every frame). So are the bytes the frame in
@@ -643,7 +657,14 @@ u64 Renderer::Impl::RecordReadback(const VkCommandBufferBeginInfo& bi) {
                 Gow3::GpuThread::TraceVideoReadback(w.lo, w.hi - w.lo, frame, video_output);
                 if (video_output) continue;
 #endif
-                back.push_back({w.lo, rb_total, w.hi - w.lo}), rb_total += w.hi - w.lo;
+                // Not the parts that have no mirror memory (they read zero): guest memory keeps its bytes there.
+                for (u64 a = w.lo; a < w.hi;) {
+                    u64 l = w.hi, h = w.hi;  // the lost range that starts first among those past `a`
+                    for (const auto& r : lost)
+                        if (r.second > a && r.first < l) l = r.first, h = r.second;
+                    if (l > a) back.push_back({a, rb_total, l - a}), rb_total += l - a;
+                    a = h;
+                }
             }
     rb_used = rb_total;
     if (!back.empty()) {
@@ -1087,6 +1108,8 @@ u32 BeginFrame(Gpu::Renderer& renderer, const std::vector<Range>& offer) {
     return u32(pages.size());
 }
 
+    for (auto [lo, hi] : renderer.TakeLost())  // bytes a full VRAM kept from the mirror: their hashes are forgotten
+        if (Readable(lo, hi - lo)) writes.push_back({lo, reinterpret_cast<const void*>(lo), hi - lo, false, true});
 bool Track(Gpu::Renderer& renderer, u64 lo, u64 hi) {
     lo &= ~(kPage - 1), hi = std::min((hi + kPage - 1) & ~(kPage - 1), kPages * kPage);
     // Recording threads call this per draw: ranges without untracked pages return without the lock.
