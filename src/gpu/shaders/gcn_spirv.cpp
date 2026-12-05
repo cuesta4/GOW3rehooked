@@ -462,14 +462,19 @@ struct Gen : Ops {
     // widening: the angle off the highlight's peak is about sqrt(2 (1 - x)) (x ~ N.H), its screen derivatives the pixel's
     // spread of it, which adds to the lobe's variance 1 / e. A highlight narrower than the pixel then spreads and dims
     // instead of flickering; (e' + 2) / (e + 2) keeps its energy. Returns e' and log2 of that ratio.
+    // Never a NaN the game's lobe would not have: the derivatives also read the quad's helper lanes (off the triangle, any
+    // texel), and one NaN there blackened the pixel, then bloom and motion blur spread it for a frame. Ordered compares are
+    // false on NaN, so a non-finite spread counts as none and a non-finite gain as 0; 1 / (1/e + spread) keeps e = inf.
     std::pair<Id, Id> SpecularLobe(Id log_x, Id e) {
         const Id k = CF(4.f);  // strength: chosen in game among 1 to 16 (higher dulls the glossy materials)
         const Id x = FMin(E(tF32, GLSLstd450Exp2, log_x), CF(1.f));
         const Id t = E(tF32, GLSLstd450Sqrt, FMax(FMul(CF(2.f), FSub(CF(1.f), x)), CF(0.f)));
         const Id dx = R(spv::OpDPdx, tF32, t), dy = R(spv::OpDPdy, tF32, t);
-        const Id spread = FMin(FMul(k, FAdd(FMul(dx, dx), FMul(dy, dy))), CF(1.f));
-        const Id lobe = FGt(e, CF(0.f)), wide = SelF(lobe, FDiv(e, FAdd(CF(1.f), FMul(e, spread))), e);
-        return {wide, SelF(lobe, E(tF32, GLSLstd450Log2, FDiv(FAdd(wide, CF(2.f)), FAdd(e, CF(2.f)))), CF(0.f))};
+        const Id v = FMul(k, FAdd(FMul(dx, dx), FMul(dy, dy)));
+        const Id spread = SelF(FLt(v, CF(1.f)), v, SelF(FGe(v, CF(1.f)), CF(1.f), CF(0.f)));
+        const Id wide = SelF(FGt(e, CF(0.f)), FDiv(CF(1.f), FAdd(FDiv(CF(1.f), e), spread)), e);
+        const Id gain = E(tF32, GLSLstd450Log2, FDiv(FAdd(wide, CF(2.f)), FAdd(e, CF(2.f))));
+        return {wide, SelF(FLt(gain, CF(1.f)), gain, CF(0.f))};
     }
     Id FClass(Id x, Id m);
     Id Wqm(Id x);  // 64-bit
