@@ -56,9 +56,14 @@ using u64 = std::uint64_t;
 // The mirror holds guest addresses below 32 GB (heap, ring and arenas are below 16 GB). A driver that cannot reserve that
 // much sparse address space at once gets 16 GB instead (SetupMirror; RADV on GFX8 with 16 GB of RAM, issue #35).
 inline constexpr u64 kMirrorMax = 1ull << 35, kMirrorMin = 1ull << 34;
-// Debug (GOW3_APU_PATHS=1): an AMD APU's paths on any GPU, to reproduce its reports (#81, #104): integrated (budget spill,
-// no staging twin), compact, image copies through a temp buffer, readback with the frame, device-local heap capped at 1792 MB.
+// Debug GOW3_LIZARD_GPU: a weaker GPU's memory paths on this one, to reproduce its reports.
+//   apu      an AMD APU's (#81, #104): integrated (budget spill, no staging twin), compact, image copies through a temp buffer,
+//            readback with the frame, device-local heap capped at 1792 MB.
+//   vram:MB  a discrete GPU with MB of VRAM (#163): the device-local heap reports that size and 7/8 of it as its budget, and
+//            an allocation past that size fails.
 inline bool apu_paths = false;
+inline u64 lizard_vram = 0;  // vram:MB, in bytes
+void ReadLizardGpu();
 inline constexpr u64 kChunk = 256ull << 20;            // device memory behind the mirror, allocated in chunks
 inline constexpr u64 kTableBytes = 64ull << 20;        // per-frame draw tables
 inline constexpr u64 kTableRange = 16 << 10;           // a draw table's uniform buffer window (the prelude's Table0/Table1)
@@ -157,6 +162,10 @@ struct Renderer::Impl {
     // Discrete GPU with <= 4 GiB VRAM and a budget (issue #163: GT 1030, 2 GB): DeviceType sends guest textures to system
     // memory once VRAM is within an eighth of its budget; targets and the mirror keep VRAM.
     bool vram_spill = false;
+    u32 lizard_heap = ~0u;           // the heap GOW3_LIZARD_GPU limits
+    VkDeviceSize lizard_budget = 0;  // its budget
+    void Budget(VkPhysicalDeviceMemoryBudgetPropertiesEXT& b);  // VK_EXT_memory_budget, within GOW3_LIZARD_GPU's limit
+    bool LizardRefuses(u32 type, VkDeviceSize size);           // vram:MB: no allocation past that size
     bool uma_single_heap = false;  // integrated GPU with one DEVICE_LOCAL+HOST_VISIBLE heap
     bool use_stage_dev = true;     // false on integrated GPUs (host and device heaps are the same RAM): stage -> mirror directly
     bool direct_tables = false;    // single-heap UMA: write draw tables directly into host-visible device memory

@@ -466,12 +466,17 @@ u32 CopyFamily(std::span<const VkQueueFamilyProperties> fp) {
 
 bool SupportsBlendInterlock(VkPhysicalDevice pd) { return SupportsBlendInterlock(pd, DeviceExtensions(pd)); }
 bool SupportsMaintenance5(VkPhysicalDevice pd) { return SupportsMaintenance5(pd, DeviceExtensions(pd)); }
-bool IsCompactMemory(VkPhysicalDevice pd) {
+void ReadLizardGpu() {
 #ifndef GOW3_OFFLINE
-    if (apu_paths || Gow3::DebugFlag("GOW3_APU_PATHS")) return true;
-#else
-    if (apu_paths) return true;
+    const char* v = Gow3::DebugOption("GOW3_LIZARD_GPU");
+    apu_paths = v && !std::strcmp(v, "apu");
+    lizard_vram = v && !std::strncmp(v, "vram:", 5) ? std::strtoull(v + 5, nullptr, 10) << 20 : 0;
 #endif
+}
+
+bool IsCompactMemory(VkPhysicalDevice pd) {
+    ReadLizardGpu();
+    if (apu_paths) return true;
     if (!pd) return false;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(pd, &props);
@@ -487,6 +492,7 @@ bool IsCompactMemory(VkPhysicalDevice pd) {
             break;
         }
     vram = local_type != ~0u ? mp.memoryHeaps[mp.memoryTypes[local_type].heapIndex].size : 0;
+    if (lizard_vram && !integrated) vram = std::min(vram, lizard_vram);
     return integrated ? total_heap <= (8ull << 30) : vram <= (4ull << 30);
 }
 
@@ -759,7 +765,7 @@ void Renderer::Impl::LoadDeviceFunctions() {
     VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
     vkGetPhysicalDeviceProperties2(pd, &props);
-    apu_paths = Gow3::DebugFlag("GOW3_APU_PATHS");
+    ReadLizardGpu();
     const bool integrated = apu_paths || props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     const bool has_budget = HasExtension(available, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     uma_budget = integrated && has_budget;
@@ -770,6 +776,11 @@ void Renderer::Impl::LoadDeviceFunctions() {
     const u32 local_type = Type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     const u32 vram_heap = local_type != ~0u ? mem.memoryTypes[local_type].heapIndex : 0;
     if (has_budget) budget_heaps = integrated ? (1u << mem.memoryHeapCount) - 1 : 1u << vram_heap;
+    if (apu_paths)  // a 1792 MB carve-out, as on issue #104's APU
+        lizard_heap = vram_heap, lizard_budget = (1792ull << 20) - (1792ull << 17) + mem.memoryHeaps[vram_heap].size / 8;
+    else if (lizard_vram && !integrated)
+        mem.memoryHeaps[vram_heap].size = std::min(mem.memoryHeaps[vram_heap].size, lizard_vram), lizard_heap = vram_heap,
+        lizard_budget = mem.memoryHeaps[vram_heap].size / 8 * 7;
     compact_memory = IsCompactMemory(pd);
     if (compact_memory) {
         chunk_size = chunk_used = 64ull << 20;

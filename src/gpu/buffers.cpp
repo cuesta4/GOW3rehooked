@@ -20,13 +20,10 @@ u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size, bool texture) {
     const u32 local = Type(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (!(uma_budget || (texture && vram_spill)) || local == ~0u) return local;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
-    vkGetPhysicalDeviceMemoryProperties2(pd, &query);
+    Budget(budget);
     // An eighth of the heap stays free for the driver and the presenter.
     const auto room = [&](u32 h) { return budget.heapUsage[h] + size + mem.memoryHeaps[h].size / 8 <= budget.heapBudget[h]; };
     const u32 heap = mem.memoryTypes[local].heapIndex;
-    if (apu_paths)  // a 1792 MB carve-out, as on issue #104's APU
-        budget.heapBudget[heap] = std::min<VkDeviceSize>(budget.heapBudget[heap], (1792ull << 20) - (1792ull << 17) + mem.memoryHeaps[heap].size / 8);
     if (room(heap)) return local;
     constexpr VkMemoryPropertyFlags kAvoid = VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT |
                                              VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
@@ -47,14 +44,26 @@ u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size, bool texture) {
     return best;
 }
 
+void Renderer::Impl::Budget(VkPhysicalDeviceMemoryBudgetPropertiesEXT& b) {
+    VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b};
+    vkGetPhysicalDeviceMemoryProperties2(pd, &query);
+    if (lizard_heap != ~0u) b.heapBudget[lizard_heap] = std::min(b.heapBudget[lizard_heap], lizard_budget);
+}
+
+bool Renderer::Impl::LizardRefuses(u32 type, VkDeviceSize size) {
+    if (!lizard_vram || type == ~0u || mem.memoryTypes[type].heapIndex != lizard_heap) return false;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    Budget(b);
+    return b.heapUsage[lizard_heap] + size > mem.memoryHeaps[lizard_heap].size;
+}
+
 // Frames a texture may go unused before an early eviction (0: no memory pressure): 4 after an allocation failed, 16 while
 // every watched heap (budget_heaps) is within an eighth of its budget (DeviceType's margin; looked up every 16 frames).
 u32 Renderer::Impl::PressureAge() {
     u32 age = alloc_pressure.exchange(false, std::memory_order_relaxed) ? 4 : 0;
     if (budget_heaps && frame % 16 == 0) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
-        vkGetPhysicalDeviceMemoryProperties2(pd, &query);
+        Budget(budget);
         bool pressed = true;
         for (u32 h = 0; h < mem.memoryHeapCount; ++h)
             if (budget_heaps >> h & 1 && budget.heapUsage[h] + mem.memoryHeaps[h].size / 8 <= budget.heapBudget[h]) pressed = false;
@@ -75,7 +84,7 @@ VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFla
     const u32 primary = sparse ? Type(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
                         : want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? DeviceType(r.memoryTypeBits, r.size, texture) : Type(r.memoryTypeBits, want);
     auto try_alloc = [&](u32 type, VkResult& err) -> VkDeviceMemory {
-        if (type == ~0u) return err = VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE;
+        if (type == ~0u || LizardRefuses(type, r.size)) return err = VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE;
         const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, address ? &flags : nullptr, r.size, type};
         VkDeviceMemory m = VK_NULL_HANDLE;
         err = vkAllocateMemory(dev, &ai, nullptr, &m);

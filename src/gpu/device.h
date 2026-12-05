@@ -53,7 +53,7 @@ DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd);
 // The renderer's queue family needs graphics, compute and sparse binding.
 bool QueueFamilySuitable(VkQueueFlags flags);
 std::vector<VkQueueFamilyProperties> QueueFamilies(VkPhysicalDevice pd);
-// True on <= 8 GB integrated APUs or <= 4 GB discrete GPUs (or GOW3_APU_PATHS=1), where VRAM/RAM budgets are tighter.
+// True on <= 8 GB integrated APUs or <= 4 GB discrete GPUs (or GOW3_LIZARD_GPU=apu|vram:MB), where VRAM/RAM budgets are tighter.
 bool IsCompactMemory(VkPhysicalDevice pd);
 // The copy engine: a family that only transfers (~0u: none).
 std::uint32_t CopyFamily(std::span<const VkQueueFamilyProperties> fp);

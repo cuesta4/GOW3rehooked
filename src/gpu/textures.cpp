@@ -1791,7 +1791,8 @@ void Renderer::Impl::ImageMemory(const VkMemoryRequirements& r, Tex& t, bool las
             image_growing = std::async(std::launch::async, [this, bits = r.memoryTypeBits, lasting] {
                 const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, image_block_size, DeviceType(bits, image_block_size, !lasting)};
                 VkDeviceMemory m = VK_NULL_HANDLE;
-                if (vkAllocateMemory(dev, &ai, nullptr, &m) != VK_SUCCESS) return alloc_pressure.store(true, std::memory_order_relaxed);
+                if (LizardRefuses(ai.memoryTypeIndex, ai.allocationSize) || vkAllocateMemory(dev, &ai, nullptr, &m) != VK_SUCCESS)
+                    return alloc_pressure.store(true, std::memory_order_relaxed);
                 std::scoped_lock lock(image_lock);
                 image_blocks.push_back({m, ai.memoryTypeIndex, {{0, image_block_size}}, lasting}), image_free[lasting] += image_block_size;
             });
