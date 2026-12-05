@@ -57,6 +57,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import boom
 import frame
+import gpuprof
 import names as wad_names
 import static
 
@@ -80,7 +81,7 @@ class CommandParser(argparse.ArgumentParser):
 
 
 def version():  # the daemon restarts when its code changes
-    return max(p.stat().st_mtime for p in (HERE / 'gowscope.py', HERE / 'static.py', HERE / 'names.py', HERE / 'frame.py', HERE / 'boom.py'))
+    return max(p.stat().st_mtime for p in (HERE / 'gowscope.py', HERE / 'static.py', HERE / 'names.py', HERE / 'frame.py', HERE / 'boom.py', HERE / 'gpuprof.py', HERE / 'shader.py', HERE / 'gcn.py'))
 
 
 def js_addr(text, decomp=None):
@@ -317,6 +318,18 @@ def cmd_disasm(a, io, live):
         notes = [x for x in (r.get('target') and '-> ' + r['target'], r.get('ref'), r.get('note')) if x]
         tag = '' if not where_str or '+' in where_str else f'   <{where_str}>'
         io.out(f"{r.get('va', '?'):>10}  {r.get('bytes', ''):<32} {r.get('asm', r.get('error', ''))}" + ('  ; ' + ' '.join(notes) if notes else '') + tag)
+def cmd_shader(a, io, live):
+    import shader
+    if a.at:
+        raw = live.call(f'const p = A({js_addr(a.target, live.get_decomp())}); if (p.readU32() !== 0xbeeb03ff) throw new Error("no shader header at " + p); '
+                        'return Array.from(new Uint8Array(p.readByteArray((p.add(4).readU32() + 1) * 8)));')
+        info, lines = shader.describe(code=bytes(raw))
+    else:
+        info, lines = shader.describe(int(a.target, 16))
+    io.json(info)
+    for pc, txt in lines: io.out(f'{pc:5}  {txt}')
+
+
 def cmd_find(a, io, live):
     """Runs memory.py on free-threaded Python: resident pages only, read in parallel from outside the game."""
     import shutil
@@ -481,6 +494,13 @@ def cmd_frame(a, io, live):
         raise Fail(str(e))
 
 
+def cmd_gpu(a, io, live):
+    try:
+        gpuprof.cmd_gpu(a, io, live)
+    except (ValueError, FileNotFoundError, KeyError) as e:
+        raise Fail(str(e))
+
+
 def cmd_boom(a, io, live):
     try:
         boom.cmd_boom(a, io, live)
@@ -521,7 +541,7 @@ def cmd_xref(a, io, live):
 def cmd_grep(a, io, live):
     d = static.Decomp(a.module)
     syms = d.symbols()
-    for f, line in d.grep(a.regex, a.max): io.out(f'{static.where(f[0], d, syms)}: {line}')
+    for f, line in d.grep(a.regex, a.max, a.ignore_case): io.out(f'{static.where(f[0], d, syms)}: {line}')
 
 
 def cmd_sym(a, io, live):
@@ -790,7 +810,7 @@ HELP_FLAGS = ('-h', '--help', '-help')
 def parser():
     pid_parent = argparse.ArgumentParser(add_help=False)
     pid_parent.add_argument('--pid', type=int, default=argparse.SUPPRESS, help='target gow3.exe PID (overrides GOWSCOPE_PID)')
-    sections = {'frame': [], 'boom': []}
+    sections = {'frame': [], 'boom': [], 'gpu': []}
     ap = CommandParser(prog='gowscope', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                        add_help=False)
     ap.add_argument(*HELP_FLAGS, action='help', help='show this help message and exit')
@@ -802,7 +822,8 @@ def parser():
     module_arg = (['--module'], {'choices': static.MODULES, 'default': 'gow3', 'help': 'decompilation module'})
     cmd('fn', cmd_fn, 'decompiled C of a function', (['func'], {}), module_arg)
     cmd('xref', cmd_xref, 'functions mentioning a FUN_/DAT_/symbol/VA (textual search)', (['name'], {}), module_arg)
-    cmd('grep', cmd_grep, 'regex over the decompiled code', (['regex'], {}), (['--max'], {'type': int, 'default': 50}), module_arg)
+    cmd('grep', cmd_grep, 'regex over the decompiled code', (['regex'], {}), (['--max'], {'type': int, 'default': 50}),
+        (['-i', '--ignore-case'], {'action': 'store_true'}), module_arg)
     cmd('sym', cmd_sym, 'list / show / set / remove symbols', (['va'], {'nargs': '?'}), (['name'], {'nargs': '?'}),
         (['note'], {'nargs': '*'}), (['--rm'], {'action': 'store_true'}))
     cmd('struct', cmd_struct, 'list / show / set / remove struct fields (structs.tsv)', (['struct'], {'nargs': '?'}),
@@ -815,6 +836,8 @@ def parser():
     cmd('read', cmd_read, 'annotated memory dump', (['addr'], {}),
         (['len'], {'nargs': '?', 'help': 'default: the struct field\'s size, else 0x40'}))
     cmd('disasm', cmd_disasm, 'disassemble live code', (['addr'], {}), (['count'], {'nargs': '?', 'type': int, 'default': 24}))
+    cmd('shader', cmd_shader, 'game shader by code hash (AES or xxh) or live address: file, WAD record, both hashes, GCN listing (dword pcs)',
+        (['target'], {'help': 'code hash (hex), or an address with --at'}), (['--at'], {'action': 'store_true', 'help': 'target is a live address of the code'}))
     cmd('trace', cmd_trace, 'hook a VA or symbol, one JSON line per call', (['va'], {}), (['--caller'], {}),
         (['--let'], {'action': 'append', 'default': [], 'metavar': 'K=JS', 'help': 'compute once per hit, shared by --when/--enter/--leave/--do-*'}),
         (['--when'], {'default': None, 'metavar': 'JS', 'help': 'only record/count hits where JS is truthy'}),
@@ -854,10 +877,11 @@ def parser():
         p = fsub.add_parser(name, help=help, parents=[pid_parent]); p.set_defaults(fn=cmd_frame)
         for names, kw in args: p.add_argument(*names, **kw)
     fcmd('status', 'show freeze state, held submit, frame, and swapchain/game area geometry')
-    fcmd('freeze', 'hold the game thread on the next submit', (['--timeout'], {'type': float, 'default': 60.0}))
+    fcmd('freeze', 'hold the game thread on the next submit, until thawed', (['-s', '--seconds'], {'type': float, 'default': 0.0, 'help': 'thaw by itself after S seconds (default: hold until thawed)'}))
     fcmd('thaw', 'resume normal frame execution')
-    fcmd('step', 'advance N frames and freeze again', (['count'], {'nargs': '?', 'type': int, 'default': 1}),
-         (['--timeout'], {'type': float, 'default': 60.0}))
+    fcmd('step', 'advance N frames and freeze again, each with the last running step (or --dt ms)',
+         (['count'], {'nargs': '?', 'type': int, 'default': 1}), (['-s', '--seconds'], {'type': float, 'default': 0.0, 'help': 'thaw by itself after S seconds (default: hold until thawed)'}),
+         (['--dt'], {'type': float, 'default': 0.0, 'help': 'step of each frame in ms (default: the last running frame)'}))
     fcmd('screen', 'capture the presented swapchain to PNG', (['--out'], {'help': 'output directory or .png file'}))
     fcmd('capture', 'capture swapchain, targets, textures, SPIR-V, or draw trace (optionally stopped at draw N)',
          (['--screen'], {'action': 'store_true'}), (['--targets'], {'action': 'store_true'}),
@@ -930,6 +954,29 @@ def parser():
          (['--caller'], {'help': 'EBOOT caller VA from alloc tracking (up to 4)'}),
          (['--replace'], {'dest': 'append', 'action': 'store_false', 'help': 'replace ignore reason mask instead of adding'}),
          (['--reset'], {'action': 'store_true', 'help': 'clear all ignore filters first'}))
+    gp = sub.add_parser('gpu', help='GPU time of every frame (GOW3_GPU_PROF): level, spikes and the draw/dispatch/shader behind each', parents=[pid_parent])
+    gsub = gp.add_subparsers(dest='action', required=True)
+    gpu_opts = ((['--k'], {'type': float, 'default': 1.25, 'help': 'spike: GPU time above k x median ...'}),
+                (['--min-ms'], {'type': float, 'default': 0.5, 'help': '... and at least this many ms above it'}),
+                (['--worst'], {'type': int, 'default': 5, 'help': 'spikes to explain'}),
+                (['--top'], {'type': int, 'default': 8, 'help': 'items and draws listed per spike'}),
+                (['--frame'], {'type': int, 'help': 'explain this GPU frame instead'}))
+    def gcmd(name, help_, *opts, analysis=True):
+        sections['gpu'].append((name, help_))
+        p = gsub.add_parser(name, help=help_, parents=[pid_parent])
+        for args, kw in (*opts, *(gpu_opts if analysis else ())): p.add_argument(*args, **kw)
+        p.set_defaults(fn=cmd_gpu)
+    gcmd('status', 'level, spike detector thresholds and ring counters', analysis=False)
+    gcmd('level', 'switch live: 0 off, 1 passes/dispatches/uploads, 2 also every draw',
+         (['level'], {'type': int, 'choices': [0, 1, 2]}),
+         (['--k'], {'type': float, 'help': 'in-game spike detector: above k x median of the last 64 frames ...'}),
+         (['--min-ms'], {'type': float, 'help': '... and at least this many ms above it'}), analysis=False)
+    gcmd('watch', 'stream the GPU timings of every frame to a capture for S seconds, then explain the spikes',
+         (['--seconds'], {'type': float, 'default': 10.0}),
+         (['--level'], {'type': int, 'choices': [1, 2], 'help': 'profile at this level while watching, then restore'}),
+         (['--back'], {'type': int, 'default': 0, 'help': 'also take up to N frames already in the live ring'}))
+    gcmd('spikes', 'explain the spikes the game archived (with the normal frames before each), no watch needed')
+    gcmd('report', 'explain a capture again (default: the latest)', (['file'], {'nargs': '?'}))
     cmd('watch', cmd_watch, 'hardware watchpoint: who writes/touches ADDR', (['addr'], {}),
         (['size'], {'nargs': '?', 'type': int, 'choices': [1, 2, 4, 8], 'help': 'default: the struct field\'s size, else 4'}),
         (['--rw'], {'action': 'store_true'}),
@@ -952,7 +999,7 @@ def parser():
 
 
 LOCAL_COMMANDS = {'fn', 'xref', 'grep', 'sym', 'struct', 'diff', 'find', 'run'}
-LOCAL_ACTIONS = {('boom', 'report')}  # a user's attached report: no game needed
+LOCAL_ACTIONS = {('boom', 'report'), ('gpu', 'report')}  # a user's attached report: no game needed
 
 
 def initial_help(ap, argv, error=None):

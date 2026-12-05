@@ -263,9 +263,12 @@ bool Renderer::Impl::Setup(std::string& error) {
         vkGetPhysicalDeviceProperties(pd, &pp);
         tick_ms = pp.limits.timestampPeriod * 1e-6;
     }
-    if (prof) {
+    if (Gow3::DebugEnabled()) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2 * kProfQueries};
         vkCreateQueryPool(dev, &qi, nullptr, &prof_pool);
+        prof_rec.resize(kProfQueries / 2), flight.prof_rec.resize(kProfQueries / 2);
+        const char* e = DebugOption("GOW3_GPU_PROF");
+        Gow3::LiveGpuProf::SetLevel(e ? std::atoi(e) : DebugLevel() >= 2 ? 1 : 0);
     }
     GOW3_DIAG {  // per frame slot GPU timestamps of the copy engine, upload and render work
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 12};
@@ -699,8 +702,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         ri.pDepthAttachment = depth ? &da[0] : nullptr;
         ri.pStencilAttachment = depth && depth->stencil ? &da[1] : nullptr;
         if (prof)
-            prof_pass = ProfBegin(std::format("pass c0 {:x} {}x{} z {:x} s{}", color[0] ? color[0]->base : 0, rw, rh, depth ? depth->base : 0, samples)),
-            prof_draws = stats.draws;
+            prof_pass = ProfBegin({.a = color[0] ? color[0]->base : 0, .b = depth ? depth->base : 0, .n = rw, .m = rh, .kind = Gow3::LiveGpuProf::kPass, .samples = (u8)samples});
         if (block_now && !block_now->started) {
             block_now->started = block_now->clean = true, block_now->head.depth = depth;
             std::copy(color_view, color_view + 8, block_now->head.color);
@@ -1204,14 +1206,15 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (probe) vkCmdBeginQuery(cmd, q_stat, si, 0);
     if (probe_px) vkCmdBeginQuery(cmd, q_occ, si, VK_QUERY_CONTROL_PRECISE_BIT);
     u32 prof_draw = ~0u;
+    if (prof && prof_pass != ~0u) ++prof_rec[prof_pass / 2].x;
     if (prof >= 2) {
-        std::string ch;
-#define PROF_CH(f) if (std::memcmp(&prof_before.f, &dyn.f, sizeof(dyn.f))) ch += #f ",";
+        u16 ch = 0, bit = 1;
+#define PROF_CH(f) ch |= std::memcmp(&prof_before.f, &dyn.f, sizeof(dyn.f)) ? bit : 0, bit <<= 1;
         PROF_CH(pipeline) PROF_CH(shaders) PROF_CH(vp) PROF_CH(sc) PROF_CH(raster) PROF_CH(bias) PROF_CH(depth) PROF_CH(stencil) PROF_CH(blend) PROF_CH(eq) PROF_CH(mask)
         PROF_CH(constants) PROF_CH(index)
 #undef PROF_CH
-        prof_draw = ProfBegin(std::format("draw pass {} vs {:x} ps {:x} n {} inst {} s{} ch {}", prof_pass / 2, (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, ps_addr,
-                                          op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2], inst, samples, ch.empty() ? "-" : ch));
+        prof_draw = ProfBegin({.a = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, .b = ps_addr, .n = op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2], .m = inst,
+                               .x = ch, .kind = Gow3::LiveGpuProf::kDraw, .samples = (u8)samples});
     }
     issue();
     if (prof >= 2) ProfEnd(prof_draw);
@@ -1326,7 +1329,9 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     } else {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs.pl);
     }
+    const u32 prof_cs = prof ? ProfBegin({.a = addr, .n = b[0], .m = b[1], .x = (u16)b[2], .kind = Gow3::LiveGpuProf::kDispatch}) : ~0u;
     vkCmdDispatch(cmd, b[0], b[1], b[2]);
+    ProfEnd(prof_cs);
     if (stored) Barrier(cmd);
     if (!twins.empty()) twin_copies(true);
     if (stats.trace && stats.probe_rect_enable && probes.size() < kProbes) {
@@ -1546,14 +1551,12 @@ void Renderer::Impl::Retire() {
     flight.back.clear(), flight.back_ranges.clear();
     if (u64 q[6]; temp_qp && vkGetQueryPoolResults(dev, temp_qp, flight.slot * 6, 6, sizeof(q), q, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
         for (int k = 0; k < 4; ++k) stats.temp_ms[8 + k] = (q[k + 1 + (k > 0)] - q[k + (k > 0)]) * tick_ms;
-    if (prof) {
-        std::vector<u64> ts(3 + flight.prof_n);
-        vkGetQueryPoolResults(dev, prof_pool, flight.prof_base, (u32)ts.size(), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT);
-        std::fprintf(stderr, "PROF gpu copy %.3f ms render %.3f ms\n", (ts[1] - ts[0]) * tick_ms, (ts[2] - ts[1]) * tick_ms);
-        static u32 retired = 0;
-        if (++retired % 20 == 0)
-            for (u32 i = 0; i < flight.prof_n; i += 2)
-                std::fprintf(stderr, "PROF %.4f ms %s\n", (ts[4 + i] - ts[3 + i]) * tick_ms, flight.prof_label[i / 2].c_str());
+    if (flight.prof) {
+        const u32 n = std::min(flight.prof_n, kProfQueries - 4);  // pairs claimed past the pool wrote nothing
+        static thread_local std::vector<u64> ts;
+        ts.resize(3 + n);
+        const bool ok = vkGetQueryPoolResults(dev, prof_pool, flight.prof_base, (u32)ts.size(), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+        Gow3::LiveGpuProf::Publish(flight.frame, ok, ts.data(), flight.prof_rec.data(), n / 2, tick_ms);
     }
 }
 
@@ -1623,6 +1626,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         if (staged) staged();
         return;
     }
+    r.prof = r.prof_pool ? Gow3::LiveGpuProf::Level() : 0;
     r.skip_motion_blur = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::MotionBlur);
     r.skip_dof_spartan = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::DepthOfField);
     r.mb_seen_blur = false;
@@ -1755,7 +1759,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     std::chrono::steady_clock::time_point temp_walked{}, temp_recorded{};
     const auto saved_regs = r.stats.replay ? std::make_unique<Impl::Regs>() : nullptr;
     if (saved_regs) Impl::SaveRegs(*saved_regs);
-    if (r.threads.empty() || r.stats.trace || r.prof) {  // serial: everything in the primary (or secondary CBs when rotating after depth)
+    if (r.threads.empty() || r.stats.trace) {  // serial: everything in the primary (or secondary CBs when rotating after depth)
         if (r.caps.reset_cmd_after_depth) r.cmd = r.Secondary(0), Impl::split_block = nullptr, Impl::split_rec = 0;
         else vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
@@ -1915,6 +1919,8 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 for (VkImage x : pend_w) Impl::Add(pend_wv, x);
                 pend_w.clear(), pend_r.clear();
                 std::scoped_lock res(r.res_lock);
+                const u32 prof_up = r.prof ? r.ProfBegin({.n = (u32)up.size(), .m = (u32)b.lazy.size(), .order = u32(&b - r.blocks.data() + 1) << 16,
+                                                         .kind = Gow3::LiveGpuProf::kResync}) : ~0u;
                 r.TempLabel(r.primary, "resync");
                 Impl::Barrier(r.primary, true);    // the blocks before may still sample them
                 for (auto& [w, learn] : b.lazy)
@@ -1924,7 +1930,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                     r.Upload(r.primary, up, nullptr, 0, frag);
                     if (!frag) pend_wv.clear();
                 }
-                r.TempLabelEnd(r.primary);
+                r.ProfEnd(prof_up), r.TempLabelEnd(r.primary);
             }
             if (!b.cb && b.prior_cbs.empty()) continue;
             // What the block did before its first full barrier against what is pending: a full barrier for a written

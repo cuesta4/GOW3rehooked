@@ -46,7 +46,7 @@ struct Request {
     u32 flags;
     u32 step_count;
     u32 freeze_timeout_ms;
-    u32 _pad0;
+    u32 step_dt_us;  // step: each released frame's step in us (0: the last running one)
     u64 stop_draw;
     float probe_rect[4];
     u64 target_filter;
@@ -108,6 +108,8 @@ std::atomic<bool> half_screen{false};  // the next screen.png at half size (auto
 bool held = false;
 bool shutting_down = false;
 u32 steps_left = 0;
+u32 step_dt_us = 0;
+std::atomic<s32> resume_us{-1};  // the next frame's step after a hold or a step: -1 none, 0 the last running one
 std::atomic<u32> auto_freeze_ms{0};
 std::chrono::steady_clock::time_point freeze_until{};
 
@@ -288,6 +290,7 @@ bool Hold(u64 submit_id, const std::function<void()>& render) {
     if (!want_freeze && !Wanted(kManualFrozen)) return take_dump();
     if (steps_left > 0) {
         --steps_left;
+        resume_us.store(s32(step_dt_us), std::memory_order_relaxed);
         return take_dump();
     }
     held = true;
@@ -312,6 +315,7 @@ bool Hold(u64 submit_id, const std::function<void()>& render) {
         else cv.wait(lock);
     }
     if (steps_left > 0) --steps_left;
+    resume_us.store(s32(step_dt_us), std::memory_order_relaxed);
     held = false;
     UpdateStateLocked();
     return take_dump();
@@ -331,6 +335,12 @@ bool AdvanceManualFrame() {
     ++steps_left;
     cv.notify_all();
     return true;
+}
+
+float TakeResumeDt() {
+    if (resume_us.load(std::memory_order_relaxed) < 0) return -1.f;
+    const s32 us = resume_us.exchange(-1, std::memory_order_relaxed);
+    return us < 0 ? -1.f : float(us) * 1e-6f;
 }
 
 bool RequestDump() {
@@ -496,23 +506,28 @@ GOW3_EXPORT u64 gow3_frame_request() {
     if (!Gow3::DebugEnabled()) return 0;  // the live tools act only in debug runs
     std::scoped_lock lock(mtx);
     const Request req = request;
-    const u32 ttl_ms = std::clamp(req.freeze_timeout_ms ? req.freeze_timeout_ms : 60000u, 1000u, 300000u);
+    // A freeze or step holds until thawed, or for freeze_timeout_ms (1 s to 1 h) when given.
+    const auto now = std::chrono::steady_clock::now();
+    const auto until = req.freeze_timeout_ms ? now + std::chrono::milliseconds(std::clamp(req.freeze_timeout_ms, 1000u, 3600000u))
+                                             : std::chrono::steady_clock::time_point::max();
     if (req.flags & kOpFreeze) {
         auto_freeze_ms.store(0, std::memory_order_release);
         want_freeze = true;
         steps_left = 0;
-        freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
+        freeze_until = until;
         SetActiveBit(kToolFrozen, true);
     } else if (req.flags & kOpThaw) {
         auto_freeze_ms.store(0, std::memory_order_release);
         want_freeze = false;
         steps_left = 0;
+        step_dt_us = 0;
         SetActiveBit(kToolFrozen, false);
     } else if (req.flags & kOpStep) {
         auto_freeze_ms.store(0, std::memory_order_release);
         want_freeze = true;
         steps_left = std::max(1u, req.step_count);
-        freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
+        step_dt_us = std::min(req.step_dt_us, 1000000u);
+        freeze_until = until;
         SetActiveBit(kToolFrozen, true);
     }
 
@@ -546,7 +561,7 @@ GOW3_EXPORT u64 gow3_frame_request() {
             screen_pending = true;
             if (!want_cap) SetActiveBit(kScreen, true);
         }
-        if (want_freeze) freeze_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
+        if (want_freeze) freeze_until = std::max(freeze_until, until);  // a capture never shortens the freeze
         UpdateStateLocked();
         cv.notify_all();
         return info.seq.load(std::memory_order_acquire) + 1;

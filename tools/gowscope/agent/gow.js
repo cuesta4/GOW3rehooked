@@ -9,6 +9,7 @@ const delta = dataRange.base.sub(DATA_VA);
 const va = x => delta.add(x);                          // EBOOT VA -> live pointer
 const toVa = p => p.sub(delta).toUInt32();             // live pointer -> EBOOT VA (return addresses, pointers into code)
 const hex = x => '0x' + (typeof x === 'number' ? x.toString(16) : x.toString(16));
+const inRange = (p, base, len) => { const a = ptr(p), b = ptr(base); return a.compare(b) >= 0 && a.sub(b).compare(ptr(len)) < 0; };  // base <= p < base+len
 
 let NAMES = {};
 
@@ -234,7 +235,7 @@ const T = {  // reclass-style tools, used by the CLI
         try { return A(addr).readByteArray(len); } catch (e) { return null; }
     },
     frameStatus: () => readFrameInfo(),
-    frameFreeze(timeoutMs = 60000) {
+    frameFreeze(timeoutMs = 0) {  // 0: until thawed
         const f = frameApi(), r = f.req;
         r.writeU32(FOP.FREEZE);
         r.add(8).writeU32(timeoutMs >>> 0);
@@ -260,11 +261,13 @@ const T = {  // reclass-style tools, used by the CLI
         }
         return readFrameInfo();
     },
-    frameStep(count = 1, timeoutMs = 60000) {
+    // dtMs: each released frame's step (0: the last running one; the game caps it at 66.7 ms).
+    frameStep(count = 1, timeoutMs = 0, dtMs = 0) {
         const f = frameApi(), r = f.req, prev = readFrameInfo().held_submit;
         r.writeU32(FOP.STEP);
         r.add(4).writeU32(Math.max(1, count | 0));
         r.add(8).writeU32(timeoutMs >>> 0);
+        r.add(12).writeU32(Math.max(0, Math.round(dtMs * 1000)) >>> 0);
         f.request();
         const until = Date.now() + 5000;
         while (Date.now() < until) {

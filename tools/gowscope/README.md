@@ -1,7 +1,8 @@
 # gowscope
 
 One CLI for investigating the GOW3 port without Ghidra, ReClass or rebuilding: decompiled code and symbols, live
-memory, disassembly, Frida hooks with full SysV registers (xmm included), hardware watchpoints, parallel memory search.
+memory, disassembly, Frida hooks with full SysV registers (xmm included), hardware watchpoints, parallel memory search,
+GPU time of every frame with spikes traced to the pass, draw or dispatch and shader behind them.
 Commands, address rules and pitfalls: [SKILL.md](SKILL.md).
 
 Setup (Windows):

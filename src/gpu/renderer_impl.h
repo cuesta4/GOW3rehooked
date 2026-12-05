@@ -46,6 +46,7 @@
 #include "xxhash.h"
 #include "gpu/piece_hash.h"
 #include "debug/render_probe.h"
+#include "debug/live_gpuprof.h"
 
 namespace Gpu {
 namespace RenderProbe = Gow3::RenderProbe;
@@ -1099,8 +1100,9 @@ struct Renderer::Impl {
         bool busy = false, published = false, replay = false;
         u64 frame = 0, timeline_val = 0;  // frame: its number (Submit's count)
         u32 slot = 1, queries = 0;  // queries: occlusion queries recorded (query_pool)
+        int prof = 0;
         u32 prof_base = kProfQueries, prof_n = 0;  // profile
-        std::vector<std::string> prof_label;
+        std::vector<Gow3::LiveGpuProf::Rec> prof_rec;
         std::function<void()> on_retired;
     } flight;
     void SwapFrame() {
@@ -1110,8 +1112,8 @@ struct Renderer::Impl {
         std::swap(rb, flight.rb), std::swap(scratch, flight.scratch), std::swap(stage, flight.stage), std::swap(frame_temp, flight.temp), std::swap(back, flight.back), std::swap(back_ranges, flight.back_ranges), std::swap(slot, flight.slot);
         std::swap(temp_quiet, flight.temp_quiet), std::swap(scratch_quiet, flight.scratch_quiet), std::swap(stage_quiet, flight.stage_quiet), std::swap(rb_quiet, flight.rb_quiet);
         temp_at = 0, temp_used = 0, scratch_used = 0, rb_used = 0;  // the slot taken back belongs to a retired frame
-        std::swap(prof_base, flight.prof_base), std::swap(prof_n, flight.prof_n), std::swap(prof_label, flight.prof_label);
-        prof_n = 0, prof_label.clear();
+        std::swap(prof, flight.prof), std::swap(prof_base, flight.prof_base), std::swap(prof_n, flight.prof_n), std::swap(prof_rec, flight.prof_rec);
+        prof_n = 0;
     }
     void Retire();  // waits for the frame in flight and hands its GPU writes to the caller
     std::function<void()> PublishFlightLocked();
@@ -1157,24 +1159,24 @@ struct Renderer::Impl {
     double temp_fence_ms = 0;  // debug: Retire's fence wait
     VkQueryPool temp_qp = VK_NULL_HANDLE;  // debug: per frame slot, 6 timestamps: xfer begin/end, copy begin/end, render end, readback end
     double tick_ms = 1e-6;                 // a GPU timestamp tick in ms: timestampPeriod ns (1 on NVIDIA, 40 on RADV Raven, issue #37)
-    // TEMP perf: GPU timestamps (GOW3_GPU_PROF=1: copy, render and each rendering pass; 2: also each draw), read when the
-    // frame retires. Queries per frame: copy start, copy end, frame end, then begin/end pairs.
+    // GPU timestamps (level 1: copy, render, each rendering pass, dispatch and resync; 2: also each draw), written by every
+    // recording thread and read when the frame retires into the rings `gowscope gpu` reads (live_gpuprof). The pool exists in
+    // debug runs; the level starts from GOW3_GPU_PROF (default 1 at debug level 2) and `gowscope gpu set` changes it live.
+    // Queries per frame: copy start, copy end, frame end, then begin/end pairs.
     static constexpr u32 kProfQueries = 16384;
-    const int prof = [] {
-        const char* e = DebugOption("GOW3_GPU_PROF");
-        if (e) return std::atoi(e);
-        return DebugLevel() >= 2 ? 1 : 0;
-    }();
+    int prof = 0;  // this frame's level (Submit)
     VkQueryPool prof_pool = VK_NULL_HANDLE;
-    u32 prof_base = 0, prof_n = 0;
+    u32 prof_base = 0, prof_n = 0;  // prof_n: pairs claimed so far (atomic_ref, may pass the pool: Retire clamps)
     static inline thread_local u32 prof_pass = ~0u;  // pair of the open rendering pass
-    static inline thread_local u64 prof_draws = 0;
-    std::vector<std::string> prof_label;
-    u32 ProfBegin(std::string label) {  // serial recording only
-        if (in_worker || prof_n + 5 > kProfQueries) return ~0u;
-        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_pool, prof_base + 3 + prof_n);
-        prof_label.push_back(std::move(label));
-        return (prof_n += 2) - 2;
+    std::vector<Gow3::LiveGpuProf::Rec> prof_rec;    // per pair, kProfQueries / 2
+    // A pair's begin in this thread's command buffer; `rec.order` 0: the next item of the block recorded (the pair in serial).
+    u32 ProfBegin(Gow3::LiveGpuProf::Rec rec) {
+        const u32 p = std::atomic_ref(prof_n).fetch_add(2, std::memory_order_relaxed);
+        if (p + 5 > kProfQueries) return ~0u;
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_pool, prof_base + 3 + p);
+        if (!rec.order) rec.order = split_block ? u32(split_block - blocks.data() + 1) << 16 | ++split_block->prof_seq : p / 2;
+        prof_rec[p / 2] = rec;
+        return p;
     }
     void ProfEnd(u32 pair) {
         if (pair != ~0u) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_pool, prof_base + 4 + pair);
@@ -1308,6 +1310,7 @@ struct Renderer::Impl {
         VkCommandBuffer cb = VK_NULL_HANDLE;
         std::vector<VkCommandBuffer> prior_cbs;  // command buffers rotated mid-block (reset_cmd_after_depth)
         u64 first = 0;  // its first draw among the frame's parallel ones
+        u32 prof_seq = 0;  // GPU timestamp pairs it recorded (ProfBegin)
         std::pair<u32, u32> copy;  // mesh queries it copies first (CopyQueries), for its predicated draws
         double us = 0;  // recording time
         // Its first command a rendering begin (`head`, clean) or anything else; a pass still open at its end (`tail`).

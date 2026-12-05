@@ -1,0 +1,282 @@
+"""GPU timings of every frame (GOW3_GPU_PROF, src/debug/live_gpuprof.cpp): switch the level live, stream the live ring to a
+capture from outside the process, read the spikes the game archived itself, and explain each spike (the pass, draw, dispatch
+or upload that took longer than in the normal frames around it, with its shaders named)."""
+import ctypes
+import ctypes.wintypes as wt
+import json
+import mmap
+import pathlib
+import statistics
+import struct
+import time
+
+from static import CACHE as LOCAL  # tools/local/gowscope: captures go under gpu/
+
+FRAME = struct.Struct('<QQQQffII')   # live_gpuprof.cpp Frame: seq, frame, rec_at, cpu_us, copy_ms, render_ms, n, ok
+REC = struct.Struct('<QQIIIHBBff')   # Out: Rec {a, b, n, m, order, x, kind, samples}, start_ms, ms
+RING = struct.Struct('<IIQQQQ')      # Ring: frame_cap, rec_cap, frames, recs, head, rec_head
+INFO = struct.Struct('<IIII56s56sQQiff')  # Info: version, sizes, live, spikes, lost, spike_count, level, k, min_ms
+LIVE, SPIKES = 16, 72                # Ring offsets in Info
+RECORDS, LAPPED, SPIKE = 1, 2, 4     # Frame.ok bits
+CH = ('pipeline', 'shaders', 'vp', 'sc', 'raster', 'bias', 'depth', 'stencil', 'blend', 'eq', 'mask', 'constants', 'index')
+NEAR = 240                           # baseline frames: at most this many frames away from the spike
+
+k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+k32.OpenProcess.restype = wt.HANDLE
+k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+
+
+class Proc:
+    """ReadProcessMemory on gow3.exe: the rings are drained without running anything inside the game."""
+    def __init__(self, pid):
+        self.h = k32.OpenProcess(0x0410, False, pid)  # QUERY_INFORMATION | VM_READ
+        if not self.h: raise ValueError(f'could not open gow3.exe ({pid})')
+    def read(self, addr, n):
+        if n <= 0: return b''
+        buf, got = ctypes.create_string_buffer(n), ctypes.c_size_t()
+        if not k32.ReadProcessMemory(self.h, ctypes.c_void_p(addr), buf, n, ctypes.byref(got)) or got.value != n:
+            raise ValueError(f'reading gow3.exe at {addr:#x} failed')
+        return buf.raw
+    def close(self): k32.CloseHandle(self.h)
+
+
+def configure(live, level=-1, k=-1.0, min_ms=-1.0):
+    """gow3_gpuprof_set: sets what is given (negative keeps it) and returns the Info address."""
+    addr = live.call('const f = Process.getModuleByName("gow3.exe").findExportByName("gow3_gpuprof_set"); '
+                     'if (!f) throw new Error("this gow3.exe has no gow3_gpuprof_set export (rebuild with src/debug/live_gpuprof.cpp)"); '
+                     f'return new NativeFunction(f, "pointer", ["int", "float", "float"])({int(level)}, {float(k)}, {float(min_ms)}).toString();')
+    return int(addr, 16)
+
+
+def status(proc, info):
+    _, _, _, _, live, spikes, lost, count, level, k, min_ms = INFO.unpack(proc.read(info, INFO.size))
+    ring = lambda r: dict(zip(('frame_cap', 'rec_cap', 'frames', 'recs', 'head', 'rec_head'), RING.unpack(r[:RING.size])))
+    lv, sp = ring(live), ring(spikes)
+    return {'level': level, 'detect_k': round(k, 3), 'detect_min_ms': round(min_ms, 3), 'frames_published': lv['head'],
+            'spikes_detected': count, 'spike_frames_archived': sp['head'], 'unreadable_frames': lost,
+            'live_ring': f"{lv['frame_cap']} frames / {lv['rec_cap']} records", 'spike_ring': f"{sp['frame_cap']} frames / {sp['rec_cap']} records",
+            'allocated': bool(lv['frames'])}
+
+
+class RingReader:
+    """Drains one Ring into capture bytes (Frame + its records); frames whose records were overwritten keep their header
+    (n 0, LAPPED), frames overwritten entirely count as lapped."""
+    def __init__(self, proc, addr, back=0, everything=False):
+        self.proc, self.addr, self.back, self.everything, self.since, self.lapped = proc, addr, back, everything, None, 0
+
+    def _wrapped(self, base, cap, size, start, count):
+        s0 = start % cap
+        n0 = min(count, cap - s0)
+        return self.proc.read(base + s0 * size, n0 * size) + self.proc.read(base, (count - n0) * size)
+
+    def drain(self):
+        fc, rc, frames, recs, head, _ = RING.unpack(self.proc.read(self.addr, RING.size))
+        if not frames: return b''
+        if self.since is None: self.since = 0 if self.everything else max(0, head - self.back)
+        lo = max(self.since, head - (fc - 2))
+        self.lapped += lo - self.since
+        self.since = head
+        if lo >= head: return b''
+        hdr = self._wrapped(frames, fc, FRAME.size, lo, head - lo)
+        fs = [list(FRAME.unpack_from(hdr, i * FRAME.size)) for i in range(head - lo)]
+        r1 = fs[-1][2] + fs[-1][6]
+        r0 = max(fs[0][2], r1 - rc)
+        body = self._wrapped(recs, rc, REC.size, r0, r1 - r0)
+        _, _, _, _, head2, rec_head2 = RING.unpack(self.proc.read(self.addr, RING.size))
+        out = bytearray()
+        for i, f in enumerate(fs):
+            if head2 - (lo + i + 1) >= fc - 1: self.lapped += 1; continue
+            if f[2] < r0 or rec_head2 - f[2] > rc: f[6], f[7] = 0, (f[7] & ~RECORDS) | LAPPED
+            out += FRAME.pack(*f)
+            if f[6]: out += body[(f[2] - r0) * REC.size:(f[2] - r0 + f[6]) * REC.size]
+        return bytes(out)
+
+
+def _capture(kind): return LOCAL / 'gpu' / f'{time.strftime("%Y%m%d-%H%M%S")}{kind}.gpuprof'
+
+
+def stream(proc, info, seconds, back, out):
+    reader = RingReader(proc, info + LIVE, back)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, 'wb') as fp:
+        end = time.monotonic() + seconds
+        while True:
+            fp.write(reader.drain())
+            if time.monotonic() >= end: break
+            time.sleep(0.004)
+    return reader.lapped
+
+
+def load(path):
+    """Frame headers [(off, seq, frame, cpu_us, copy_ms, render_ms, n, ok)] by frame number (first copy of each), mapped file."""
+    fp = open(path, 'rb')
+    mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ) if path.stat().st_size else b''
+    frames, off = {}, 0
+    while off + FRAME.size <= len(mm):
+        seq, frame, _, us, copy, render, n, ok = FRAME.unpack_from(mm, off)
+        off += FRAME.size
+        frames.setdefault(frame, (off, seq, frame, us, copy, render, n, ok))
+        off += n * REC.size
+    return [frames[k] for k in sorted(frames)], mm
+
+
+def items(mm, fr):
+    """A frame's records in chain order, keyed by what they are and their occurrence: {key: (ms, rec, pass_key)}."""
+    recs = sorted(REC.iter_unpack(mm[fr[0]:fr[0] + fr[6] * REC.size]), key=lambda r: r[4])
+    out, seen, cur = {}, {}, {}
+    for r in recs:
+        a, b, n, m, order, x, kind, samples, _, ms = r
+        base = (kind, a, b, n, m, samples) if kind == 0 else (kind, a, b) if kind == 1 else (kind, a) if kind == 2 else (kind,)
+        k = seen[base] = seen.get(base, -1) + 1
+        key = base + (k,)
+        if kind == 0: cur[order >> 16] = key
+        out[key] = (ms, r, cur.get(order >> 16) if kind == 1 else None)
+    return out
+
+
+def describe(key, rec, ctx, names):
+    a, b, n, m, _, x, kind, samples, _, _ = rec
+    nm = lambda addr: f'{addr:x}' + (f' ({names[f"{addr:x}"]})' if names.get(f'{addr:x}') else '')
+    if kind == 0: return f'pass c0 {a:x} z {b:x} {n}x{m} s{samples} ({x} draws) #{key[-1]}'
+    if kind == 1:
+        ch = ','.join(c for i, c in enumerate(CH) if x >> i & 1) or '-'
+        where = f' in pass c0 {ctx[1]:x} z {ctx[2]:x} {ctx[3]}x{ctx[4]}' if ctx else ''
+        return f'draw vs {nm(a)} ps {nm(b)} n {n} inst {m} s{samples} changes {ch}{where} #{key[-1]}'
+    if kind == 2: return f'dispatch cs {nm(a)} groups {n}x{m}x{x} #{key[-1]}'
+    return f'resync {n} uploads {m} write-backs #{key[-1]}'
+
+
+def _pct(v, p): return v[min(len(v) - 1, int(p * (len(v) - 1) + 0.5))]
+
+
+def analyze(path, k=1.25, min_ms=0.5, worst=5, top=8, frame=None, names=None, flagged_only=False):
+    """Spikes (flagged by the game, or above k x median and min_ms over it) and, for each, the items that grew against
+    the normal frames around it."""
+    names = names or {}
+    frames, mm = load(path)
+    if not frames: raise ValueError(f'{path}: no frames (is GPU profiling on and the game rendering?)')
+    tot = [f[4] + f[5] for f in frames]
+    has = lambda f: f[7] & RECORDS and not f[7] & LAPPED
+    summary = {'file': str(path), 'frames': len(frames), 'gpu_frames': f'{frames[0][2]}..{frames[-1][2]}',
+               'records_lapped': sum(bool(f[7] & LAPPED) for f in frames)}
+    if flagged_only:
+        spikes = [i for i, f in enumerate(frames) if f[7] & SPIKE]
+    else:
+        s = sorted(tot)
+        p50 = statistics.median(s)
+        summary['ms'] = {'p50': round(p50, 3), 'p95': round(_pct(s, .95), 3), 'p99': round(_pct(s, .99), 3), 'max': round(s[-1], 3)}
+        spikes = [i for i, (f, t) in enumerate(zip(frames, tot)) if f[7] & SPIKE or (t > p50 * k and t - p50 >= min_ms)]
+    summary['spikes'] = len(spikes)
+    spike_set = set(spikes)
+    if frame is not None:
+        pick = [next((i for i, f in enumerate(frames) if f[2] == frame), None)]
+        if pick[0] is None: raise ValueError(f'GPU frame {frame} is not in {path}')
+    else:
+        pick = sorted(sorted(spikes, key=lambda i: -tot[i])[:worst])
+    reports = []
+    for i in pick:
+        f = frames[i]
+        rep = {'gpu_frame': f[2], 'ms': round(tot[i], 3), 'copy_ms': round(f[4], 3), 'render_ms': round(f[5], 3)}
+        if not has(f):
+            rep['note'] = 'records overwritten before they were read: only the frame time survives (gowscope gpu spikes keeps them)'
+            reports.append(rep); continue
+        near = sorted((j for j, g in enumerate(frames) if j != i and j not in spike_set and has(g) and abs(g[2] - f[2]) <= NEAR),
+                      key=lambda j: (abs(frames[j][2] - f[2]), frames[j][2] > f[2]))[:16]
+        if not near:
+            rep['note'] = 'no normal frame with records near it to compare'; reports.append(rep); continue
+        cur, base = items(mm, f), [items(mm, frames[j]) for j in near]
+        med = lambda key: statistics.median([b[key][0] if key in b else 0.0 for b in base])
+        top_level = lambda its: sum(v[0] for kk, v in its.items() if kk[0] != 1)
+        gap_now, gap_base = f[5] - top_level(cur), statistics.median([frames[j][5] - top_level(b) for j, b in zip(near, base)])
+        rep.update(baseline_frames=len(near), baseline_ms=round(statistics.median([tot[j] for j in near]), 3),
+                   copy_vs_baseline=round(f[4] - statistics.median([frames[j][4] for j in near]), 3),
+                   outside_items_vs_baseline=round(gap_now - gap_base, 3))
+        grew = sorted(((v[0] - med(kk), kk, v) for kk, v in cur.items()), key=lambda t: -t[0])
+        for label, kinds in (('items', (0, 2, 3)), ('draws', (1,))):
+            rows = [(d, kk, v) for d, kk, v in grew if kk[0] in kinds and d > 0.01][:top]
+            if rows:
+                rep[label] = [{'ms': round(v[0], 3), 'baseline': round(v[0] - d, 3), 'excess': round(d, 3), 'what': describe(kk, v[1], v[2], names)}
+                              for d, kk, v in rows]
+        rep['new_items'] = sum(1 for kk in cur if not any(kk in b for b in base))
+        gone = [kk for kk in {kk for b in base for kk in b} if kk not in cur and med(kk) > 0.05]
+        if gone: rep['missing_items'] = len(gone)
+        reports.append(rep)
+    return summary, reports
+
+
+def shader_addrs(reports):
+    out = set()
+    for r in reports:
+        for row in r.get('items', []) + r.get('draws', []):
+            w = row['what'].split()
+            for tag in ('vs', 'ps', 'cs'):
+                if tag in w and w[w.index(tag) + 1] != '0': out.add(w[w.index(tag) + 1])
+    return out
+
+
+def name_shaders(live, addrs):
+    """The WAD record of the shader code at each address now (shader.py), or {} without it."""
+    try: import shader
+    except ImportError: return {}
+    names = {}
+    for a in sorted(addrs):
+        try:
+            raw = live.call(f'const p = A(ptr("0x{a}")); if (p.readU32() !== 0xbeeb03ff) return null; '
+                            'return Array.from(new Uint8Array(p.readByteArray((p.add(4).readU32() + 1) * 8)));')
+            if not raw: continue
+            info, _ = shader.describe(code=bytes(raw))
+            names[a] = ' '.join(str(x) for x in (info.get('type'), info.get('record'), info['aes']) if x)
+        except Exception:
+            continue
+    return names
+
+
+def _report(io, live, path, opts, extra=None, flagged_only=False):
+    summary, reports = analyze(path, flagged_only=flagged_only, **opts)
+    if live is not None and (names := name_shaders(live, shader_addrs(reports))):
+        path.with_suffix('.names.json').write_text(json.dumps(names, indent=1))
+        summary, reports = analyze(path, names=names, flagged_only=flagged_only, **opts)
+    io.json(summary | (extra or {}))
+    for r in reports: io.json(r)
+    io.out(f'report again: gowscope gpu report {path} [--frame N] [--top N]')
+
+
+def cmd_gpu(a, io, live):
+    if a.action == 'report':
+        caps = sorted((LOCAL / 'gpu').glob('*.gpuprof'), key=lambda p: p.stat().st_mtime)
+        path = pathlib.Path(a.file) if a.file else (caps[-1] if caps else None)
+        if not path or not path.exists(): raise FileNotFoundError('no capture: run gowscope gpu watch or gpu spikes first')
+        side = path.with_suffix('.names.json')
+        opts = dict(k=a.k, min_ms=a.min_ms, worst=a.worst, top=a.top, frame=a.frame, names=json.loads(side.read_text()) if side.exists() else None)
+        summary, reports = analyze(path, flagged_only=path.name.endswith('.spikes.gpuprof'), **opts)
+        io.json(summary)
+        for r in reports: io.json(r)
+        return
+    if a.action == 'level':
+        info = configure(live, a.level, a.k or -1.0, -1.0 if a.min_ms is None else a.min_ms)
+    else:
+        info = configure(live)
+    proc = Proc(live.pid)
+    try:
+        st = status(proc, info)
+        if a.action in ('status', 'level'): return io.json(st)
+        opts = dict(k=a.k, min_ms=a.min_ms, worst=a.worst, top=a.top, frame=a.frame)
+        if a.action == 'spikes':
+            out = _capture('.spikes')
+            out.parent.mkdir(parents=True, exist_ok=True)
+            reader = RingReader(proc, info + SPIKES, everything=True)
+            out.write_bytes(reader.drain())
+            if not st['spike_frames_archived']: raise ValueError(f'no spike archived yet (level {st["level"]}, {st["frames_published"]} frames published)')
+            return _report(io, live, out, opts, {'spikes_detected': st['spikes_detected'], 'archive_lapped_frames': reader.lapped}, flagged_only=True)
+        # watch
+        prev = st['level']
+        if a.level is not None and a.level != prev: configure(live, a.level)
+        elif not prev: raise ValueError('GPU profiling is off: gowscope gpu level 1 (passes, dispatches) or 2 (also every draw), or watch --level N')
+        try:
+            out = _capture('')
+            lapped = stream(proc, info, a.seconds, a.back, out)
+        finally:
+            if a.level is not None and a.level != prev: configure(live, prev)
+        _report(io, live, out, opts, {'stream_lapped_frames': lapped, 'unreadable_frames': status(proc, info)['unreadable_frames']})
+    finally:
+        proc.close()

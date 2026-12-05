@@ -83,8 +83,8 @@ class Decomp:
             out.setdefault(f[0], (f, []))[1].append(self.text[ls:le].decode('utf-8', 'replace').strip())
         return list(out.values())
 
-    def grep(self, regex, limit):
-        pat, starts, out = re.compile(regex.encode()), [f[2] for f in self.funcs], []
+    def grep(self, regex, limit, ignore_case=False):
+        pat, starts, out = re.compile(regex.encode(), re.I if ignore_case else 0), [f[2] for f in self.funcs], []
         for m in pat.finditer(self.text):
             f = self.funcs[bisect.bisect_right(starts, m.start()) - 1]
             ls, le = self.text.rfind(b'\n', 0, m.start()) + 1, self.text.find(b'\n', m.start())

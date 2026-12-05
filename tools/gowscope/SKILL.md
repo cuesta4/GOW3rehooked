@@ -1,6 +1,6 @@
 ---
 name: gowscope
-description: One CLI for investigating the God of War III port (gow3.exe) instead of Ghidra/ReClass/debuggers — decompiled C by VA/name/symbol, xrefs, grep, symbol table; live state, JS eval inside the game, annotated memory dumps, live disassembly, function hooks with full SysV registers including xmm that can change arguments and returns, registers at any instruction (inline probe or hardware trap), hardware watchpoints (who writes an address), the port's patches listed and toggled live, parallel memory search, snapshots and diffs, hot-reloaded capture scripts. Use it first for any gameplay/engine question before adding instrumentation to the port or rebuilding.
+description: One CLI for investigating the God of War III port (gow3.exe) instead of Ghidra/ReClass/debuggers — decompiled C by VA/name/symbol, xrefs, grep, symbol table; live state, JS eval inside the game, annotated memory dumps, live disassembly, function hooks with full SysV registers including xmm that can change arguments and returns, registers at any instruction (inline probe or hardware trap), hardware watchpoints (who writes an address), the port's patches listed and toggled live, GPU time of every frame with each spike traced to its pass/draw/dispatch and shader, parallel memory search, snapshots and diffs, hot-reloaded capture scripts. Use it first for any gameplay/engine question before adding instrumentation to the port or rebuilding.
 ---
 
 # gowscope
@@ -49,6 +49,7 @@ gowscope read 'G.mainActor()' 0x100              # per qword: hex, u32 x2, f32 x
 gowscope inspect Actor                           # every structs.tsv field with its live value (Actor.move, Actor@ADDR)
 gowscope watch Actor.moveFrames                  # who writes that field (size from its type)
 gowscope disasm 0x0112bf1c 20                    # live code; call/jmp targets and rip-relative operands named
+gowscope shader bb48043be97c2147                 # game shader by code hash (or --at ADDR live): WAD file + record name, AES and xxh hashes, GCN listing in dword pcs (the emitter's i.pc)
 gowscope trace BuildCameraProjection --let 'cam=args[0]' --enter 'fov=cam.add(0x10).readFloat()' --max 20
 gowscope trace SCR_RepeatPress --state --when 'G.buttons(actor) !== 0' --max 10   # event-triggered state capture
 gowscope trace 0x01073180 --caller 0x01141da8 --enter 'a0=args[0]' --leave 'ret=ret' --max 5
@@ -64,11 +65,15 @@ gowscope watch 0x02a780a4 4 --seconds 2          # hardware watchpoint: instruct
 gowscope patch list --kind detour                # the port's applied patches, with their live state
 gowscope patch off '#13'; gowscope patch on '#13'   # A/B a port fix live (writes the game's / the port's bytes)
 gowscope frame screen [--out shot.png]              # capture presented swapchain PNG (no freeze required)
-gowscope frame freeze; gowscope frame step 1; gowscope frame thaw
+gowscope frame freeze [-s 30]; gowscope frame step 1 [--dt 5]; gowscope frame thaw   # hold until thaw (-s: thaw after S s); stepped and resumed frames get the last running step (or --dt ms), not the hold time
 gowscope frame capture --screen --targets --textures --stop 120
 gowscope frame pick 0.10:0.85:0.15:0.08 --textures --buffers --writers 0.5
 gowscope frame draw 42 --buffers --writers 0.5      # inspect draw #42 from latest capture
 gowscope boom on --race --stream --delay 200        # arm live bone/stream/race detector (optional GPU delay us)
+gowscope gpu level 2                                # GPU timestamps live: 0 off, 1 passes/dispatches/uploads, 2 also every draw (debug runs; GOW3_GPU_PROF sets the start level)
+gowscope gpu spikes                                 # spikes the game archived itself (GPU time > 1.25x median of last 64), each explained vs the normal frames before it: pass/draw/dispatch/upload that grew, VS/PS/CS named
+gowscope gpu watch --seconds 30 [--level 2]         # stream every frame (read from outside the game) to tools/local/gowscope/gpu/*.gpuprof, percentiles + spikes explained
+gowscope gpu report [FILE] --frame N                # explain one GPU frame of a capture again, no game needed
 gowscope boom watch --seconds 30                    # wait for bone anomaly / guard fault (auto-freezes frame)
 gowscope boom list --max 20; gowscope boom off      # inspect incident ring / disarm cleanly
 gowscope boom explain 1075                          # one incident: what changed, guard state, readers, writers, verdict, fix
@@ -142,6 +147,7 @@ touched is zero and is not read, so the scan does not grow the game's memory). ~
 | `G.move(a)`, `nameOf(h)`, `G.moveFrames(a)` | active move `[a+0x3F08]` (hash at `+0xC`, names from `R_HERO00.WAD`), frames in it `a+0x50F8` |
 | `G.buttons(a)` | PS3-style mask the move scripts read, `[[[a+0x238]+0x10]+8]+0x94`: X `0x40`, square `0x80`, triangle `0x10`, circle `0x20` |
 | `where(x)`, `describe(p)`, `hex(x)`, `plain(v)` | symbol+offset, what a pointer points to, formatting |
+| `inRange(p, base, len)` | `base <= p < base + len` on pointers (e.g. `--when 'inRange(args[1], obj, 0x200)'`) |
 | `hook(va, {onEnter(args), onLeave(ret)}, {caller})` | light Interceptor hook (no xmm; goes through hookx on detours) |
 | `hookx(va, {onEnter(c), onLeave(c)}, {caller})` | full-context hook (what `trace` uses); `c.setArg/setF`, `c.ret=`, `c.retf=` change the call |
 | `emit(stream, row)`, `log(...)` | `run` scripts: CSV rows and console lines |
@@ -169,6 +175,9 @@ polling sees each frame several times and misses single-frame events.
    `snap`/`diff` good vs bad; `disasm` around a call site.
 4. Name what you learned (`sym`), fix in `src/patches/hooks.cpp`, then `trace` again to validate.
 
+GPU stutter or a slow scene: `gpu level 1`, reproduce, `gpu spikes`; `gpu level 2` when the culprit is a pass and you
+need its draws (see GPU timings below).
+
 ## Boom incidents and crashes
 
 Every incident carries what it takes to judge it: **what changed, who wrote it, who reads it**, and `explain` adds
@@ -193,3 +202,43 @@ The port writes `_rehooked_\crash-<time>.dmp` (and a `Crash (...)` line in gow3.
 including the silent paths (abort/terminate from the renderer's ASSERT). Read it with
 `cdb -z <dmp> -c ".ecxr; kc 30; q"` (cdb.exe: Windows SDK or EWDK, `Windows Kits\10\Debuggers\x64`); names
 past the exports need the build's PDB. `gow3_debug_crash(1|2|3)` ends the game on purpose to check this.
+
+## GPU timings and spikes
+
+GPU timestamps of every frame (src/debug/live_gpuprof.cpp, written in `Renderer::Impl::ProfBegin`/`Retire`), in any debug
+run. They keep the parallel recording and cost the CPU a few stores per pair, so CPU-side timing stays representative.
+
+| level | records | GPU cost |
+|---|---|---|
+| 0 | none (default unless `GOW3_GPU_PROF` or debug level 2, which starts at 1) | none |
+| 1 | copy, render, each rendering pass (with its draw count), compute dispatch, mid-frame resync upload | negligible |
+| 2 | also each draw: vs, ps, count, instances, MSAA samples, state groups it changed | one timestamp pair per draw: measurable, compare 2 with 2 |
+
+`gpu level N` switches it live (Submit reads it once per frame, so a frame is measured at one level); `watch --level N`
+raises it for the watch and restores it. Measure FPS with the level you mean: level 2 is not free.
+
+Where frames go:
+
+- **Live ring**: 131 072 frame times (minutes at 300 FPS) and 8 388 608 records (~10 s at level 2 and 300 FPS, minutes at
+  level 1). Its memory is reserved up front and committed as it first fills (320 MB of records at most). `watch` drains it from outside the game (ReadProcessMemory every ~4 ms, nothing runs in gow3.exe) into
+  `tools/local/gowscope/gpu/<time>.gpuprof`. Frames it could not take are counted, never dropped silently:
+  `stream_lapped_frames` (the reader stalled past the ring), `records_lapped` (time kept, records gone),
+  `unreadable_frames` (query results not available at retire).
+- **Spike archive**: the game flags a frame whose GPU time (copy + render) is above `k` x the median of the last 64 frames
+  and at least `min_ms` above it (1.25 and 0.5 by default; `gpu level N --k K --min-ms M`), and copies it with the up to 6
+  normal frames before it into its own ring: 1 048 576 frames and 67 108 864 records (~25 000 spike frames at level 2,
+  committed only as far as it was written, 2.5 GB at most). `gpu spikes` reads it at any
+  time, so a spike is caught without a watch running; `gpu status` shows the thresholds and counters.
+
+Each report: a summary (`frames`, `ms` p50/p95/p99/max for watches, `spikes`), then one line per spike (the worst
+`--worst 5`, or `--frame N`) compared with the 16 nearest normal frames (within 240 frames):
+
+- `items`: passes, dispatches and resyncs that took longer, `excess` = ms over their baseline median; `draws` likewise
+  (level 2). Items match by identity and occurrence (`#k`: the k-th time that pass/draw/dispatch ran in the frame).
+- Shaders are named from the code at their address while the game runs (type, WAD record, AES hash; `<capture>.names.json`
+  keeps them for `report`); `gowscope shader --at ADDR` gives the listing.
+- `copy_vs_baseline`: the copy command buffer (mirror, tables, texture uploads) against the baseline.
+- `outside_items_vs_baseline`: render time no pass/dispatch/resync covers (barriers, copies between blocks).
+- `new_items` / `missing_items`: work the spike ran that its neighbours did not, and the other way round.
+
+`gpu report [FILE] [--frame N] [--top N]` explains a capture again without the game (default: the latest).

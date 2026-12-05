@@ -31,6 +31,9 @@ bool Hold(u64 submit_id, const std::function<void()>& render);
 void ToggleManualPause();
 bool AdvanceManualFrame();
 bool RequestDump();  // Queues F9 and returns true if it released the manual pause.
+// Game thread, in the frame step: the step for a frame released from a hold or stepped, instead of the hold's wall time
+// (-1: none, 0: the last running step, else seconds from frame step --dt).
+float TakeResumeDt();
 // Wakes any blocked Hold when the GPU thread shuts down.
 void Shutdown();
 // Lock-free freeze trigger callable from any thread (including vectored exception handlers).

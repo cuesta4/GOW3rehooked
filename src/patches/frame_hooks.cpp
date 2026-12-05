@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
 #include "debug/live_boom.h"
+#include "debug/live_frame.h"
 #include "gpu/device.h"
 #include "gpu/gpu_thread.h"
 #include "main/host.h"
@@ -347,14 +348,23 @@ void PS4_SYSV_ABI StepFrame() {
     // The variable step only: not the fixed step (02A77F50) or the averaged and doubled ones (02A77F34).
     if ((*Guest<const u32*>(0x3cdcc0) & 3) != 1 || *Guest<const s32*>(0x1a77f50) || *Guest<const s32*>(0x1a77f34)) {
         lead = 0;
+        LiveFrame::TakeResumeDt();  // a fixed step ignores the hold's
         return UpdateMotionSound();
     }
     const float rate = *Guest<const float*>(0x3cdc80), cap = 4.f * rate / GameFrameRate(60);
-    const float elapsed = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, cap);
-    lead = std::max(lead + elapsed - 1.f, -cap);
-    const float step = 1.f + std::max(lead - kQueued, 0.f);
-    lead -= step - 1.f;
-    if (const float forgive = kForgive / rate; elapsed <= 1.f) lead -= std::clamp(lead, -forgive, forgive);
+    static float last_step = 1.f;
+    float step;
+    // Released from a live-tool hold or stepped: the last running step (or frame step --dt), not the hold's wall time.
+    if (const float given = LiveFrame::TakeResumeDt(); given >= 0.f) {
+        step = given > 0.f ? std::min(given * rate, cap) : last_step;
+        lead = 0;
+    } else {
+        const float elapsed = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, cap);
+        lead = std::max(lead + elapsed - 1.f, -cap);
+        step = last_step = 1.f + std::max(lead - kQueued, 0.f);
+        lead -= step - 1.f;
+        if (const float forgive = kForgive / rate; elapsed <= 1.f) lead -= std::clamp(lead, -forgive, forgive);
+    }
     float& dt = *Guest<float*>(0x3cdca0);
     const float k = step / (dt * rate);  // the channels (013CDCB0) scale with the step
     dt *= k;

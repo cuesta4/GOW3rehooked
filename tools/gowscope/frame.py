@@ -337,13 +337,13 @@ def cmd_frame(a, io, live, local_root, cwd=None):
         io.json(live.call('return T.frameStatus();'))
         return
     if act == 'freeze':
-        io.json(live.call(f'return T.frameFreeze({int(a.timeout * 1000)});'))
+        io.json(live.call(f'return T.frameFreeze({int(a.seconds * 1000)});'))
         return
     if act == 'thaw':
         io.json(live.call('return T.frameThaw();'))
         return
     if act == 'step':
-        io.json(live.call(f'return T.frameStep({a.count}, {int(a.timeout * 1000)});'))
+        io.json(live.call(f'return T.frameStep({a.count}, {int(a.seconds * 1000)}, {float(a.dt)});'))
         return
 
     if act == 'screen':

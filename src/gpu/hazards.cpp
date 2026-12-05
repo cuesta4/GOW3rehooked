@@ -95,8 +95,7 @@ void Renderer::Impl::EndRendering(bool barrier) {
         EndQuery();  // begun inside the pass
         vkCmdEndRendering(cmd);
         TempLabelEnd(cmd);
-        if (prof && prof_pass != ~0u)
-            ProfEnd(prof_pass), prof_label[prof_pass / 2] += std::format(" draws {}", stats.draws - prof_draws), prof_pass = ~0u;
+        if (prof) ProfEnd(std::exchange(prof_pass, ~0u));
         rendering = false;
         for (VkImage i : pass_w) Add(hz.w, i);
         pass_w.clear();
