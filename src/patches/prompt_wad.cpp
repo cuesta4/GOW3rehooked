@@ -1124,13 +1124,20 @@ Bytes PadBc3Mips(std::span<const u8> native, u32 width, u32 height, u32 mips) {
 }
 } // namespace
 
-Bytes PatchBc1Atlas(std::span<const u8> base, u32 w, u32 h, u32 mips, std::span<const AtlasPatch> patches) {
+namespace {
+struct PatchSlice {
+    u16 x0, y0, x1, y1;
+    std::span<const u8> px;
+};
+
+Bytes PatchAtlas(std::span<const u8> base, u32 w, u32 h, u32 mips, std::span<const PatchSlice> patches, bool bc3) {
     Bytes out(base.begin(), base.end());
-    if (out.size() != ExpectedBlockBytes(w, h, mips, false)) return {};
-    for (const AtlasPatch& p : patches) {
-        if (p.x0 >= p.x1 || p.y0 >= p.y1 || p.x1 > w || p.y1 > h || p.rgb.size() != size_t(p.x1 - p.x0) * (p.y1 - p.y0) * 3)
+    if (out.size() != ExpectedBlockBytes(w, h, mips, bc3)) return {};
+    const size_t ch = bc3 ? 4 : 3, blk_bytes = bc3 ? 16 : 8;
+    for (const PatchSlice& p : patches) {
+        if (p.x0 >= p.x1 || p.y0 >= p.y1 || p.x1 > w || p.y1 > h || p.px.size() != size_t(p.x1 - p.x0) * (p.y1 - p.y0) * ch)
             continue;
-        Bytes cur(p.rgb.begin(), p.rgb.end());
+        Bytes cur(p.px.begin(), p.px.end());
         size_t mip_off = 0;
         u32 lw = w, lh = h;
         for (u32 level = 0; level < mips; ++level) {
@@ -1140,37 +1147,116 @@ Bytes PatchBc1Atlas(std::span<const u8> base, u32 w, u32 h, u32 mips, std::span<
             const u32 bw = std::max(1u, (lw + 3) / 4), bh = std::max(1u, (lh + 3) / 4);
             for (u32 by = ly0 / 4; by <= (ly1 - 1) / 4; ++by)
                 for (u32 bx = lx0 / 4; bx <= (lx1 - 1) / 4; ++bx) {
-                    u8* blk = out.data() + mip_off + (size_t(by) * bw + bx) * 8;
-                    u8 texels[16][3];
-                    DecodeBc1Block(blk, texels);
-                    for (int i = 0; i < 16; ++i) {
-                        const u32 gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
-                        if (gx >= lx0 && gx < lx1 && gy >= ly0 && gy < ly1)
-                            std::memcpy(texels[i], &cur[(size_t(gy - ly0) * pw + (gx - lx0)) * 3], 3);
+                    u8* blk = out.data() + mip_off + (size_t(by) * bw + bx) * blk_bytes;
+                    if (bc3) {
+                        u8 texels[16][4];
+                        DecodeBc3Block(blk, texels);
+                        for (int i = 0; i < 16; ++i) {
+                            const u32 gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
+                            if (gx >= lx0 && gx < lx1 && gy >= ly0 && gy < ly1)
+                                std::memcpy(texels[i], &cur[(size_t(gy - ly0) * pw + (gx - lx0)) * 4], 4);
+                        }
+                        EncodeBc3Block(texels, blk);
+                    } else {
+                        u8 texels[16][3];
+                        DecodeBc1Block(blk, texels);
+                        for (int i = 0; i < 16; ++i) {
+                            const u32 gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
+                            if (gx >= lx0 && gx < lx1 && gy >= ly0 && gy < ly1)
+                                std::memcpy(texels[i], &cur[(size_t(gy - ly0) * pw + (gx - lx0)) * 3], 3);
+                        }
+                        EncodeBc1Block(texels, blk);
                     }
-                    EncodeBc1Block(texels, blk);
                 }
             if (level + 1 < mips) {
                 const u32 nx0 = p.x0 >> (level + 1), ny0 = p.y0 >> (level + 1);
                 const u32 nx1 = std::max(nx0 + 1, u32(p.x1 >> (level + 1))), ny1 = std::max(ny0 + 1, u32(p.y1 >> (level + 1)));
                 const u32 nw = nx1 - nx0, nh = ny1 - ny0;
-                Bytes next(size_t(nw) * nh * 3);
+                Bytes next(size_t(nw) * nh * ch);
                 for (u32 y = 0; y < nh; ++y)
                     for (u32 x = 0; x < nw; ++x) {
                         const u32 sx0 = std::min((nx0 + x) * 2 - lx0, pw - 1), sx1 = std::min(sx0 + 1, pw - 1);
                         const u32 sy0 = std::min((ny0 + y) * 2 - ly0, ph - 1), sy1 = std::min(sy0 + 1, ph - 1);
-                        for (int k = 0; k < 3; ++k) {
-                            const int s = cur[(size_t(sy0) * pw + sx0) * 3 + k] + cur[(size_t(sy0) * pw + sx1) * 3 + k] +
-                                          cur[(size_t(sy1) * pw + sx0) * 3 + k] + cur[(size_t(sy1) * pw + sx1) * 3 + k];
-                            next[(size_t(y) * nw + x) * 3 + k] = u8((s + 2) / 4);
+                        for (size_t k = 0; k < ch; ++k) {
+                            const int s = cur[(size_t(sy0) * pw + sx0) * ch + k] + cur[(size_t(sy0) * pw + sx1) * ch + k] +
+                                          cur[(size_t(sy1) * pw + sx0) * ch + k] + cur[(size_t(sy1) * pw + sx1) * ch + k];
+                            next[(size_t(y) * nw + x) * ch + k] = u8((s + 2) / 4);
                         }
                     }
                 cur = std::move(next);
             }
-            mip_off += size_t(bw) * bh * 8, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+            mip_off += size_t(bw) * bh * blk_bytes, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
         }
     }
     return out;
+}
+
+Bytes DecodeAtlasCrop(std::span<const u8> base, u32 w, bool bc3, u16 x0, u16 y0, u16 x1, u16 y1) {
+    const size_t ch = bc3 ? 4 : 3, blk_bytes = bc3 ? 16 : 8;
+    const u32 pw = x1 - x0, ph = y1 - y0, bw = std::max(1u, (w + 3) / 4);
+    Bytes out(size_t(pw) * ph * ch);
+    for (u32 by = y0 / 4; by <= (y1 - 1) / 4; ++by)
+        for (u32 bx = x0 / 4; bx <= (x1 - 1) / 4; ++bx) {
+            const u8* blk = base.data() + (size_t(by) * bw + bx) * blk_bytes;
+            if (bc3) {
+                u8 texels[16][4];
+                DecodeBc3Block(blk, texels);
+                for (int i = 0; i < 16; ++i) {
+                    const u32 gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
+                    if (gx >= x0 && gx < x1 && gy >= y0 && gy < y1)
+                        std::memcpy(&out[(size_t(gy - y0) * pw + (gx - x0)) * 4], texels[i], 4);
+                }
+            } else {
+                u8 texels[16][3];
+                DecodeBc1Block(blk, texels);
+                for (int i = 0; i < 16; ++i) {
+                    const u32 gx = bx * 4 + i % 4, gy = by * 4 + i / 4;
+                    if (gx >= x0 && gx < x1 && gy >= y0 && gy < y1)
+                        std::memcpy(&out[(size_t(gy - y0) * pw + (gx - x0)) * 3], texels[i], 3);
+                }
+            }
+        }
+    return out;
+}
+
+struct InstrumentButtonSpec {
+    float cx, cy;
+    u16 x0, y0, x1, y1;
+    char letter;
+    std::array<u8, 3> ink;
+};
+
+// Cross, Circle, Square, Triangle button discs in the upper-right atlas corner (2048x2048 layout; /4 for 512x512 light).
+constexpr InstrumentButtonSpec kInstrumentButtons[4]{
+    {1704.5f, 110.5f, 1616, 24, 1796, 200, 'A', {113, 222, 61}},
+    {1931.5f, 110.5f, 1844, 24, 2024, 200, 'B', {240, 51, 44}},
+    {1703.5f, 334.5f, 1616, 248, 1796, 424, 'X', {0, 160, 241}},
+    {1932.0f, 335.0f, 1844, 248, 2024, 424, 'Y', {247, 215, 3}},
+};
+
+float SmoothstepDisc(float r, float r_in, float r_out) {
+    const float t = std::clamp((r - r_in) / (r_out - r_in), 0.f, 1.f);
+    return t * t * (3.f - 2.f * t);
+}
+
+float SampleCoverageBilinear(std::span<const u8> cov, int cw, int ch, float fx, float fy) {
+    if (fx < -0.5f || fy < -0.5f || fx > cw - 0.5f || fy > ch - 0.5f) return 0.f;
+    const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
+    const float tx = fx - x0, ty = fy - y0;
+    const auto at = [&](int x, int y) -> float {
+        return (x >= 0 && x < cw && y >= 0 && y < ch) ? cov[size_t(y) * cw + x] / 255.f : 0.f;
+    };
+    const float a = at(x0, y0) * (1.f - tx) + at(x0 + 1, y0) * tx;
+    const float b = at(x0, y0 + 1) * (1.f - tx) + at(x0 + 1, y0 + 1) * tx;
+    return a * (1.f - ty) + b * ty;
+}
+} // namespace
+
+Bytes PatchBc1Atlas(std::span<const u8> base, u32 w, u32 h, u32 mips, std::span<const AtlasPatch> patches) {
+    std::vector<PatchSlice> slices;
+    slices.reserve(patches.size());
+    for (const AtlasPatch& p : patches) slices.push_back({p.x0, p.y0, p.x1, p.y1, p.rgb});
+    return PatchAtlas(base, w, h, mips, slices, false);
 }
 
 void PaintKeycap(std::span<const u8> legend, u8* rgba, int stride, int w, int h, std::array<u8, 3> ink) {
@@ -2117,5 +2203,93 @@ std::vector<std::uint8_t> CircleKeyFace(const std::filesystem::path& lang_wad, s
             out[i * 3 + k] = u8(std::clamp(std::nearbyint(image.px[i * 3 + k] * (1 - a) + kCircleInk[k] * a), 0., 255.));
         }
     return out;
+}
+
+Bytes PatchInstrumentBase(std::span<const u8> native, u32 w, u32 h, u32 mips, InstrumentTexture kind) {
+    const bool bc3 = kind == InstrumentTexture::Normal;
+    if (native.size() != ExpectedBlockBytes(w, h, mips, bc3)) return {};
+    const size_t ch = bc3 ? 4 : 3;
+    const bool light = kind == InstrumentTexture::Light;
+    const float r_in = light ? 19.5f : 78.f, r_out = light ? 21.f : 85.f;
+    std::array<Bytes, 4> crops;
+    std::array<PatchSlice, 4> slices{};
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& b = kInstrumentButtons[i];
+        const u16 x0 = light ? u16((b.x0 / 4) & ~3u) : b.x0, y0 = light ? u16((b.y0 / 4) & ~3u) : b.y0;
+        const u16 x1 = light ? u16(((b.x1 + 3) / 4 + 3) & ~3u) : b.x1, y1 = light ? u16(((b.y1 + 3) / 4 + 3) & ~3u) : b.y1;
+        const float cx = light ? b.cx * 0.25f : b.cx, cy = light ? b.cy * 0.25f : b.cy;
+        crops[i] = DecodeAtlasCrop(native, w, bc3, x0, y0, x1, y1);
+        const u32 pw = x1 - x0, ph = y1 - y0;
+        for (u32 y = 0; y < ph; ++y)
+            for (u32 x = 0; x < pw; ++x) {
+                const float r = std::hypot(float(x0 + x) + 0.5f - cx, float(y0 + y) + 0.5f - cy);
+                if (r >= r_out) continue;
+                const float blend = SmoothstepDisc(r, r_in, r_out);
+                u8* p = &crops[i][(size_t(y) * pw + x) * ch];
+                std::array<u8, 4> flat{};
+                if (kind == InstrumentTexture::Normal) {
+                    flat = {255, 128, 0, 128};
+                } else if (kind == InstrumentTexture::Gray) {
+                    flat = {34, 34, 34, 0};
+                } else {
+                    const float glow = r < 18.f ? 42.f * std::pow(1.f - r / 18.f, 1.15f) : 0.f;
+                    const u8 v = u8(std::clamp(std::nearbyint(glow), 0.f, 255.f));
+                    flat = {v, v, v, 0};
+                }
+                for (size_t k = 0; k < ch; ++k)
+                    p[k] = u8(std::clamp(std::nearbyint(flat[k] * (1.f - blend) + p[k] * blend), 0.f, 255.f));
+            }
+        slices[i] = {x0, y0, x1, y1, crops[i]};
+    }
+    return PatchAtlas(native, w, h, mips, slices, bc3);
+}
+
+Bytes PatchInstrumentDiffuse(std::span<const u8> native, u32 w, u32 h, u32 mips, const std::filesystem::path& lang_wad,
+                             std::span<const std::string_view> key_labels) {
+    if (native.size() != ExpectedBlockBytes(w, h, mips, false)) return {};
+    const bool keyboard = key_labels.size() == 4;
+    constexpr float kFaceRIn = 78.f, kFaceROut = 85.f, kXboxScale = 0.84f;
+    constexpr std::array<u8, 3> kDiscBg{16, 16, 16}, kKeyInk{250, 245, 229};
+    constexpr int kKeyBox = 128;
+    std::array<Bytes, 4> crops;
+    std::array<PatchSlice, 4> slices{};
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& b = kInstrumentButtons[i];
+        crops[i] = DecodeAtlasCrop(native, w, false, b.x0, b.y0, b.x1, b.y1);
+        const u32 pw = b.x1 - b.x0, ph = b.y1 - b.y0;
+        const auto paths = keyboard ? std::vector<std::vector<V2>>{} : GlyphPaths(b.letter);
+        const Bytes cov = keyboard ? GameGlyphCoverage(lang_wad, key_labels[i], kKeyBox, kKeyBox, 0.56f, 0.72f, 0.64f) : Bytes{};
+        for (u32 y = 0; y < ph; ++y)
+            for (u32 x = 0; x < pw; ++x) {
+                const float gx = float(b.x0 + x) + 0.5f, gy = float(b.y0 + y) + 0.5f;
+                const float r = std::hypot(gx - b.cx, gy - b.cy);
+                if (r >= kFaceROut) continue;
+                std::array<float, 3> face{float(kDiscBg[0]), float(kDiscBg[1]), float(kDiscBg[2])};
+                if (keyboard) {
+                    const float a = r < 76.f ? SampleCoverageBilinear(cov, kKeyBox, kKeyBox, gx - b.cx + (kKeyBox - 1) * 0.5f,
+                                                                      gy - b.cy + (kKeyBox - 1) * 0.5f) : 0.f;
+                    for (int k = 0; k < 3; ++k) face[k] = kDiscBg[k] * (1.f - a) + kKeyInk[k] * a;
+                } else {
+                    int hits = 0;
+                    for (int sy = 0; sy < 8; ++sy)
+                        for (int sx = 0; sx < 8; ++sx) {
+                            const double u = 100.0 + (double(b.x0 + x) + (sx + 0.5) / 8.0 - b.cx) / kXboxScale;
+                            const double v = 100.0 + (double(b.y0 + y) + (sy + 0.5) / 8.0 - b.cy) / kXboxScale;
+                            bool in = false;
+                            for (size_t p = 0; p < paths.size(); ++p)
+                                if (Inside(paths[p], u, v)) in = (p == 0);
+                            if (in) ++hits;
+                        }
+                    const float a = hits / 64.f;
+                    for (int k = 0; k < 3; ++k) face[k] = kDiscBg[k] * (1.f - a) + b.ink[k] * a;
+                }
+                const float blend = SmoothstepDisc(r, kFaceRIn, kFaceROut);
+                u8* dst = &crops[i][(size_t(y) * pw + x) * 3];
+                for (int k = 0; k < 3; ++k)
+                    dst[k] = u8(std::clamp(std::nearbyint(face[k] * (1.f - blend) + dst[k] * blend), 0.f, 255.f));
+            }
+        slices[i] = {b.x0, b.y0, b.x1, b.y1, crops[i]};
+    }
+    return PatchAtlas(native, w, h, mips, slices, false);
 }
 } // namespace Gow3::PromptModels

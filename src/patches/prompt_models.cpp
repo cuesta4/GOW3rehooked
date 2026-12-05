@@ -77,6 +77,23 @@ constexpr std::string_view kCircleTexture = "TX9D590CC8.27D5BB88.dds", kCoinText
 constexpr std::string_view kCoinMaterial = "MAT_minicircle_minigamecirclebutton";
 constexpr u32 kCoinSize = 512, kCoinMips = 10;
 std::vector<u8> coin_symbol, coin_header, coin_payload;
+struct Instrument {
+    std::string_view name;
+    u32 width, height, mips;
+    InstrumentTexture kind;
+    std::vector<u8> native, xbox;
+    std::vector<u64> objects;
+    int shown = -1;
+    u32 legends = 0;
+};
+// OLY150 area-WAD music instrument / swordtrack button maps: 2 diffuses (per-mode) + 3 shared flat maps.
+std::array<Instrument, 5> instruments{{
+    {"TX2CDFA5F8.F2C4FECB.dds", 2048, 2048, 11, InstrumentTexture::Diffuse},
+    {"TX0C09B6DB.7485CA2D.dds", 2048, 2048, 11, InstrumentTexture::Diffuse},
+    {"TXF489D97F.2CBA0C02.dds", 2048, 2048, 11, InstrumentTexture::Normal},
+    {"TX4158CBF9.70725051.dds", 2048, 2048, 11, InstrumentTexture::Gray},
+    {"TXEACA5E71.B9CB5700.dds", 512, 512, 9, InstrumentTexture::Light},
+}};
 std::atomic<bool> active{false}, pending_text_rebuild{false};
 std::atomic<int> current_mode{PlayStation};
 
@@ -389,6 +406,20 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
     return out;
 }
 
+void UploadTexture(u32 width, u32 height, u32 mips, const std::vector<u64>& objects, const std::vector<u8>& pixels) {
+    for (const u64 object : objects) {
+        const auto* o = reinterpret_cast<const u8*>(object);
+        if (Read<u16>(o + 0x1c) == width && Read<u16>(o + 0x1e) == height && Read<u16>(o + 0x22) == mips) {
+            if (const u64 holder = Read<u64>(o + 0x78))
+                if (const u64 dest = Read<u64>(reinterpret_cast<const u8*>(holder) + 0x20)) {
+                    const u64 span = std::max<u64>({4096, pixels.size(), Read<u32>(reinterpret_cast<const u8*>(holder) + 0x28)});
+                    Core::Memory::Instance()->InvalidateMemory(dest, span);
+                }
+            Hooks::Guest<void(PS4_SYSV_ABI*)(u64, const u8*)>(0x1c7540)(object, pixels.data());
+        }
+    }
+}
+
 // 011C7540 (texture object, linear pixels) tiles every mip into the texture's resident block, as when it loaded.
 void Publish(Texture& t, int mode, u32 generation) {
     if (t.objects.empty()) return;
@@ -403,16 +434,32 @@ void Publish(Texture& t, int mode, u32 generation) {
     } else if (t.shown == mode) {
         return;
     }
-    for (const u64 object : t.objects) {
-        const auto* o = reinterpret_cast<const u8*>(object);
-        if (Read<u16>(o + 0x1c) == t.width && Read<u16>(o + 0x1e) == t.height && Read<u16>(o + 0x22) == t.mips) {
-            if (const u64 holder = Read<u64>(o + 0x78))
-                if (const u64 dest = Read<u64>(reinterpret_cast<const u8*>(holder) + 0x20))
-                    Core::Memory::Instance()->InvalidateMemory(dest, std::max<u64>(4096, pixels->size()));
-            Hooks::Guest<void(PS4_SYSV_ABI*)(u64, const u8*)>(0x1c7540)(object, pixels->data());
-        }
-    }
+    UploadTexture(t.width, t.height, t.mips, t.objects, *pixels);
     t.shown = mode, t.legends = generation;
+}
+
+void PublishInstrument(Instrument& inst, int mode, u32 generation, std::span<const std::string_view, 4> key_labels) {
+    if (inst.objects.empty() || inst.native.empty()) return;
+    const bool flat = inst.kind != InstrumentTexture::Diffuse;
+    const int target = mode == PlayStation ? PlayStation : (flat ? Xbox : mode);
+    if (target != Keyboard && inst.shown == target) return;
+    if (target == Keyboard && inst.shown == Keyboard && inst.legends == generation) return;
+    std::vector<u8> temp;
+    const std::vector<u8>* pixels = &inst.native;
+    if (target == Xbox) {
+        if (inst.xbox.empty()) {
+            inst.xbox = flat ? PatchInstrumentBase(inst.native, inst.width, inst.height, inst.mips, inst.kind)
+                             : PatchInstrumentDiffuse(inst.native, inst.width, inst.height, inst.mips, lang_wad_path);
+        }
+        if (inst.xbox.size() != inst.native.size()) return;
+        pixels = &inst.xbox;
+    } else if (target == Keyboard) {
+        temp = PatchInstrumentDiffuse(inst.native, inst.width, inst.height, inst.mips, lang_wad_path, key_labels);
+        if (temp.size() != inst.native.size()) return;
+        pixels = &temp;
+    }
+    UploadTexture(inst.width, inst.height, inst.mips, inst.objects, *pixels);
+    inst.shown = target, inst.legends = target == Keyboard ? generation : 0;
 }
 
 // The legend in the game's font: LS/RS, the key's name shrunk to about the width of the native "L3", or the native one.
@@ -478,6 +525,20 @@ std::pair<const u8*, const u8*> Substitute(std::string_view name, const u8* head
         if (!ThinBumperFire({const_cast<u8*>(payload), size})) Log("Prompt models: unexpected bumper fire mesh");
         return {header, payload};
     }
+    if (const auto inst = std::ranges::find(instruments, name, &Instrument::name); inst != instruments.end()) {
+        std::scoped_lock guard(lock);
+        constexpr size_t kDds = 0x4c, kPixels = kDds + 128;
+        const bool bc3 = inst->kind == InstrumentTexture::Normal;
+        const char* fourcc = bc3 ? "DXT5" : "DXT1";
+        size_t expected = 0;
+        for (u32 l = 0, lw = inst->width, lh = inst->height; l < inst->mips; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
+            expected += size_t((lw + 3) / 4) * ((lh + 3) / 4) * (bc3 ? 16u : 8u);
+        if (inst->native.empty() && size >= kPixels + expected && std::memcmp(payload + kDds, "DDS ", 4) == 0 &&
+            Read<u32>(payload + kDds + 12) == inst->height && Read<u32>(payload + kDds + 16) == inst->width &&
+            Read<u32>(payload + kDds + 28) == inst->mips && std::memcmp(payload + kDds + 84, fourcc, 4) == 0)
+            inst->native.assign(payload + kPixels, payload + kPixels + expected);
+        return {header, payload};
+    }
     if (name != kCircleTexture) return {header, payload};
     std::scoped_lock guard(lock);
     constexpr size_t kDds = 0x4c, kPixels = kDds + 128;  // the record's prefix (its name at +4), then "DDS " and its header
@@ -504,6 +565,14 @@ std::pair<const u8*, const u8*> Substitute(std::string_view name, const u8* head
 void Created(std::string_view name, u64 resource) {
     if (!resource || name.size() < 5) return;
     std::scoped_lock guard(lock);
+    if (const auto inst = std::ranges::find(instruments, name, &Instrument::name); inst != instruments.end()) {
+        if (inst->native.empty() || inst->objects.size() >= 4 || std::ranges::find(inst->objects, resource) != inst->objects.end())
+            return;
+        inst->objects.push_back(resource);
+        inst->shown = inst->objects.size() == 1 || inst->shown == PlayStation ? PlayStation : -1;
+        captures.fetch_add(1, std::memory_order_release);
+        return;
+    }
     if (!loaded) {
         if (name.starts_with("TX") && wad_path.empty() && early.size() < 4096) early.try_emplace(std::string(name), resource);
         return;
@@ -567,6 +636,20 @@ void TextCreated(u8* object, u64 block) {
     captures.fetch_add(1, std::memory_order_release);
 }
 
+void Destroyed(u64 resource) {
+    if (!resource) return;
+    std::scoped_lock guard(lock);
+    for (auto& t : textures) std::erase(t.objects, resource);
+    for (auto& inst : instruments) {
+        if (std::erase(inst.objects, resource) && inst.objects.empty()) {
+            inst.shown = -1;
+            inst.legends = 0;
+            std::vector<u8>{}.swap(inst.native);
+            std::vector<u8>{}.swap(inst.xbox);
+        }
+    }
+}
+
 void Update() {
     static int shown = -1;
     static u32 seen_captures = ~0u, seen_generation = ~0u;
@@ -584,6 +667,17 @@ void Update() {
     for (auto& [_, site] : sites)
         for (auto& part : site.parts) Show(part, mode);
     for (auto& t : textures) Publish(t, mode, generation);
+    std::array<std::string, 4> key_storage;
+    std::array<std::string_view, 4> key_labels{};
+    if (mode == Keyboard) {
+        static constexpr const char* kBindings[4]{"cross", "circle", "square", "triangle"};
+        for (size_t i = 0; i < 4; ++i) {
+            const auto keys = Input::KeyboardBindings(kBindings[i]);
+            key_storage[i] = keys.empty() ? std::string{} : ShortLabel(ControlsUi::KeyLabel(keys.front()));
+            key_labels[i] = key_storage[i];
+        }
+    }
+    for (auto& inst : instruments) PublishInstrument(inst, mode, generation, key_labels);
     for (const auto& t : texts)
         if (t.object) Retext(t, mode);
     if (loaded) pending_text_rebuild.store(true, std::memory_order_release);
@@ -654,12 +748,25 @@ PlaceIconFn original_place_icon = nullptr;
 float PS4_SYSV_ABI PlaceIcon(float x, float y, u8* text, const u8* go) {
     return original_place_icon(x, y, text, go) * PromptModels::IconAdvanceScale(go);
 }
+
+// 011C80B0 tears down a texture object before its resident holder is released (area WAD unload / object destroy).
+using DestroyTextureFn = void(PS4_SYSV_ABI*)(u64);
+DestroyTextureFn original_destroy_texture = nullptr;
+void PS4_SYSV_ABI DestroyTexture(u64 resource) {
+    PromptModels::Destroyed(resource);
+    original_destroy_texture(resource);
+}
 } // namespace
 
 void AddPromptHooks(Detours& detours) {
     constexpr u8 prologue[]{0x48, 0x89, 0xf0, 0x48, 0x89, 0xf9, 0x0f, 0xb6, 0x10, 0x48, 0x8d, 0x35, 0xb0, 0xa5, 0x3d, 0x01};
     if (std::memcmp(Guest<const u8*>(0x1ea220), prologue, sizeof(prologue)) != 0) return;
     detours.emplace_back(0x1ea220, reinterpret_cast<const void*>(CreateResource));
+    constexpr u8 destroy_tex[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xfb, 0xc7, 0x43, 0x18, 0xff, 0xff, 0xff, 0xff};
+    if (std::memcmp(Guest<const u8*>(0x1c80b0), destroy_tex, sizeof(destroy_tex)) == 0) {
+        original_destroy_texture = reinterpret_cast<DestroyTextureFn>(PrepareTrampoline(0x1c80b0, destroy_tex));
+        detours.emplace_back(0x1c80b0, reinterpret_cast<const void*>(DestroyTexture));
+    }
     constexpr u8 text[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58};
     if (std::memcmp(Guest<const u8*>(0xf9c00), text, sizeof(text)) != 0) return;
     original_text = reinterpret_cast<TextFn>(PrepareTrampoline(0xf9c00, text));

@@ -47,4 +47,11 @@ std::vector<std::uint8_t> CircleSymbol(std::uint32_t size, std::uint32_t mips);
 std::vector<std::uint8_t> CircleXboxB(std::uint32_t size, std::uint32_t mips);
 std::vector<std::uint8_t> CircleKeyFace(const std::filesystem::path& lang_wad, std::string_view label, std::uint32_t size);
 inline constexpr std::uint32_t kTextureCircle = 4;  // R_PERM's circle prompt texture: its keyboard face is CircleKeyFace
+
+enum class InstrumentTexture { Diffuse, Normal, Gray, Light };
+std::vector<std::uint8_t> PatchInstrumentBase(std::span<const std::uint8_t> native, std::uint32_t w, std::uint32_t h,
+                                              std::uint32_t mips, InstrumentTexture kind);
+std::vector<std::uint8_t> PatchInstrumentDiffuse(std::span<const std::uint8_t> native, std::uint32_t w, std::uint32_t h,
+                                                 std::uint32_t mips, const std::filesystem::path& lang_wad,
+                                                 std::span<const std::string_view> key_labels = {});
 }
