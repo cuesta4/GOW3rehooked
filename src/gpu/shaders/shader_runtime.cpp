@@ -608,6 +608,7 @@ u64 ProgramKey(Gcn::Stage stage, u64 code_hash, u64 fetch_hash, u32 rsrc2, bool 
         else if (code_hash == Gcn::ParticleDistortionCodeHash()) code_hash ^= 0x7064697374303031ull;
         else if (code_hash == Gcn::ParticleSoft1CodeHash()) code_hash ^= 0x70736f6674303031ull;
         else if (code_hash == Gcn::ParticleDiffuse1CodeHash()) code_hash ^= 0x7064696666303031ull;
+        else if (code_hash == Gcn::ParticleMotionBlurCodeHash() || code_hash == Gcn::ParticleMotionBlurClipCodeHash()) code_hash ^= 0x706d626c72303031ull;
     }
     if (stage == Gcn::Stage::Compute && code_hash == Gcn::SplitMulHiCodeHash()) code_hash ^= 0x6d756c6869303031ull;
     const u64 hashes[2]{code_hash, fetch_hash};

@@ -42,6 +42,9 @@ inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ?
 inline std::uint64_t ParticleDistortionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbc027c52a0f99b41ull : 0xcfb699171cbda853ull; }
 inline std::uint64_t ParticleSoft1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x2be83e9b3760e0d3ull : 0x27a0de0a3f150121ull; }
 inline std::uint64_t ParticleDiffuse1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1aa9f792f32d6f3full : 0xf71539b44336e0c4ull; }
+// R_FX particleMotionBlur, plain and alpha-clipped: velocity maps re-encoded linear -> sRGB right after the sample.
+inline std::uint64_t ParticleMotionBlurCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbb48043be97c2147ull : 0xd8437f6998410e26ull; }
+inline std::uint64_t ParticleMotionBlurClipCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x0d803ffe274b8fd3ull : 0xdfd220fec73a6789ull; }
 
 // User data register `reg`, then `depth` loads through the 64-bit pointer at the current place plus `offset[i]` bytes.
 struct Path {

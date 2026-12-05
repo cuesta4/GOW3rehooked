@@ -40,6 +40,11 @@ struct Gen : Ops {
     const bool particle_soft1 = ps && code_hash == ParticleSoft1CodeHash();
     const bool particle_diffuse1 = ps && code_hash == ParticleDiffuse1CodeHash();
     bool distort_skip_srgb = false;
+    // particleMotionBlur samples a velocity map (0.5 = still) at pc 9 and re-encodes it linear -> sRGB in pc [first, first + 38]
+    // (result in v1-v3), an identity only through a FORCE_DEGAMMA sampler. Maps without the sRGB flag (the Nemesis Whip's) came
+    // out shifted (0.5 -> 0.735), which the blur pass smears as motion over the particle quads: the texel passes through as is.
+    const u32 velocity_encode = !ps ? 0 : code_hash == ParticleMotionBlurCodeHash() ? 15 : code_hash == ParticleMotionBlurClipCodeHash() ? 25 : 0;
+    bool velocity_raw = false;
 
 
     // Registers: variables of main, created on first use.
@@ -1520,8 +1525,9 @@ void Gen::Mimg(const Inst& i) {
     if (level) e = R(spv::OpImageSampleExplicitLod, vec4t, sampled, coords, 0x2u, level);
     else if (ps) e = bias ? R(spv::OpImageSampleImplicitLod, vec4t, sampled, coords, 0x1u, bias_v) : R(spv::OpImageSampleImplicitLod, vec4t, sampled, coords);
     else e = R(spv::OpImageSampleExplicitLod, vec4t, sampled, coords, 0x2u, CF(0.f));
+    if (velocity_encode && i.pc == 9) velocity_raw = !t.srgb;
     // FORCE_DEGAMMA (shadPS4 ApplyForceDegamma): after the filter, the swizzled texel's RGB goes sRGB -> linear, alpha untouched.
-    if (cls == 0 && spec[i.smp].degamma && !t.srgb && (dmask & 7)) {
+    if (cls == 0 && spec[i.smp].degamma && !t.srgb && (dmask & 7) && !velocity_raw) {
         if (particle_distortion && i.pc == 64) {
             distort_skip_srgb = true;  // pc=67..105 immediately re-encodes linear -> sRGB
         } else {
@@ -1778,6 +1784,10 @@ void Gen::Op(const Inst& i, bool last, bool loop) {
 
 void Gen::OneInst(const Inst& i, bool last, bool loop) {
     if (particle_distortion && distort_skip_srgb && i.pc >= 67 && i.pc <= 105) return;
+    if (velocity_raw && i.pc >= velocity_encode && i.pc <= velocity_encode + 38) {
+        if (i.pc == velocity_encode) for (u32 r = 1; r <= 3; ++r) St(Vr(r), LdU(Vr(r + 1)));
+        return;
+    }
     if (!lane_masks.empty() && (p.labels.count(i.pc) || WritesExec(i) || IsBranch(i))) lane_masks.clear();
     touched.clear(), lane_set.clear();
     Op(i, last, loop);
