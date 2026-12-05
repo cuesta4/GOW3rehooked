@@ -28,10 +28,10 @@ $vk = "$env:GOW3_SDK_DIR\VulkanSDK"
     (Join-Path $repo 'src\gpu\shaders\gcn_translator.cpp') (Join-Path $repo 'src\gpu\shaders\gcn_spirv.cpp') (Join-Path $repo 'src\gpu\shaders\shader_runtime.cpp') (Join-Path $repo 'src\gpu\shaders\shader_jit.cpp') `
     (Join-Path $repo 'src\gpu\shaders\shader_aot.cpp') (Join-Path $repo 'src\gpu\shaders\shader_cache.cpp') (Join-Path $repo 'src\gpu\shaders\shader_parser.cpp') (Join-Path $repo 'src\gpu\shaders\shader_catalog.cpp') (Join-Path $repo 'src\gpu\shaders\shader_contract.cpp') (Join-Path $repo 'src\gpu\shaders\shader_recipes.cpp') (Join-Path $repo 'src\externals\xxhash\xxhash.c') `
     (Join-Path $repo 'src\gpu\vk_gpu.cpp') (Join-Path $repo 'src\gpu\device.cpp') (Join-Path $repo 'src\gpu\hazards.cpp') `
-    (Join-Path $repo 'src\gpu\textures.cpp') (Join-Path $repo 'src\gpu\buffers.cpp') (Join-Path $repo 'src\gpu\piece_hash.cpp') (Join-Path $repo 'src\debug\render_probe.cpp') (Join-Path $PSScriptRoot 'offline_device.cpp') /DFMT_HEADER_ONLY /DGOW3_SPIRV_OPT /DGOW3_OFFLINE `
-    "/I$(Join-Path $repo 'src')" "/I$vk\Include" "/I$(Join-Path $repo 'src\externals\fmt\include')" `
+    (Join-Path $repo 'src\gpu\textures.cpp') (Join-Path $repo 'src\gpu\buffers.cpp') (Join-Path $repo 'src\gpu\piece_hash.cpp') (Join-Path $repo 'src\debug\render_probe.cpp') (Join-Path $repo 'src\debug\live_gpuprof.cpp') (Join-Path $repo 'src\gpu\smaa.cpp') (Join-Path $PSScriptRoot 'offline_device.cpp') /DFMT_HEADER_ONLY /DGOW3_SPIRV_OPT /DGOW3_OFFLINE `
+    "/I$(Join-Path $repo 'src')" "/I$(Join-Path $repo 'build-fast\RelWithDebInfo')" "/I$vk\Include" "/I$(Join-Path $repo 'src\externals\fmt\include')" `
     "/I$(Join-Path $repo 'src\externals\magic_enum\include')" `
     "/I$(Join-Path $repo 'src\externals\xxhash')" "/I$zsrc" `
-    "/Fe$(Join-Path $PSScriptRoot 'framecap.exe')" "/Fo$PSScriptRoot\" /link /DEBUG $zstd "$vk\Lib\shaderc_combined.lib" "$vk\Lib\vulkan-1.lib"
+    "/Fe$(Join-Path $PSScriptRoot 'framecap.exe')" "/Fo$PSScriptRoot\" /link /DEBUG user32.lib $zstd "$vk\Lib\shaderc_combined.lib" "$vk\Lib\vulkan-1.lib"
 if ($LASTEXITCODE -ne 0) { Write-Error "BUILD FAILED ($LASTEXITCODE)" -ErrorAction Continue; exit 1 }
 'BUILD SUCCEEDED: framecap.exe'

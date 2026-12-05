@@ -124,6 +124,10 @@ u64 Renderer::Impl::OrbShaderHash(u64 prog, const CpuRead& cpu) {
 }
 
 bool Renderer::Impl::ShouldSkipMotionBlur(const CpuRead& cpu) {
+#ifdef GOW3_OFFLINE  // framecap A/B: GOW3_SKIP_PS=<ps address hex> drops that pixel shader's draws
+    if (static const u64 skip_ps = std::getenv("GOW3_SKIP_PS") ? std::strtoull(std::getenv("GOW3_SKIP_PS"), nullptr, 16) : 0;
+        skip_ps && ((u64)(sh[0x08] | (u64)sh[0x09] << 32) << 8) == skip_ps) return true;
+#endif
     if (!skip_motion_blur) {
         mb_seen_blur = false;
         return false;

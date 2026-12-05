@@ -1268,6 +1268,9 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
         stats.trace_lines.push_back(std::format("dispatch {} {} {} threads {} {} {} cs {:x} pm4 {:x}", b[0], b[1], b[2], sh[0x207], sh[0x208], sh[0x209],
                                                 addr, (u64)(uintptr_t)(b - 1)));
     if (draw_seq++ > stats.stop) return;
+#ifdef GOW3_OFFLINE  // framecap A/B: GOW3_SKIP_CS=<cs address hex> drops that compute shader's dispatches
+    if (static const u64 skip_cs = std::getenv("GOW3_SKIP_CS") ? std::strtoull(std::getenv("GOW3_SKIP_CS"), nullptr, 16) : 0; skip_cs && addr == skip_cs) return;
+#endif
     draw_rts.clear(), reads.clear(), twins.clear();
     if (!Identify(Gcn::Stage::Compute, addr, &sh[0x240], cpu, sh[0x212], sh[0x213], false, prep))
         return stores.clear(), Count(stats.skipped), Note("dispatch without CS skipped");

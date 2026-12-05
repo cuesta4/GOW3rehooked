@@ -29,4 +29,7 @@ void SetLevel(int level);
 // Retire thread, per retired frame: `ts` holds copy start, copy end, frame end, then `n` begin/end pairs (`ok` false: the
 // query results were not all available and the frame only counts as lost).
 void Publish(u64 frame, bool ok, const u64* ts, const Rec* recs, u32 n, double tick_ms);
+#ifdef GOW3_OFFLINE
+inline void (*offline_sink)(const u64* ts, const Rec* recs, u32 n, double tick_ms);  // framecap replay: every published frame
+#endif
 } // namespace Gow3::LiveGpuProf

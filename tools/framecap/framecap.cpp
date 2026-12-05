@@ -5,7 +5,8 @@
 //   record <out.rec> [--running] [--frames N]   every frame from launch (waits for a new gow3.exe; --running attaches
 //                       to the current one, --frames stops after N submits), lossless: the game stays
 //                       suspended while the store falls behind; 4 KB pages stored once by content (xxh3), zstd;
-//                       --heap also stores the asset heap each frame's draws read (offline Vulkan replay)
+//                       --heap also stores the asset heap each frame's draws read (offline Vulkan replay);
+//                       --key F8 (F1..F24, pause, scroll) waits for that key, pressed anywhere, to start and stops at the next press
 //   timeline <in.rec> <out.csv>    one census row per recorded frame
 //   extract <in.rec> <seq> <out.cap>   one recorded frame as a .cap for analyze/find
 //   census <in.rec> <prefix>       whole-recording lifetimes (programs, textures), totals and non-draw packets
@@ -39,6 +40,7 @@
 #include "gpu/shaders/gcn_translator.h"
 #include "gpu/vk_gpu.h"
 #include "gpu/piece_hash.h"
+#include "debug/live_gpuprof.h"
 #include "shaderc/shaderc.h"
 #include "spirv-tools/libspirv.h"
 #include "xxhash.h"
@@ -1200,7 +1202,7 @@ static std::atomic<bool> g_stop{false};
 
 static std::vector<std::array<u64, 2>> HeapSpans(const Image& img);
 
-static int Record(const char* out_path, bool running, u64 max_frames, bool heap) {
+static int Record(const char* out_path, bool running, u64 max_frames, bool heap, int key) {
     SetConsoleCtrlHandler([](DWORD) -> BOOL { return g_stop = true, TRUE; }, TRUE);
     // A new process unless --running: an instance left from an earlier run is not the one being launched.
     DWORD old_pid = running ? 0 : FindPid(L"gow3.exe"), pid = 0;
@@ -1306,6 +1308,18 @@ static int Record(const char* out_path, bool running, u64 max_frames, bool heap)
         flush();
     });
 
+    // --key: a press (down edge) starts the recording, the next one stops it; the game runs untouched until then.
+    bool key_down = key && GetAsyncKeyState(key) < 0;
+    auto pressed = [&] {
+        const bool down = GetAsyncKeyState(key) < 0, edge = down && !key_down;
+        return key_down = down, edge;
+    };
+    if (key) {
+        std::printf("press the key to start recording, again to stop (Ctrl+C stops too)\n");
+        while (!g_stop && !exited() && !pressed()) Sleep(5);
+        std::printf("recording\n");
+    }
+
     // Poll: the chain head (ctx+0x40) moves right after each submit; the ring cursor is tracked per slice for the
     // frame's extent. Without a submit for 2 ms (boot, loading) a snapshot without chain is taken instead.
     const u64 ctx = p.delta + kMainCtx, ring = p.delta + kRingGlobals;
@@ -1350,6 +1364,7 @@ static int Record(const char* out_path, bool running, u64 max_frames, bool heap)
         }
         auto now = std::chrono::steady_clock::now();
         bool submit = h && h != head, idle = !submit && now - last > std::chrono::milliseconds(2);
+        if (key && !(it & 1023) && pressed()) break;
         if (!submit && !idle) {
             if (!(it & 1023) && exited()) break;
             continue;
@@ -3175,7 +3190,30 @@ static int Peek(const char* path, u64 seq, u64 addr, u64 bytes) {
 }
 
 // Runs recorded frames [from, to] (every `step`-th) through Gpu::Renderer, then writes every render target as PNG.
+// GOW3_GPU_PROF=2: each replayed frame's GPU time per pixel/compute shader. Exclusive time: a draw or dispatch is charged
+// from its begin (or the previous end, when they overlap) to its end, so the shares add up to the frame.
+static void ProfSink(const u64* ts, const Gow3::LiveGpuProf::Rec* recs, u32 n, double tick_ms) {
+    using namespace Gow3::LiveGpuProf;
+    std::vector<u32> idx;
+    for (u32 i = 0; i < n; ++i) if (recs[i].kind == kDraw || recs[i].kind == kDispatch) idx.push_back(i);
+    std::sort(idx.begin(), idx.end(), [&](u32 x, u32 y) { return ts[3 + 2 * x] < ts[3 + 2 * y]; });
+    std::map<u64, std::pair<double, u32>> by;  // kind << 63 | shader address -> ms, count
+    u64 last = 0;
+    for (u32 i : idx) {
+        const u64 b = std::max(ts[3 + 2 * i], last), e = ts[4 + 2 * i];
+        auto& v = by[recs[i].kind == kDispatch ? 1ull << 63 | recs[i].a : recs[i].b];
+        v.first += e > b ? (e - b) * tick_ms : 0, ++v.second, last = std::max(last, e);
+    }
+    std::vector<std::pair<u64, std::pair<double, u32>>> v(by.begin(), by.end());
+    std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second.first > y.second.first; });
+    std::string line = std::format("  prof render {:.3f} ms:", (ts[2] - ts[1]) * tick_ms);
+    for (size_t k = 0; k < std::min<size_t>(v.size(), 8); ++k)
+        line += std::format(" {} {:x} {:.3f} ({})", v[k].first >> 63 ? "cs" : "ps", v[k].first & ~(1ull << 63), v[k].second.first, v[k].second.second);
+    std::printf("%s\n", line.c_str());
+}
+
 static int Run(const char* path, u64 from, u64 to, const char* out_dir, bool validation, u64 stop, u64 step, bool perf, u64 repeat, bool live) {
+    if (std::getenv("GOW3_GPU_PROF")) Gow3::LiveGpuProf::offline_sink = ProfSink;
     RecFile r;
     if (!r.Open(path)) return std::printf("cannot load %s\n", path), 1;
     to = std::min<u64>(to, r.frames.size() - 1);
@@ -3389,12 +3427,19 @@ int main(int argc, char** argv) {
     if (argc >= 3 && !std::strcmp(argv[1], "analyze")) return Analyze(argv[2], argc > 3 ? argv[3] : nullptr);
     if (argc >= 3 && !std::strcmp(argv[1], "record")) {
         bool running = false, heap = false;
+        int key = 0;
         u64 max_frames = ~0ull;
         for (int i = 3; i < argc; ++i)
             if (!std::strcmp(argv[i], "--running")) running = true;
             else if (!std::strcmp(argv[i], "--heap")) heap = true;
             else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) max_frames = std::strtoull(argv[++i], nullptr, 10);
-        return Record(argv[2], running, max_frames, heap);
+            else if (!std::strcmp(argv[i], "--key") && i + 1 < argc) {
+                const char* k = argv[++i];
+                const int n = (k[0] | 0x20) == 'f' ? std::atoi(k + 1) : 0;
+                key = n >= 1 && n <= 24 ? VK_F1 + n - 1 : !_stricmp(k, "pause") ? VK_PAUSE : !_stricmp(k, "scroll") ? VK_SCROLL : 0;
+                if (!key) return std::printf("--key: F1..F24, pause or scroll\n"), 1;
+            }
+        return Record(argv[2], running, max_frames, heap, key);
     }
     if (argc >= 4 && !std::strcmp(argv[1], "timeline")) return Timeline(argv[2], argv[3]);
     if (argc >= 4 && !std::strcmp(argv[1], "census")) return Census(argv[2], argv[3]);
@@ -3409,7 +3454,7 @@ int main(int argc, char** argv) {
     if (argc >= 5 && !std::strcmp(argv[1], "drawcheck")) return DrawCheck::Run(argv[2], argv[3], argv[4]);
     if (argc >= 4 && !std::strcmp(argv[1], "xlat")) return Xlat::Run(argv[2], argv[3], argc < 5 ? 2 : !std::strcmp(argv[4], "--O0") ? 0 : !std::strcmp(argv[4], "--light") ? 1 : 2);
     std::printf("usage: framecap capture|sample <out.cap> | analyze <in.cap> [draws.csv] | find <in.cap> <out.txt>\n"
-                "       record <out.rec> [--running] [--frames N] [--heap] | timeline <in.rec> <out.csv> | extract <in.rec> <seq> <out.cap>\n"
+                "       record <out.rec> [--running] [--frames N] [--heap] [--key F8] | timeline <in.rec> <out.csv> | extract <in.rec> <seq> <out.cap>\n"
                 "       census <in.rec> <prefix> | predication <in.cap> | volume <in.rec> <out.csv> | payload <in.cap> <out.bin>\n"
                 "       heapwatch <frames> | alias <in.rec> <out.txt> | shadow <shadow.bin> <out.txt>\n"
                 "       isastat <in.rec> <out.txt> | drawcheck <in.rec> <draws.bin> <out.txt> | xlat <in.rec> <out_dir>\n"

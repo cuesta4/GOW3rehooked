@@ -80,6 +80,9 @@ void SetLevel(int level) { info.level.store(level, std::memory_order_relaxed); }
 
 void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tick_ms) {
     if (!ok) return void(info.lost.fetch_add(1, std::memory_order_relaxed));
+#ifdef GOW3_OFFLINE
+    if (offline_sink) offline_sink(ts, in, n, tick_ms);
+#endif
     const float copy = float((ts[1] - ts[0]) * tick_ms), render = float((ts[2] - ts[1]) * tick_ms), total = copy + render;
     history[history_n++ % kHistory] = total;
     bool spike = false;

@@ -2,6 +2,9 @@
 // What only the offline harness needs of the renderer: its own Vulkan device (the game borrows the window's, Renderer::Init(External)).
 #include "gpu/device.h"
 #include "gpu/renderer_impl.h"
+#include "main/host.h"
+#include "orbis/common/slot_vector.h"
+#include "patches/extras.h"
 
 // The host.cpp pieces the shared renderer code links against (the harness does not build host.cpp).
 namespace Gow3 {
@@ -9,6 +12,13 @@ std::filesystem::path ExecutableDirectory() {
     wchar_t path[MAX_PATH];
     return std::filesystem::path(std::wstring(path, GetModuleFileNameW(nullptr, path, MAX_PATH))).parent_path();
 }
+const std::filesystem::path& PortDirectory() {
+    static const std::filesystem::path dir = ExecutableDirectory();
+    return dir;
+}
+namespace Extras {  // the game's defaults: motion blur and depth of field drawn
+bool Enabled(Toggle) { return true; }
+} // namespace Extras
 bool AotBuildAllowed() { return true; }  // the launch breaker is the game's
 void BeginAotBuild() {}
 void EndAotBuild() {}
@@ -18,6 +28,11 @@ void BlocksBegin() {}
 void BlocksEnd() {}
 }
 } // namespace Gow3
+
+namespace Common {  // orbis/common/util.cpp: the GPU profiling rings
+void* ReserveMemoryPages(std::size_t size) noexcept { return VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS); }
+void CommitMemoryPages(void* address, std::size_t size) noexcept { VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE); }
+} // namespace Common
 
 namespace Gpu {
 bool Renderer::Init(bool validation, std::string& error) { return d->Init(validation, error); }
