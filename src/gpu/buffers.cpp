@@ -284,20 +284,20 @@ bool Renderer::Impl::SetupTables() {
     return true;
 }
 
-// Gives memory to every mirror page in [lo, hi) that has none. Without a new chunk the rest stays without memory: its
-// copies and GPU writes are dropped, so it goes to `lost` (no readback of it; TakeLost forgets its hashes and the next
-// frame offers it again).
+// Gives memory to every mirror page in [lo, hi) that has none. A page left without (no new chunk) reads zero and drops
+// its copies and GPU writes: it goes to `lost` (no readback of it), and TakeLost offers it again once a chunk has room.
 bool Renderer::Impl::BindPages(u64 lo, u64 hi) {
     std::scoped_lock bind(bind_lock);
+    bool all = true;
     for (u64 p = lo / page * page; p < std::min(hi, mirror_size); p += page) {
         u64& word = bound[p / page / 64];
         const u64 bit = 1ull << (p / page % 64);
         if (word & bit) continue;
-        if (chunk_used + page > chunk_size) {
-            const VkMemoryRequirements req{chunk_size, page, mirror_bits};
-            const VkDeviceMemory m = bind_failed == frame ? VK_NULL_HANDLE : Alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, true);
-            if (!m) return bind_failed = frame, lost.push_back({p, std::min(hi, mirror_size)}), false;
-            chunks.push_back(m), chunk_used = 0, mirror_chunks += chunk_size;
+        if (chunk_used + page > chunk_size && !NewChunk()) {
+            if (!lost.empty() && lost.back().second == p) lost.back().second += page;
+            else lost.push_back({p, p + page});
+            all = false;
+            continue;
         }
         word |= bit;
         if (!pending_binds.empty() && pending_binds.back().resourceOffset + pending_binds.back().size == p &&
@@ -308,6 +308,16 @@ bool Renderer::Impl::BindPages(u64 lo, u64 hi) {
             pending_binds.push_back({p, page, chunks.back(), chunk_used, 0});
         chunk_used += page;
     }
+    return all;
+}
+
+// A failed chunk is tried again 1, 2, 4 .. 64 frames later: under a full VRAM every frame would pay for a failing call.
+bool Renderer::Impl::NewChunk() {
+    if (frame < bind_retry) return false;
+    const VkMemoryRequirements req{chunk_size, page, mirror_bits};
+    const VkDeviceMemory m = Alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, true);
+    if (!m) return bind_retry = frame + bind_wait, bind_wait = std::min(bind_wait * 2, 64u), false;
+    chunks.push_back(m), chunk_used = 0, mirror_chunks += chunk_size, bind_wait = 1;
     return true;
 }
 
@@ -319,13 +329,10 @@ Renderer::Impl::Pending Renderer::Impl::AllocateStage(u64 n) {
         auto make_pair = [&](u64 sz) -> bool {
             Buffer host = MakeBuffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, "stage", true);
             if (!host.buf) return false;
-            if (!use_stage_dev) {
-                stage.push_back(host);
-                return true;
-            }
-            Buffer dev_buf = MakeBuffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, "stage dev", true);
-            if (!dev_buf.buf) return FreeBuffer(host), false;
-            stage.push_back(host), stage_dev.push_back(dev_buf);
+            stage.push_back(host);
+            // Under memory pressure (or without VRAM for it) a chunk has no twin: Flush copies it from system memory.
+            if (use_stage_dev)
+                stage_dev.push_back(Pressed() ? Buffer{} : MakeBuffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, "stage dev", true));
             return true;
         };
         const u64 want = std::max(stage_chunk_size, n);
@@ -367,6 +374,7 @@ void Renderer::Impl::RecordSend(VkCommandBuffer c) {
     auto send_span = [&](std::span<const Pending> src) {
         for (size_t i = 0, j; i < src.size(); i = j) {
             for (j = i; j < src.size() && src[j].chunk == src[i].chunk;) ++j;
+            if (!Twin(src[i].chunk)) continue;
             copies.clear();
             for (size_t k = i; k < j; ++k) {
                 const auto& p = src[k];
@@ -401,9 +409,9 @@ void Renderer::Impl::Flush(VkCommandBuffer c) {
     if (boom_on) boom_up[slot].clear();
     for (size_t i = 0; i < pending.size();) {
         const u32 chunk = pending[i].chunk;
-        const bool dev = i < sent;
+        const bool twin = Twin(chunk), dev = i < sent && twin;
         copies.clear();
-        for (; i < pending.size() && pending[i].chunk == chunk && (i < sent) == dev; ++i) {
+        for (; i < pending.size() && pending[i].chunk == chunk && (i < sent && twin) == dev; ++i) {
             const Pending& p = pending[i];
             BindPages(p.addr, p.addr + p.size);
             copies.push_back({p.src, p.addr, p.size});
@@ -423,11 +431,29 @@ void Renderer::Impl::NoteTear(u64 addr, const u8* staged, const u8* live, u64 n)
     if (tears.size() < 4096) tears.push_back({addr, 0, 0, 0, u32(n), first, last, bytes, 0});
 }
 
+// Lost ranges go back to the offer once a chunk has room, at most that room per frame (the rest waits): staging them all
+// again every frame while the VRAM stays full grew the staging chunks without bound (issue #163, 1440p MSAA 4x at 1.5 GB).
 std::vector<std::pair<u64, u64>> Renderer::TakeLost() {
     std::vector<std::pair<u64, u64>> out;
     {
         std::scoped_lock lock(d->bind_lock);
-        out.swap(d->lost);
+        auto& lost = d->lost;
+        if (lost.empty() || (d->chunk_used + d->page > d->chunk_size && !d->NewChunk())) return out;
+        std::sort(lost.begin(), lost.end());
+        size_t n = 0;
+        for (const auto& r : lost)
+            if (n && r.first <= lost[n - 1].second) lost[n - 1].second = std::max(lost[n - 1].second, r.second);
+            else lost[n++] = r;
+        lost.resize(n);
+        u64 room = d->chunk_size - d->chunk_used;
+        size_t i = 0;
+        for (; i < lost.size() && room; ++i) {
+            auto& [lo, hi] = lost[i];
+            const u64 take = std::min(hi - lo, room);
+            out.push_back({lo, lo + take}), room -= take;
+            if ((lo += take) < hi) break;
+        }
+        lost.erase(lost.begin(), lost.begin() + i);
     }
     for (const auto [lo, hi] : out) {
         for (u64 p = lo >> 12, end = std::min((hi + 0xFFF) >> 12, Impl::kPieces); p < end; ++p) std::atomic_ref(d->written[p]).store(0, std::memory_order_relaxed);
@@ -676,12 +702,14 @@ u64 Renderer::Impl::RecordReadback(const VkCommandBufferBeginInfo& bi) {
                 Gow3::GpuThread::TraceVideoReadback(w.lo, w.hi - w.lo, frame, video_output);
                 if (video_output) continue;
 #endif
-                // Not the parts that have no mirror memory (they read zero): guest memory keeps its bytes there.
-                for (u64 a = w.lo; a < w.hi;) {
-                    u64 l = w.hi, h = w.hi;  // the lost range that starts first among those past `a`
-                    for (const auto& r : lost)
-                        if (r.second > a && r.first < l) l = r.first, h = r.second;
-                    if (l > a) back.push_back({a, rb_total, l - a}), rb_total += l - a;
+                // Not the pages without mirror memory (they read zero; only after a chunk failed): guest memory keeps its bytes there.
+                auto bound_at = [&](u64 a) { return a < mirror_size && (bound[a / page / 64] >> (a / page % 64) & 1); };
+                if (!bind_retry) back.push_back({w.lo, rb_total, w.hi - w.lo}), rb_total += w.hi - w.lo;
+                else for (u64 a = w.lo; a < w.hi;) {
+                    u64 h = a;
+                    while (h < w.hi && bound_at(h)) h = std::min((h / page + 1) * page, w.hi);
+                    if (h > a) back.push_back({a, rb_total, h - a}), rb_total += h - a;
+                    while (h < w.hi && !bound_at(h)) h = std::min((h / page + 1) * page, w.hi);
                     a = h;
                 }
             }

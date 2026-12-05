@@ -3357,7 +3357,7 @@ bool Renderer::Impl::TryLinearCopyDispatch(const u32* b, const CpuRead& cpu) {
             {
                 std::scoped_lock lock(stage_lock);
                 sp = AllocateStage(copy_bytes);
-                if (sp.chunk != ~0u && use_stage_dev) stage_sends.push_back(sp);
+                if (sp.chunk != ~0u && Twin(sp.chunk)) stage_sends.push_back(sp);
             }
             if (sp.chunk != ~0u) {
                 std::memcpy(stage[sp.chunk].ptr + sp.src, reinterpret_cast<const void*>(src_lo), copy_bytes);
@@ -3365,7 +3365,7 @@ bool Renderer::Impl::TryLinearCopyDispatch(const u32* b, const CpuRead& cpu) {
                 BindPages(dst_lo, dst_hi);
                 Barrier(cmd);
                 const VkBufferCopy region{sp.src, dst_lo, copy_bytes};
-                vkCmdCopyBuffer(cmd, (use_stage_dev ? stage_dev : stage)[sp.chunk].buf, mirror, 1, &region);
+                vkCmdCopyBuffer(cmd, (Twin(sp.chunk) ? stage_dev : stage)[sp.chunk].buf, mirror, 1, &region);
                 Barrier(cmd);
                 const u64 seq = std::atomic_ref(write_seq).fetch_add(1) + 1;
                 PushGpuWrite({dst_lo, dst_hi, seq, nullptr, false, true});

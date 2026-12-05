@@ -398,11 +398,13 @@ struct Renderer::Impl {
     Pending AllocateStage(u64 n);  // stage_lock held; reserves bytes without scheduling an upload
     void QueueStage(Pending p);    // stage_lock held; schedules only changed bytes
     void RecordSend(VkCommandBuffer c);  // copies the bytes staged since the last send to their chunks' VRAM twins
+    bool Twin(u32 chunk) const { return use_stage_dev && stage_dev[chunk].buf; }  // the staging chunk has a VRAM twin
     void Send();
-    // False when a mirror chunk could not be allocated: the rest of [lo, hi) goes to `lost` (reads zero, writes are dropped).
+    // False when a mirror chunk could not be allocated: the pages left without memory go to `lost` (read zero, writes dropped).
     bool BindPages(u64 lo, u64 hi);
-    std::vector<std::pair<u64, u64>> lost;  // bind_lock: ranges whose bytes never reached the mirror, offered again next frame
-    u32 bind_failed = ~0u;                  // bind_lock: the frame a chunk allocation failed (one try per frame)
+    bool NewChunk();                        // bind_lock held
+    std::vector<std::pair<u64, u64>> lost;  // bind_lock: ranges whose bytes never reached the mirror, offered again by TakeLost
+    u32 bind_retry = 0, bind_wait = 1;      // bind_lock: the frame a failed chunk is tried again (0: none failed yet), the next wait
     void Flush(VkCommandBuffer c);
     bool SetupMirror(std::string& error);
     void DestroyMirror();  // mirror, its memory, the draw tables' sets
