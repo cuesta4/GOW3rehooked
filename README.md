@@ -133,7 +133,7 @@ From the title menu, open **Rehooked → Graphics → Post Effects** to choose C
 
 **Rehooked → Graphics** also lets you toggle **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
 
-When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1/Lanczos 2 (better).
+When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1 to enlarge and Lanczos 2 to shrink (better).
 
 ### Shaders prepared in advance
 
@@ -166,7 +166,7 @@ Press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page 
 
 The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or DualSense, and Xbox-style buttons for other gamepads.
 
-Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (the original strength). Turn on **Options → Audio → Silence on Background** to mute the game while its window is in the background.
+Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (default). Turn on **Options → Audio → Silence on Background** to mute the game while its window is in the background.
 
 | Option | What it does |
 | --- | --- |
@@ -186,7 +186,7 @@ Thanks to the people involved in developing, researching and porting these cheat
 <table>
   <tr>
     <td width="33%"><img src="assets/screenshots/controls.png" alt="Controls tab with Xbox-style gamepad prompts and keyboard and mouse bindings"></td>
-    <td width="33%"><img src="assets/screenshots/cheats-patches.png" alt="Cheats & Patches tab with controller vibration, cheats and visual patches"></td>
+    <td width="33%"><img src="assets/screenshots/cheats-patches.png" alt="Cheats & Patches tab with the cheats and their descriptions"></td>
     <td width="33%"><img src="assets/screenshots/help.png" alt="Help tab explaining the Resolution setting"></td>
   </tr>
   <tr>
@@ -247,14 +247,14 @@ Defaults are in bold.
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | The shape of the picture. Pick your display's: wider ratios show more of the scene to the sides. |
-| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. Above your display's resolution, the picture is scaled down (supersampling). |
-| Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's resolution and refresh rate. Exclusive: full screen, switching the display to the game's resolution and frame rate, or the closest it supports. |
-| HDR10 | **Off**, On | Expands the game's SDR picture to HDR10 on restart. Falls back to SDR if the display or Vulkan surface loses HDR10 support. Restart to enable HDR10 again. |
-| Frame Rate | 30, 40, **60**, 120, 240, 480 FPS | The game keeps its normal speed at every rate. Higher rates need more CPU and GPU power. 40 FPS suits a 120 Hz or 240 Hz display, or VRR. |
-| VRR | **Off**, On | For G-SYNC and FreeSync displays. The display runs at its highest refresh rate and follows the game, so drops below the selected FPS stay smooth. Full screen only. |
-| VSync | **FIFO**, Mailbox, Off | FIFO: no tearing, more input lag. Mailbox: no tearing, less lag, more GPU work. Off: least lag, may tear. |
-| NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in FPS and frame pacing. Requires a compatible NVIDIA GPU and driver. |
+| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | The shape of the picture. |
+| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. |
+| Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest. |
+| HDR10 | **Off**, On | Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display. |
+| Frame Rate | 30, 40, **60**, 120, 240, 480 FPS | The game runs at 30, 40, 60, 120, 240 or 480 FPS with deltatime. Higher FPS needs more CPU and GPU power. |
+| VRR | **Off**, On | For G-SYNC and FreeSync displays, in full screen. The display runs at its highest refresh rate and follows the game FPS. |
+| VSync | **FIFO**, Mailbox, Off | FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless. |
+| NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex. |
 
 On Windows, HDR10 uses the display's reported brightness when available. On Linux, or with `hdr_auto=false`
 in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr_peak` (400–10,000 nits, default 1000).
@@ -263,20 +263,30 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| MSAA | Off, **2x**, 4x | Smooths jagged edges. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
-| Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic keeps textures sharp at steep angles, at a small GPU cost. |
-| Post Effects | **Off**, CMAA2, Fast Adaptive AA | Smooths jagged edges after the image is drawn, before scaling it to the display. |
-| Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the image is resized to your display. Bilinear is the fastest. FSR 1 (enlarging) and Lanczos 2 (shrinking) keep more detail. |
+| MSAA | Off, **2x**, 4x | Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
+| Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost. |
+| Post Effects | **Off**, CMAA2, Fast Adaptive AA | Smooths jagged edges after the frame is drawn, before it is scaled to the display. CMAA2 looks better; Fast Adaptive AA costs less. |
+| Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail. |
+| Motion Blur | **On**, Off | The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU. |
+| Depth of Field | **On**, Off | Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU. |
+| Bloom | **On**, Off | Adds a glow around bright areas. Off costs a little less GPU. The game's menus keep bloom so their text stays legible. |
 
 ### Other
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| Skip Opening Logos | **Off**, On | Starts the game at the title menu. |
-| Skip Videos with X | Off, **On** | Press Cross to skip any video or cutscene. |
-| Shader Mechanism | JIT, **AOT** | AOT prepares the shaders before you play, so stutter is rare. JIT translates each shader when it first appears, which can stutter. |
+| Skip Opening Logos | **Off**, On | Skips the opening logos. |
+| Skip Videos with X | Off, **On** | Skips any game cutscene when pressing Cross, A or the equivalent keyboard key. |
+| Shader Mechanism | JIT, **AOT** | AOT prepares the shaders before you play, so stutter is rare; JIT translates each shader the first time it is used, which can stutter. With AOT, JIT still covers what the preparation missed. On the preparation screen, hold Esc or Circle to skip compilation. |
 | Shader Recompilation | Sync, **Async** | How shaders are translated during gameplay. Async: no stutter, but an object can appear a moment late. Sync: nothing appears late, but a hitch is possible. |
-| Lazy AOT | Off, **On** | On: the first shader preparation is split over up to four launches. Off: it is done in one. |
+| Lazy AOT | Off, **On** | On: each launch prepares a quarter of the game's shaders, so the first launch is short and all are ready after four. Off: one launch prepares them all. The EBOOT's shaders and the packaged recipes are always prepared in full. |
+
+### Audio
+
+| Option | Choices | What it does |
+| --- | --- | --- |
+| Vibration | 0% to **100%** | The strength of the controller's vibration, from 0% (off) to 100% (default). |
+| Silence on Background | **Off**, On | Mutes the game while its window is in the background. |
 
 <table>
   <tr>
