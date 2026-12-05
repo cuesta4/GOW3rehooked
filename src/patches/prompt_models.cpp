@@ -297,8 +297,9 @@ std::vector<u8> KeyLegend(std::string_view label, int w, int h, float max_height
 }
 
 namespace {
-// A key's name on the 3D prompt keys: one to four characters (ControlsUi::KeyLabel's names abbreviated).
-std::string ShortLabel(std::string_view label) {
+// A key's name on prompt keys: one to four characters (ControlsUi::KeyLabel's names abbreviated).
+std::string ShortLabel(std::string_view label, bool keep_shift = false) {
+    if (keep_shift && (label == "L SHIFT" || label == "R SHIFT")) return std::string(label);
     static constexpr std::pair<std::string_view, std::string_view> kShort[]{
         {"SPACE", "SPC"}, {"ENTER", "ENT"}, {"BACKSPACE", "BKSP"}, {"DELETE", "DEL"}, {"INSERT", "INS"}, {"PAGE UP", "PGUP"},
         {"PAGE DOWN", "PGDN"}, {"DOWN", "DN"}, {"LEFT", "LFT"}, {"RIGHT", "RGT"}, {"L SHIFT", "SHFT"}, {"R SHIFT", "SHFT"},
@@ -321,7 +322,7 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
         for (const auto& r : t.regions) {
             if (r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 > t.width || r.y1 > t.height) continue;
             const auto keys = Input::KeyboardBindings(r.binding);
-            labels.push_back(keys.empty() ? std::string{} : ControlsUi::KeyLabel(keys.front()));
+            labels.push_back(keys.empty() ? std::string{} : ShortLabel(ControlsUi::KeyLabel(keys.front()), true));
             cells.push_back({int(r.x0), int(r.y0), int(r.x1), int(r.y1)});
         }
         const auto bases = CleanPumCells(t.native, t.width, t.height, cells);
@@ -357,7 +358,7 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
         const int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
         if (rw <= 0 || rh <= 0 || r.x1 > w || r.y1 > h) continue;
         if (menu) {
-            const auto coverage = KeyLegend(label, rw, rh, 0.44f, 0.72f, true);
+            const auto coverage = KeyLegend(ShortLabel(label, true), rw, rh, 0.44f, 0.72f, true);
             PaintKeycap(coverage, &px[(size_t(r.y0) * w + r.x0) * 4], int(w) * 4, rw, rh);
             continue;
         }
@@ -472,7 +473,7 @@ void Retext(const Text& t, int mode) {
         std::string label = t.xbox;
         if (mode == Keyboard) {
             const auto keys = Input::KeyboardBindings(t.binding);
-            label = keys.empty() ? std::string{} : ControlsUi::KeyLabel(keys.front());
+            label = keys.empty() ? std::string{} : ShortLabel(ControlsUi::KeyLabel(keys.front()), true);
             std::ranges::transform(label, label.begin(), [](char c) { return c >= 'a' && c <= 'z' ? char(c - 32) : c; });
             if (auto* font = Font()) {
                 const float width = LineWidth(font, label, 1), native = LineWidth(font, t.native.data(), 1);
