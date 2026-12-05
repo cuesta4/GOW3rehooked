@@ -296,14 +296,8 @@ private:
             return false;
         }
 
-        const SDL_AudioSpec fmt = {
-            .format = SDL_AUDIO_F32LE,
-            .channels = static_cast<u8>(num_channels),
-            .freq = static_cast<int>(sample_rate),
-        };
-
-        // Create audio stream
-        stream = SDL_OpenAudioDeviceStream(dev_id, &fmt, nullptr, nullptr);
+        // Let the device choose its format before configuring the game's PCM input.
+        stream = SDL_OpenAudioDeviceStream(dev_id, nullptr, nullptr, nullptr);
         if (!stream) {
             LOG_ERROR(Lib_AudioOut, "Failed to create SDL audio stream: {}", SDL_GetError());
             return false;
@@ -321,18 +315,18 @@ private:
             internal_buffer_size = buffer_frames * sizeof(float) * 2;
             LOG_INFO(Lib_AudioOut, "Stereo device: using PS4-accurate {}ch->stereo downmix",
                      num_channels);
+        }
 
+        const SDL_AudioSpec input_spec = {
+            .format = SDL_AUDIO_F32LE,
+            .channels = ps4_downmix ? 2 : static_cast<int>(num_channels),
+            .freq = static_cast<int>(sample_rate),
+        };
+        if (!SDL_SetAudioStreamFormat(stream, &input_spec, nullptr)) {
+            LOG_ERROR(Lib_AudioOut, "Failed to set SDL audio stream input format: {}", SDL_GetError());
             SDL_DestroyAudioStream(stream);
-            const SDL_AudioSpec stereo_fmt = {
-                .format = SDL_AUDIO_F32LE,
-                .channels = 2,
-                .freq = static_cast<int>(sample_rate),
-            };
-            stream = SDL_OpenAudioDeviceStream(dev_id, &stereo_fmt, nullptr, nullptr);
-            if (!stream) {
-                LOG_ERROR(Lib_AudioOut, "Failed to recreate SDL audio stream: {}", SDL_GetError());
-                return false;
-            }
+            stream = nullptr;
+            return false;
         }
 
         // Configure channel mapping (input is already stereo when folding)
@@ -359,8 +353,9 @@ private:
             return false;
         }
 
-        LOG_INFO(Lib_AudioOut, "Opened audio device: {} ({} Hz, {} ch, gain: {:.3f}, {} speakers)",
-                 device_name, sample_rate, num_channels, initial_gain, output_channels);
+        LOG_INFO(Lib_AudioOut, "Opened audio device: {} ({} Hz, {} input ch, {} output ch, {} speakers, gain: {:.3f})",
+                 device_name, input_spec.freq, input_spec.channels, dev_spec.channels, output_channels,
+                 initial_gain);
         return true;
     }
 
