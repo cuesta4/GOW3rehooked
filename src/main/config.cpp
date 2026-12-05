@@ -33,7 +33,7 @@ bool Nits(std::string_view value, unsigned min, unsigned max, unsigned& out) {
 
 constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless", "fullscreen"};
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
-constexpr std::array<std::string_view, 4> AntiAliasingModes{"none", "cmaa2", "faaa", "smaa"};
+constexpr std::array<std::string_view, 5> AntiAliasingModes{"none", "cmaa2", "faaa", "smaa", "smaa_faaa"};
 constexpr std::array<std::string_view, 2> ScalingFilters{"bilinear", "fsr1"};
 constexpr std::array<std::string_view, 2> ShaderModes{"sync", "async"};
 constexpr std::array<std::string_view, 2> ShaderMechanisms{"jit", "aot"};

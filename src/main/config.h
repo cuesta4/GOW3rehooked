@@ -10,7 +10,7 @@
 namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
-enum class AntiAliasing { None, Cmaa2, Faaa, Smaa };  // Smaa: the renderer's, in the frame (the others: the presenter's)
+enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa };  // SMAA runs in the renderer. CMAA2 and FAAA run in the presenter.
 enum class ScalingFilter { Bilinear, Fsr1 };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };

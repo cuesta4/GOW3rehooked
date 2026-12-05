@@ -962,7 +962,8 @@ void main() {
     Check(vkCreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "Create presentation pipeline layout");
     push_descriptor = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR"));
     if (!push_descriptor) throw std::runtime_error("vkCmdPushDescriptorSetKHR is missing");
-    if (config.scaling_filter == ScalingFilter::Fsr1 || config.anti_aliasing == AntiAliasing::Faaa) {
+    const bool faaa = config.anti_aliasing == AntiAliasing::Faaa || config.anti_aliasing == AntiAliasing::SmaaFaaa;
+    if (config.scaling_filter == ScalingFilter::Fsr1 || faaa) {
         const VkDescriptorSetLayoutBinding bindings[2]{
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
@@ -975,7 +976,7 @@ void main() {
         if (config.scaling_filter == ScalingFilter::Fsr1) layout.pushConstantRangeCount = 1, layout.pPushConstantRanges = &constants;
         Check(vkCreatePipelineLayout(device, &layout, nullptr, &filter_layout), "Create presentation filter pipeline layout");
     }
-    if (config.anti_aliasing == AntiAliasing::Faaa) faaa_pipeline = CreateCompute(faaa_spv, filter_layout);
+    if (faaa) faaa_pipeline = CreateCompute(faaa_spv, filter_layout);
     if (config.scaling_filter == ScalingFilter::Fsr1) {
         easu_pipeline = CreateCompute(easu_spv, filter_layout);
         Gcn::Compiler compiler;
