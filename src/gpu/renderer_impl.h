@@ -60,10 +60,13 @@ inline constexpr u64 kMirrorMax = 1ull << 35, kMirrorMin = 1ull << 34;
 //   apu      an AMD APU's (#81, #104): integrated (budget spill, no staging twin), compact, image copies through a temp buffer,
 //            readback with the frame, device-local heap capped at 1792 MB.
 //   vram:MB  a discrete GPU with MB of VRAM (#163): the device-local heap reports that size and 7/8 of it as its budget, and
-//            an allocation past that size fails.
+//            an allocation past that size fails; the heap's use is the driver's memory report of it (LizardHeapBytes).
 inline bool apu_paths = false;
 inline u64 lizard_vram = 0;  // vram:MB, in bytes
 void ReadLizardGpu();
+// The bytes of memory types in `heap` the driver reports (VK_EXT_device_memory_report, its own included), or ~0 without
+// the report. Its heapUsage is no use for the simulation: a large card keeps "system" memory types in VRAM while it fits.
+u64 LizardHeapBytes(u32 heap);
 inline constexpr u64 kChunk = 256ull << 20;            // device memory behind the mirror, allocated in chunks
 inline constexpr u64 kTableBytes = 64ull << 20;        // per-frame draw tables
 inline constexpr u64 kTableRange = 16 << 10;           // a draw table's uniform buffer window (the prelude's Table0/Table1)

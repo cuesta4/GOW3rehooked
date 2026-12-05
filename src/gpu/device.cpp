@@ -414,7 +414,27 @@ DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionPro
 
 const auto temp_bind_t0 = std::chrono::steady_clock::now();
 double TempBindMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - temp_bind_t0).count(); }
+
+// GOW3_LIZARD_GPU: the device memory the driver reports (its own included) per heap (VK_EXT_device_memory_report).
+std::mutex lizard_mr_lock;
+std::unordered_map<u64, std::pair<u64, u32>> lizard_mr_live;  // memoryObjectId -> size, heap
+u64 lizard_mr_bytes[VK_MAX_MEMORY_HEAPS]{};
+bool lizard_mr_on = false;
+VKAPI_ATTR void VKAPI_CALL LizardMemoryReport(const VkDeviceMemoryReportCallbackDataEXT* d, void*) {
+    std::scoped_lock lock(lizard_mr_lock);
+    if (d->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || d->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT) {
+        if (d->heapIndex < VK_MAX_MEMORY_HEAPS) lizard_mr_live[d->memoryObjectId] = {d->size, d->heapIndex}, lizard_mr_bytes[d->heapIndex] += d->size;
+    } else if (auto it = lizard_mr_live.find(d->memoryObjectId); it != lizard_mr_live.end() &&
+               (d->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || d->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT)) {
+        lizard_mr_bytes[it->second.second] -= it->second.first, lizard_mr_live.erase(it);
+    }
+}
 } // namespace
+
+u64 LizardHeapBytes(u32 heap) {
+    std::scoped_lock lock(lizard_mr_lock);
+    return lizard_mr_on && heap < VK_MAX_MEMORY_HEAPS ? lizard_mr_bytes[heap] : ~0ull;
+}
 
 // ---- Physical device queries and device creation ----
 
@@ -743,6 +763,13 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
         dci.enabledExtensionCount = (u32)ext.size(), dci.ppEnabledExtensionNames = ext.data();
         std::fprintf(stderr, "TEMP fault: device_fault %d checkpoints %d diagnostics %d binding report %d\n",
                      has_fault, has_ckpt, has_diag && DebugDeep("GOW3_TEMP_FAULT"), has_abr);
+    }
+    // GOW3_LIZARD_GPU counts the simulated VRAM from the driver's memory report (LizardHeapBytes).
+    VkPhysicalDeviceDeviceMemoryReportFeaturesEXT lizard_mr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT, nullptr, VK_TRUE};
+    VkDeviceDeviceMemoryReportCreateInfoEXT lizard_mr_ci{VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT, nullptr, 0, LizardMemoryReport, nullptr};
+    if (ReadLizardGpu(), (lizard_vram || apu_paths) && HasExtension(available, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME)) {
+        ext.push_back(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME), dci.enabledExtensionCount = (u32)ext.size(), dci.ppEnabledExtensionNames = ext.data();
+        lizard_mr.pNext = f2.pNext, f2.pNext = &lizard_mr, lizard_mr_ci.pNext = dci.pNext, dci.pNext = &lizard_mr_ci, lizard_mr_on = true;
     }
     const VkResult result = vkCreateDevice(pd, &dci, nullptr, device);
     if (result != VK_SUCCESS && amd_depth_2x && (amd_depth_2x->disable_compression || amd_depth_2x->sparse_flags)) {

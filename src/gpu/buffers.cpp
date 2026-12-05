@@ -47,7 +47,9 @@ u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size, bool texture) {
 void Renderer::Impl::Budget(VkPhysicalDeviceMemoryBudgetPropertiesEXT& b) {
     VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b};
     vkGetPhysicalDeviceMemoryProperties2(pd, &query);
-    if (lizard_heap != ~0u) b.heapBudget[lizard_heap] = std::min(b.heapBudget[lizard_heap], lizard_budget);
+    if (lizard_heap == ~0u) return;
+    b.heapBudget[lizard_heap] = std::min(b.heapBudget[lizard_heap], lizard_budget);
+    if (const u64 used = LizardHeapBytes(lizard_heap); used != ~0ull) b.heapUsage[lizard_heap] = used;
 }
 
 bool Renderer::Impl::LizardRefuses(u32 type, VkDeviceSize size) {
@@ -120,9 +122,12 @@ VkDeviceMemory Renderer::Impl::Alloc(VkMemoryRequirements r, VkMemoryPropertyFla
         img_bytes = u64(image_blocks.size()) * image_block_size;
         img_free_bytes = image_free[0] + image_free[1];
     }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    if (budget_heaps) Budget(b);
+    const u32 heap = primary != ~0u ? mem.memoryTypes[primary].heapIndex : 0;
     const std::string msg = std::format(
-        "vkAllocateMemory {}: {} bytes, type {} of {:x}, want {:x} (held MB: mirror {}, img_blocks {} free {}, ded_img {}, dev_buf {}, host_buf {})",
-        (int)e, r.size, (int)primary, r.memoryTypeBits, (u32)want,
+        "vkAllocateMemory {}: {} bytes, type {} of {:x}, want {:x}, heap {} used {} of {} MB (held MB: mirror {}, img_blocks {} free {}, ded_img {}, dev_buf {}, host_buf {})",
+        (int)e, r.size, (int)primary, r.memoryTypeBits, (u32)want, heap, b.heapUsage[heap] >> 20, mem.memoryHeaps[heap].size >> 20,
         mirror_chunks.load(std::memory_order_relaxed) >> 20,
         img_bytes >> 20, img_free_bytes >> 20,
         dedicated_images.load(std::memory_order_relaxed) >> 20,
