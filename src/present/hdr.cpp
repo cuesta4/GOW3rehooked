@@ -44,13 +44,18 @@ vec3 pq_encode(vec3 nits) {
 )";
 }
 
-bool DisplayEnabled(SDL_Window* window) {
+bool DisplayAllowsHdr(SDL_Window* window) {
     const auto properties = SDL_GetWindowProperties(window);
     if (SDL_GetBooleanProperty(properties, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false)) return true;
 #ifdef _WIN32
     // SDL can report zero headroom with Windows HDR on when SDR white reaches the display's peak.
     const float white = SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.f);
     return std::isfinite(white) && white > 1.f;
+#elif defined(__linux__)
+    // SDL's X11 backend does not report HDR. Gamescope advertises it through the Vulkan surface formats.
+    const char* driver = SDL_GetCurrentVideoDriver();
+    const char* gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    return driver && std::strcmp(driver, "x11") == 0 && gamescope && *gamescope;
 #else
     return false;
 #endif
@@ -58,7 +63,7 @@ bool DisplayEnabled(SDL_Window* window) {
 
 std::optional<Output> Select(SDL_Window* window, const Config& config, std::span<const VkSurfaceFormatKHR> formats) {
     if (!config.hdr) return std::nullopt;
-    if (!DisplayEnabled(window)) {
+    if (!DisplayAllowsHdr(window)) {
         Log("HDR10 unavailable: the window's display has no active HDR output; using SDR");
         return std::nullopt;
     }

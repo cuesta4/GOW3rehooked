@@ -44,7 +44,7 @@ VkDevice device;
 VkQueue queue;
 VkSurfaceFormatKHR format;
 std::optional<Hdr::Output> hdr;
-std::atomic<bool> display_hdr{};
+std::atomic<bool> display_allows_hdr{};
 VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
 VkSwapchainKHR swapchain{};
 VkFence fifo_available{};
@@ -463,7 +463,7 @@ bool CreateSwapchain(std::string_view why) {
     auto next_format = format;
     if (hdr) {
         const auto formats = SurfaceFormats();
-        if (!display_hdr.load(std::memory_order_relaxed) || std::ranges::none_of(formats, [](const auto& f) {
+        if (!display_allows_hdr.load(std::memory_order_relaxed) || std::ranges::none_of(formats, [](const auto& f) {
                 return f.format == format.format && f.colorSpace == format.colorSpace;
             })) next_format = SdrFormat(formats);
     }
@@ -670,7 +670,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     CompleteGuard complete{std::move(on_submitted)};
     const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
     bool offscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0 ||
-                     ((!swapchain || (hdr && !display_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain(swapchain ? "HDR display off" : "none yet"));
+                     ((!swapchain || (hdr && !display_allows_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain(swapchain ? "HDR display off" : "none yet"));
 #ifdef _WIN32
     offscreen |= exclusive_lost;
 #endif
@@ -1178,7 +1178,7 @@ s64 TakeVblankCorrection() {
 }
 
 void UpdateDisplay() {
-    display_hdr.store(Hdr::DisplayEnabled(window), std::memory_order_relaxed);
+    display_allows_hdr.store(Hdr::DisplayAllowsHdr(window), std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->UpdateDisplay(window);
 }
 
@@ -1247,7 +1247,7 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested), std::memory_order_release);
     const auto formats = SurfaceFormats();
     hdr = Hdr::Select(window, config, formats);
-    display_hdr.store(hdr.has_value(), std::memory_order_relaxed);
+    display_allows_hdr.store(hdr.has_value(), std::memory_order_relaxed);
     format = hdr ? hdr->format : SdrFormat(formats);
     const VkPresentModeKHR wanted = config.vsync == VSync::Mailbox ? VK_PRESENT_MODE_MAILBOX_KHR
                                   : config.vsync == VSync::Off ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
