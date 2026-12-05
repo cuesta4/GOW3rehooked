@@ -90,6 +90,7 @@ struct Gen : Ops {
     std::map<u32, u32> attrs;  // PS attribute -> interpolation qualifier (1 sample, 2 centroid, 4 noperspective, 8 flat), decorated at the end
     bool samplers = false, depth_out = false;
     DepthResolvePattern depth_resolve;
+    std::map<u32, Id> specular_exp_inputs;
     Id extra_depth;
     u32 mrt_mask = 0;
     std::set<u32> params;
@@ -457,6 +458,19 @@ struct Gen : Ops {
     Id FMax(Id x, Id y) { return E(tF32, GLSLstd450FMax, x, y); }
     Id Med3(Id x, Id y, Id z) { return FMax(FMin(x, y), FMin(FMax(x, y), z)); }
     Id LMul(Id x, Id y) { return SelF(LOr(Bool(spv::OpFOrdEqual, x, CF(0.f)), Bool(spv::OpFOrdEqual, y, CF(0.f))), CF(0.f), FMul(x, y)); }
+    // Specular AA of a lobe pow(x, e) = exp2(log2(x) * e) (Analysis::specular_pows), after Kaplanyan & Hoffman's lobe
+    // widening: the angle off the highlight's peak is about sqrt(2 (1 - x)) (x ~ N.H), its screen derivatives the pixel's
+    // spread of it, which adds to the lobe's variance 1 / e. A highlight narrower than the pixel then spreads and dims
+    // instead of flickering; (e' + 2) / (e + 2) keeps its energy. Returns e' and log2 of that ratio.
+    std::pair<Id, Id> SpecularLobe(Id log_x, Id e) {
+        const Id k = CF(4.f);  // strength: chosen in game among 1 to 16 (higher dulls the glossy materials)
+        const Id x = FMin(E(tF32, GLSLstd450Exp2, log_x), CF(1.f));
+        const Id t = E(tF32, GLSLstd450Sqrt, FMax(FMul(CF(2.f), FSub(CF(1.f), x)), CF(0.f)));
+        const Id dx = R(spv::OpDPdx, tF32, t), dy = R(spv::OpDPdy, tF32, t);
+        const Id spread = FMin(FMul(k, FAdd(FMul(dx, dx), FMul(dy, dy))), CF(1.f));
+        const Id lobe = FGt(e, CF(0.f)), wide = SelF(lobe, FDiv(e, FAdd(CF(1.f), FMul(e, spread))), e);
+        return {wide, SelF(lobe, E(tF32, GLSLstd450Log2, FDiv(FAdd(wide, CF(2.f)), FAdd(e, CF(2.f)))), CF(0.f))};
+    }
     Id FClass(Id x, Id m);
     Id Wqm(Id x);  // 64-bit
     Id Wqm32(Id x);
@@ -1118,8 +1132,19 @@ void Gen::Valu(const Inst& i) {
     case 260: return F(FSub(f(0), f(1)));
     case 261: return F(FSub(f(1), f(0)));
     case 262: return F(FAdd(LMul(f(0), f(1)), Fu(LdU(Vr(i.dst)))));
-    case 263: return F(LMul(f(0), f(1)));
-    case 264: return F(FMul(f(0), f(1)));
+    case 263: case 264: {
+        const Id x = f(0), y = f(1);
+        const auto mul = [&](Id l, Id r) { return op == 263 ? LMul(l, r) : FMul(l, r); };
+        auto it = std::lower_bound(a.specular_pows.begin(), a.specular_pows.end(), std::pair{i.pc << 1, 0u});
+        if (it != a.specular_pows.end() && it->first >> 1 == i.pc) {
+            const bool log0 = !(it->first & 1);
+            const Id log_x = log0 ? x : y;
+            const auto [e, gain] = SpecularLobe(log_x, log0 ? y : x);
+            const Id adjusted = FAdd(mul(log_x, e), gain);
+            for (; it != a.specular_pows.end() && it->first >> 1 == i.pc; ++it) specular_exp_inputs.emplace(it->second, adjusted);
+        }
+        return F(mul(x, y));
+    }
     case 265: {
         auto s24 = [&](Id x) { return Iu(Sar(Shl(x, 8), CU(8))); };
         return Uw(Ui(R(spv::OpIMul, tI32, s24(u(0)), s24(u(1)))));
@@ -1242,7 +1267,10 @@ void Gen::Valu(const Inst& i) {
     case 418: return F(E(tF32, GLSLstd450Ceil, f(0)));
     case 419: return F(E(tF32, GLSLstd450RoundEven, f(0)));
     case 420: return F(E(tF32, GLSLstd450Floor, f(0)));
-    case 421: return F(E(tF32, GLSLstd450Exp2, f(0)));
+    case 421: {
+        const auto it = specular_exp_inputs.find(i.pc);
+        return F(E(tF32, GLSLstd450Exp2, it == specular_exp_inputs.end() ? f(0) : it->second));
+    }
     case 422: return F(FMax(E(tF32, GLSLstd450Log2, f(0)), CF(-kFltMax)));
     case 423: return F(E(tF32, GLSLstd450Log2, f(0)));
     case 424: return F(E(tF32, GLSLstd450FClamp, FDiv(CF(1.f), f(0)), CF(-kFltMax), CF(kFltMax)));

@@ -144,6 +144,8 @@ struct Analysis {
     std::uint32_t const_dwords = 0;
     std::uint64_t attrs = 0;  // pixel: bit k = the program reads interpolant k (the other SPI_PS_INPUT_CNTL entries are stale state)
     int depth_resolve_slot = -1;
+    // Pixel: pairs of (multiply pc << 1 | log operand, exp pc) for specular lobes with texture-derived exponents.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> specular_pows;
     std::string error;
     std::shared_ptr<const Program> program;
 };

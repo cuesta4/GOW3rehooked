@@ -482,6 +482,36 @@ void CollectMirrorProvenance(const Program& p, Analysis& a) {
 }
 } // namespace
 
+// v_log_f32 (423), then v_mul_f32 or v_mul_legacy_f32 (264, 263) of it by a value computed from a texture sample, then
+// v_exp_f32 (421) of the product: in the game's materials, the specular lobe with the gloss map's exponent (confirmed
+// live: an exponent of zero lights every glossy surface fully). Straight-line dataflow, as the compiler emits these.
+std::vector<std::pair<u32, u32>> FindSpecularPows(const Program& p) {
+    if (p.exec_dynamic || !p.labels.empty()) return {};
+    std::array<u16, 256> writer{};  // each VGPR's last VALU op (0: another kind of write)
+    std::array<u32, 256> mul{};     // pc << 1 | log operand, + 1, of the multiply that wrote it (0: none)
+    std::bitset<256> tex;           // its value depends on a texture sample
+    std::vector<std::pair<u32, u32>> found;
+    for (const Inst& i : p.insts) {
+        auto [r, n] = VWrites(i);
+        if (i.enc == VALU && n == 1) {
+            const auto vgpr = [&](u32 k) { return i.src[k] >= 256 && i.src[k] < 512 ? int(i.src[k] - 256) : -1; };
+            bool t = false;
+            for (u32 k = 0; k < 3; ++k) t |= vgpr(k) >= 0 && tex[vgpr(k)];
+            u32 m = 0;
+            const bool unmodified = !i.clamp && !i.omod && !(i.abs | i.neg);
+            if ((i.op == 263 || i.op == 264) && unmodified)
+                for (u32 k = 0; k < 2 && !m; ++k)
+                    if (const int l = vgpr(k), e = vgpr(1 - k); l >= 0 && e >= 0 && writer[l] == 423 && tex[e]) m = (i.pc << 1 | k) + 1;
+            if (i.op == 421 && unmodified && vgpr(0) >= 0 && mul[vgpr(0)]) found.emplace_back(mul[vgpr(0)] - 1, i.pc);
+            writer[r] = unmodified ? i.op : 0, mul[r] = m, tex[r] = t;
+            continue;
+        }
+        for (; n && r < 256; --n, ++r) writer[r] = 0, mul[r] = 0, tex[r] = i.enc == MIMG;
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
 // A straight-line depth resolve: the same texel's samples 0 and 1 feed a float maximum exported as depth.
 // Track copied VGPR values so register allocation and intervening independent arithmetic do not matter.
 DepthResolvePattern FindDepthResolve(const Program& p) {
@@ -728,7 +758,10 @@ Analysis Analyze(const Input& in) {
     for (auto& c : a.consts) first.push_back(a.const_dwords), a.const_dwords += (c.hi - c.lo) / 4;
     for (auto& i : p->insts)
         if (i.enc == SMRD && i.tex >= 0) i.tex = s16(first[i.tex] + ((i.imm ? i.src[1] : i.lit) * 4 - a.consts[i.tex].lo) / 4);
-    if (in.stage == Stage::Pixel) a.depth_resolve_slot = FindDepthResolve(*p).slot;
+    if (in.stage == Stage::Pixel) {
+        a.depth_resolve_slot = FindDepthResolve(*p).slot;
+        a.specular_pows = FindSpecularPows(*p);
+    }
     a.program = std::move(p);
     return a;
 }
