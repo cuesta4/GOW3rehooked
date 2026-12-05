@@ -57,6 +57,9 @@ inline constexpr u64 kMotionBlurPassOrbHash = 0x107d87f9d56574cfULL;
 inline constexpr u64 kMotionBlurCompositeOrbHash = 0xabd418f2b4587d5dULL;
 inline constexpr u64 kDofCompositeOrbHash = 0x1b4f84d1cc5f5f9eULL;
 inline constexpr u64 kLinearCopyCsOrbHash = 0xccdebd80f02a77aaULL;
+// The scene's MSAA resolve: fog and tone mapping per sample, then their average (cb0: the LDR scene, cb1: HDR / 8 for the
+// luminance and the bloom). It samples the multisampled depth and color; transparents, particles and post come after it.
+inline constexpr u64 kSceneResolveOrbHash = 0x475a4146e3a74097ULL;
 struct Compiled {
     VkShaderEXT s = VK_NULL_HANDLE;        // Tier 1 (Objects)
     VkShaderModule mod = VK_NULL_HANDLE;   // Tiers 2/3 graphics stage

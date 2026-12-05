@@ -817,6 +817,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         const_patches = nullptr;
         if (ps) collect_stored();
     }
+    // The scene's resolve and the depth it samples, for the pass that follows it (SceneResolved).
+    const bool scene_resolve = ps && prep.scene_resolve && !blend_mode && color[0] && color[0]->samples == 1;
+    const Target* const resolve_depth = scene_resolve ? SampledDepth(vs_rts, *color[0]) : nullptr;
     if (blend_mode) {
         ps_table.push_back(blend_element);
         draw_rts.push_back({color[0]->t.img, true});
@@ -1246,6 +1249,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false, si});
     if (!draw_stored.empty()) EndRendering(false), Barrier(cmd);
     else if (blend_mode) EndRendering();
+    if (scene_resolve) SceneResolved(*color[0], resolve_depth);
     for (u32 k = 0; k < color_count; ++k)  // the blend memo holds this draw's masks up to color_count only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
     WriteBack();

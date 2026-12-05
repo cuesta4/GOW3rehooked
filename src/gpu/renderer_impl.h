@@ -882,6 +882,7 @@ struct Renderer::Impl {
         bool stencil_resolve = false;
         bool dof_composite = false;
         bool linear_copy = false;
+        bool scene_resolve = false;
         std::vector<Gcn::SlotSpec> spec;
         std::vector<const u32*> desc;   // descriptor of each slot (null: unreadable)
         std::vector<const u32*> fdesc;  // V# of each format load (null: unreadable)
@@ -1350,6 +1351,11 @@ struct Renderer::Impl {
     std::vector<LinSync> lin_syncs;  // deferred BackingPages syncs when unrecorded parallel blocks precede a linear copy
     void SyncLinearBacking(u64 dst_lo, u64 src_lo, u64 copy_bytes);
     void FlushLinearSyncs();
+
+    // ---- Anti-aliasing after the scene's resolve (smaa.cpp) ----
+    const Target* SampledDepth(size_t from, const Target& scene);  // the depth target of the scene's size among draw_rts[from..]
+    void SceneResolved(const Target& scene, const Target* depth);   // right after the resolve draw
+    std::atomic<bool> scene_resolve_logged{false};
 
     // ---- Diagnostics: stats, notes, traced probes and exploded vertices (vk_gpu.cpp) ----
     Stats stats;
