@@ -322,15 +322,15 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
             patch(prompt.clip_offset, prompt.clip_name, skeleton, x, shifted);
         }
     }
-    // The top/bottom edge flashes (gopb_trianglebg, gopb_xbg) span x = +-16.2: stretch their outer vertices to the edges.
-    for (const u64 at : {0x199b528, 0x199b578, 0x199b58c, 0x199b5a0, 0x199b5c8, 0x199b618, 0x199b62c, 0x199b640,
-                         0x19be5ac, 0x19be5c0, 0x19be5fc, 0x19be610}) {
-        if (at < offset || at - offset + sizeof(float) > bytes.size()) continue;
-        float x;
-        std::memcpy(&x, bytes.data() + (at - offset), sizeof(x));
-        if (std::abs(x) != std::bit_cast<float>(0x4181999au)) continue;
-        x += x < 0.f ? -hud_edge_offset : hud_edge_offset;
-        std::memcpy(bytes.data() + (at - offset), &x, sizeof(x));
+    // The top/bottom edge flashes (gopb_trianglebg, gopb_xbg) span x = +-16.2 at z = -0.2: stretch their outer vertices to
+    // the edges. Scanned, since R_UI.PROMPTS.WAD appends Xbox and keyboard copies of them at offsets of its own.
+    for (size_t i = (4 - offset % 4) % 4; i + 12 <= bytes.size(); i += 4) {
+        u32 x, z;
+        std::memcpy(&x, bytes.data() + i, 4);
+        std::memcpy(&z, bytes.data() + i + 8, 4);
+        if ((x & 0x7fffffff) != 0x4181999a || z != 0xbe4ccc00) continue;
+        const float v = std::bit_cast<float>(x) + (x >> 31 ? -hud_edge_offset : hud_edge_offset);
+        std::memcpy(bytes.data() + i, &v, 4);
     }
 }
 
