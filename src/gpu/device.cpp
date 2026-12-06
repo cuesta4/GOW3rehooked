@@ -555,7 +555,9 @@ std::string MissingFeatures(VkPhysicalDevice pd) {
     std::string missing;
 #define NEED(s, m) if (!(s).m) missing += " " #m
     NEED(f, sparseBinding); NEED(f, sparseResidencyBuffer);  // the guest memory mirror
-    NEED(f, shaderInt64); NEED(f, shaderStorageImageWriteWithoutFormat); NEED(f, fragmentStoresAndAtomics); NEED(f, sampleRateShading);
+    // shaderInt64 is not checked: Intel Gen11 (Ice Lake) reports it absent, yet runs the 64-bit address math of the
+    // translated shaders; it played the game before this check existed (issue #170).
+    NEED(f, shaderStorageImageWriteWithoutFormat); NEED(f, fragmentStoresAndAtomics); NEED(f, sampleRateShading);
     NEED(f, geometryShader);  // RectGs
     NEED(f, shaderInt16); NEED(f11, storageBuffer16BitAccess); NEED(f12, shaderInt8); NEED(f12, storageBuffer8BitAccess);  // 8/16 bpp tiling
     NEED(f12, scalarBlockLayout); NEED(f12, shaderStorageImageArrayNonUniformIndexing);
