@@ -1,0 +1,46 @@
+name: Bug or feature request
+description: Report a bug, or suggest a feature.
+body:
+  # "Select one" is the first option, so it shows until someone picks. The action comments if it is still selected.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What are you reporting?
+      options:
+        - "Select one"
+        - "Bug: something is broken or looks wrong"
+        - "Feature request: something new or different"
+    validations:
+      required: true
+  - type: textarea
+    id: describe
+    attributes:
+      label: Describe it
+      description: For a bug, what happens, where in the game and what you did to trigger it, and what you expected instead. A save from `_rehooked_/saves` made just before the problem helps. For a feature, what is missing and what should happen instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: GOW3rehooked version
+      description: The exact release tag or commit hash you used.
+  - type: textarea
+    id: system
+    attributes:
+      label: System and settings
+      description: CPU, GPU, driver version, operating system and its version, and any settings you changed.
+  - type: upload
+    id: log
+    attributes:
+      label: gow3.log (bugs)
+      description: Required for bugs. Upload gow3.log from `_rehooked_`, after reproducing the problem with the debug launcher (`gow3_debug.cmd` on Windows, `gow3_debug.AppImage` on Linux).
+  - type: upload
+    id: diagnostics
+    attributes:
+      label: Diagnostic ZIPs or dump (bugs)
+      description: Attach the applicable ZIP from the same run, as described in Reporting bugs in the README. A Windows crash dump goes in a .zip.
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, examples from other versions of the game, or other context.

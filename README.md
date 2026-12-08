@@ -23,7 +23,7 @@ No game code or assets are included. You need your own copy of the game.
 
 <br>
 
-[Requirements](#requirements) | [Installation](#installation) | [Performance](#performance) | [Features](#features) | [Settings](#settings) | [Troubleshooting](#troubleshooting) | [Reporting bugs](#reporting-bugs) | [Credits](#credits) | [License](#license)
+[Requirements](#requirements) | [Installation](#installation) | [Performance](#performance) | [Features](#features) | [Settings](#settings) | [Troubleshooting](#troubleshooting) | [Opening issues](#opening-issues) | [Credits](#credits) | [License](#license)
 
 <br>
 
@@ -100,7 +100,7 @@ The game stores its settings, saves and diagnostics in `_rehooked_`:
 | `GOW3-F9-<date>_<time>.zip` | One F9 press in a debug launcher run, see [Reporting bugs](#reporting-bugs) |
 | `GOW3-glitch-<date>_<time>.zip` | A glitch the debug launcher collected by itself |
 | `GOW3-session-<date>_<time>.zip` | Diagnostics of a debug launcher run, written when the game closes normally |
-| `GOW3-crash-<date>_<time>.dmp` | Written when the game crashes, see [Reporting bugs](#reporting-bugs) |
+| `GOW3-crash-<date>_<time>.dmp` | Windows crash dump, see [Reporting bugs](#reporting-bugs) |
 
 A ZIP larger than 24 MB is split into `.part1.zip`, `.part2.zip` and so on.
 
@@ -314,19 +314,28 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 - To restore defaults, open **Options → Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
 - Windows Security reporting `gow3.exe` as `Trojan:Win32/Wacatac.B!ml` is a false positive that hit the small launchers of v0.1.5 to v0.2.1. Install the latest release, which no longer has them.
 
-## Reporting bugs
+## Opening issues
 
-Report problems on the [Issues](../../issues) page, after checking that yours isn't already there. The bug report form requires `gow3.log`, and a report that also comes with the debug dump is much easier to act on.
+Search [open and closed issues](../../issues?q=is%3Aissue) before filing. If the problem was reported before the current diagnostics were available, reproduce it on the [latest release](../../releases/latest) and add the new files to the existing issue.
 
-1. Start the game with `gow3_debug.cmd` (or `gow3.exe --debug`) on Windows or `gow3_debug.AppImage` on Linux. The game runs slower with diagnostics turned on.
-2. Reproduce the problem. If it is visual, press F9 while it is on screen. The game pauses for a moment while it records that frame, and **SAVING DEBUG DUMP** shows in the bottom-left corner. Wait until it says **DEBUG DUMP SAVED** before you close the game, or the dump loses that frame's images.
-3. Quit from the title menu, or close the window.
-4. Open `_rehooked_` and find `gow3.log`, the `GOW3-F9-<date>_<time>.zip` of each F9 press, the newest `GOW3-session-<date>_<time>.zip`, and any `GOW3-glitch-<date>_<time>.zip` of that run. A crash leaves no session ZIP; attach the `GOW3-crash-<date>_<time>.dmp` of that moment instead. Attach every `.part1.zip`, `.part2.zip`… of a split ZIP.
-5. Open an issue with those files attached, and describe:
-   - what happened and what you expected;
-   - where in the game it happens (a save from `_rehooked_/saves` made just before the problem helps);
-   - your settings;
-   - your CPU, GPU, driver version and operating system version.
+Use the **Bug or feature request** form and pick **Bug** or **Feature request** at the top. For a feature request, explain what is missing and how you would like it to work. Issues that skip these instructions, including bug reports missing required diagnostics, will be closed without review.
+
+### Reporting bugs
+
+1. Reproduce the problem on the [latest release](../../releases/latest). Use `gow3_debug.cmd` (or `gow3.exe --debug`) on Windows or `gow3_debug.AppImage` on Linux. The game runs slower with diagnostics turned on.
+2. For a visual bug, press **F9** while it is visible and wait for **DEBUG DUMP SAVED** in the bottom-left corner. If the game is still running, quit normally so it can write the session ZIP.
+3. Open `_rehooked_` next to `eboot.bin` and attach `gow3.log` and the applicable diagnostics from that run.
+
+   | What happened | What to attach |
+   | --- | --- |
+   | The game exited normally | `GOW3-session-<date>_<time>.zip` |
+   | You pressed F9 while the bug was visible | The resulting `GOW3-F9-<date>_<time>.zip` |
+   | The debug launcher captured a glitch automatically | Any `GOW3-glitch-<date>_<time>.zip` from that run |
+   | The game crashed on Windows | Put `GOW3-crash-<date>_<time>.dmp` in a `.zip` before uploading it. If the ZIP exceeds 25 MB, include a download link in **Anything else**. |
+
+   Attach every `.part1.zip`, `.part2.zip`, and so on if a capture was split. If the game could not generate an applicable diagnostic, explain what happened in **Describe it** and attach the files it did produce. A crash can prevent the session ZIP from being written.
+
+4. Fill in **GOW3rehooked version** with the exact version. In **Describe it**, say what happened, where it happens, the steps to reproduce it, and what you expected. In **System and settings**, include your CPU, GPU, driver version, operating system version, and any settings you changed. A save from `_rehooked_/saves` made just before the problem helps.
 
 In debug mode, press **F2** to freeze the game. Press **→** once per frame you want to advance, then press **F2** again to resume.
 
