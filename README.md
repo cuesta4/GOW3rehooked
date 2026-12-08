@@ -1,4 +1,4 @@
-<h1 align="center">GOW3rehooked</h1>
+<h1 align="center"><img src="assets/logo.png" alt="GOW3rehooked" width="600"></h1>
 
 <p align="center"><i>“Your pawn has failed you, Gaia. Perhaps you should have chosen the other one!”</i></p>
 
@@ -26,6 +26,8 @@ No game code or assets are included. You need your own copy of the game.
 <br>
 
 ## Requirements
+
+<p align="center"><img src="assets/minimum-requirements.png" alt="Minimum requirements: Intel Core 4th-gen (Haswell) or AMD Ryzen 1000 CPU, NVIDIA GeForce GTX 950 or AMD Radeon 5300 GPU, 16 GB RAM, 48 GB storage" width="80%"></p>
 
 | Component | Requirement |
 | --- | --- |
@@ -340,6 +342,7 @@ If you are asked for a more detailed capture, add `--debug=2` to the debug launc
 
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4) team, for the PS4 kernel, system library and loader work the system layer is built on.
 - kvicken, for the original resolution patches, extended here.
+- [StunnaStream](https://github.com/StunnaStream), for the amazing logo and the minimum requirements graphics.
 - Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
 
 ## License
