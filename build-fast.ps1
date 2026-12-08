@@ -17,7 +17,12 @@ $BuildType = if ($Release) { 'Release' } else { 'RelWithDebInfo' }
 $BuildSuffix = if ($IvyBridge) { '-ivybridge' } else { '' }
 if ($NoUpdater) { $BuildSuffix += '-no-updater' }
 $BuildDirectory = Join-Path $Root "build-fast\$BuildType$BuildSuffix"
-$GameDirectory = $env:GOW3_GAME_DIR  # the binaries are also copied there when set
+$GameDirectory = $env:GOW3_GAME_DIR
+if (-not $NoDeploy -and (-not $GameDirectory -or -not (Test-Path -LiteralPath $GameDirectory -PathType Container))) {
+    # An open terminal may still have the path from before the game was moved.
+    $userGameDirectory = [Environment]::GetEnvironmentVariable('GOW3_GAME_DIR', 'User')
+    if ($userGameDirectory) { $GameDirectory = $userGameDirectory }
+}
 $SdkDirectory = $env:GOW3_SDK_DIR    # EWDK, VulkanSDK, vcpkg and sccache-cache, when set
 $Names = @('gow3.exe')
 
