@@ -1,6 +1,8 @@
-<h1 align="center"><img src="assets/logo.png" alt="GOW3rehooked" width="600"></h1>
+<p align="center"><img src="assets/logo.png" alt="GOW3rehooked" width="600"></p>
 
 <p align="center"><i>“Your pawn has failed you, Gaia. Perhaps you should have chosen the other one!”</i></p>
+
+---
 
 ![God of War III Rehooked title menu](assets/screenshots/title-menu.png)
 
