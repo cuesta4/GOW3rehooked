@@ -14,11 +14,17 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <icm.h>
+#endif
 
 namespace Gow3::Hdr {
 namespace {
-constexpr float highlight_gain = 1.5f;
 constexpr double pq_m1 = 0.1593017578125, pq_m2 = 78.84375, pq_c1 = 0.8359375, pq_c2 = 18.8515625, pq_c3 = 18.6875;
 
 double EncodePq(double nits) {
@@ -42,6 +48,43 @@ vec3 pq_encode(vec3 nits) {
     return pow((pq_c1 + pq_c2 * p) / (1.0 + pq_c3 * p), vec3(pq_m2));
 }
 )";
+#ifdef _WIN32
+// Peak nits from the MHC2 tag of a Windows HDR calibration profile (ICC, big-endian, S15Fixed16 nits).
+std::optional<double> CalibrationPeak(const std::vector<std::uint8_t>& icc) {
+    constexpr std::uint32_t mhc2 = 0x4D484332;  // 'MHC2'
+    const auto u32 = [&](std::size_t at) {
+        return (std::uint32_t(icc[at]) << 24) | (std::uint32_t(icc[at + 1]) << 16) | (std::uint32_t(icc[at + 2]) << 8) | icc[at + 3];
+    };
+    if (icc.size() < 132) return std::nullopt;
+    for (std::size_t tag = 132, n = u32(128); n-- && tag + 12 <= icc.size(); tag += 12) {
+        const std::size_t at = u32(tag + 4);
+        if (u32(tag) == mhc2 && at + 20 <= icc.size() && u32(at) == mhc2) return std::int32_t(u32(at + 16)) / 65536.0;
+    }
+    return std::nullopt;
+}
+
+// Peak of the calibration profile that Windows associates with the window's monitor, if one exists.
+std::optional<double> CalibratedPeak(SDL_Window* window) {
+    using WcsDefaultProfile = BOOL(WINAPI*)(WCS_PROFILE_MANAGEMENT_SCOPE, PCWSTR, COLORPROFILETYPE, COLORPROFILESUBTYPE, DWORD, DWORD, LPWSTR);
+    static const auto wcs_default_profile = reinterpret_cast<WcsDefaultProfile>(GetProcAddress(LoadLibraryW(L"mscms.dll"), "WcsGetDefaultColorProfile"));
+    const auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!wcs_default_profile || !hwnd || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) return std::nullopt;
+    // The association is keyed by the monitor's class-instance key (...\Class\{4d36e96e-...}\000N), not by \\.\DISPLAYn.
+    DISPLAY_DEVICEW monitor{};
+    monitor.cb = sizeof(monitor);
+    wchar_t name[MAX_PATH]{};
+    if (!EnumDisplayDevicesW(info.szDevice, 0, &monitor, 0) ||
+        !wcs_default_profile(WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, monitor.DeviceKey, CPT_ICC, CPST_EXTENDED_DISPLAY_COLOR_MODE, 0, sizeof(name), name)) {
+        return std::nullopt;
+    }
+    wchar_t dir[MAX_PATH]{};
+    GetSystemWindowsDirectoryW(dir, MAX_PATH);
+    std::ifstream file(std::wstring(dir) + L"\\System32\\spool\\drivers\\color\\" + name, std::ios::binary);
+    return CalibrationPeak(std::vector<std::uint8_t>((std::istreambuf_iterator<char>(file)), {}));
+}
+#endif
 }
 
 bool DisplayAllowsHdr(SDL_Window* window) {
@@ -72,7 +115,8 @@ std::optional<Output> Select(SDL_Window* window, const Config& config, std::span
             return f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && f.format == packing;
         });
         if (candidate == formats.end()) continue;
-        Output hdr{*candidate, float(config.hdr_paper_white), float(config.hdr_peak)};
+        Output hdr{*candidate, float(config.hdr_paper_white), float(config.hdr_peak), 0.f};
+        const char* source = "config";
 #ifdef _WIN32
         // Windows reports white in scRGB's 80-nit units. Wayland's ratio can use another reference.
         if (config.hdr_auto) {
@@ -81,10 +125,20 @@ std::optional<Output> Select(SDL_Window* window, const Config& config, std::span
             const double white = reported(SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.f)) * 80.0;
             const double headroom = reported(SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.f));
             if (white > 80.0 || headroom > 1.0) hdr.paper_white = float(std::round(std::clamp(white, 80.0, 500.0)));
-            if (headroom > 1.0) hdr.peak = float(std::round(std::clamp(white * headroom, 400.0, 10000.0)));
+            if (headroom > 1.0) {
+                hdr.peak = float(std::round(std::clamp(white * headroom, 400.0, 10000.0)));
+                source = "Windows";
+            }
+            // The calibration profile holds the peak the user measured; it overrides the EDID-based value.
+            if (const auto calibrated = CalibratedPeak(window)) {
+                hdr.peak = float(std::clamp(*calibrated, 400.0, 10000.0));
+                source = "calibration profile";
+            }
         }
 #endif
-        Log(std::format("HDR10 enabled: paper white {:.0f} nits, peak {:.0f} nits", hdr.paper_white, hdr.peak));
+        // Source top is 1.25x the display peak, so the BT.2390 shoulder rolls highlights into the peak.
+        hdr.highlight_gain = std::min(1.25f * hdr.peak, 10000.f) / hdr.paper_white;
+        Log(std::format("HDR10 enabled: paper white {:.0f} nits, peak {:.0f} nits ({})", hdr.paper_white, hdr.peak, source));
         return hdr;
     }
     Log("HDR10 unavailable: Vulkan exposes no 10-bit Rec.2020 PQ surface format; using SDR");
@@ -94,10 +148,10 @@ std::optional<Output> Select(SDL_Window* window, const Config& config, std::span
 // Boost highlights in linear light, then apply the BT.2390 shoulder to the brightest channel in PQ.
 // One scale factor per pixel preserves hue. With this knee the Hermite shoulder reduces to 1 - (1 - t)^3.
 std::string GameShader(const Output& hdr) {
-    const double source_pq = EncodePq(hdr.paper_white * highlight_gain);
+    const double source_pq = EncodePq(hdr.paper_white * hdr.highlight_gain);
     return std::string(shader_pq) + std::format(
-        "const float paper_white = {:.1f}, highlight_gain = {:.1f}, source_pq = {:.9f}, max_lum = {:.9f};\n",
-        hdr.paper_white, highlight_gain, source_pq, EncodePq(hdr.peak) / source_pq) + R"(
+        "const float paper_white = {:.1f}, highlight_gain = {:.6f}, source_pq = {:.9f}, max_lum = {:.9f};\n",
+        hdr.paper_white, hdr.highlight_gain, source_pq, EncodePq(hdr.peak) / source_pq) + R"(
 float pq_decode(float pq) {
     float p = pow(pq, 1.0 / pq_m2);
     return 10000.0 * pow(max(p - pq_c1, 0.0) / (pq_c2 - pq_c3 * p), 1.0 / pq_m1);
@@ -154,7 +208,7 @@ void DecodeCapture(const Output& hdr, const std::uint8_t* pixels, std::span<std:
         for (size_t i = 0; i < lut.size(); ++i) lut[i] = float(DecodePq(double(i) / 1023.0));
         return lut;
     }();
-    const double source_pq = EncodePq(hdr.paper_white * highlight_gain);
+    const double source_pq = EncodePq(hdr.paper_white * hdr.highlight_gain);
     const double max_lum = EncodePq(hdr.peak) / source_pq;
     const double knee = 1.5 * max_lum - 0.5;
     const double knee_nits = max_lum < 1.0 ? DecodePq(knee * source_pq) : hdr.peak;

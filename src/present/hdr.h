@@ -16,6 +16,7 @@ struct Output {
     VkSurfaceFormatKHR format;
     float paper_white;
     float peak;
+    float highlight_gain;  // Source top = paper_white * highlight_gain; set by Select.
 };
 
 bool DisplayAllowsHdr(SDL_Window* window);
