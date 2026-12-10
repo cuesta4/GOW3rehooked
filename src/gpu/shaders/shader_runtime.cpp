@@ -439,7 +439,7 @@ ShaderRef Renderer::Impl::Translated(Gcn::Stage stage, u64 prog, const CpuRead& 
     if (const auto* m = memo.Find(key)) return out_mask = m->second, m->first;
     // First use of this variant on the thread (translated now, found in the cache or made ready ahead by Discover or a
     // warm pass): kept as a recipe for the AOT.
-    if (!stats.trace && !p.in.probe && !p.in.boom && !p.in.frag_scale) Recipes::Instance().Note(key, p.in, p.spec, ShaderCache::Instance().Contains(key));
+    if (!stats.trace && !p.in.probe && !p.in.boom) Recipes::Instance().Note(key, p.in, p.spec, ShaderCache::Instance().Contains(key));
     {
         std::shared_lock lock(prog_lock);
         if (found()) return memo[key] = {shaders.find(key)->second, out_mask}, shaders.find(key)->second;
@@ -536,7 +536,7 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     p.stencil_resolve = stage == Gcn::Stage::Pixel && pm.hash == Gcn::MotionVectorResolveCodeHash();
     p.dof_composite = stage == Gcn::Stage::Pixel && pm.orb_hash == kDofCompositeOrbHash;
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
-    p.scene_resolve = stage == Gcn::Stage::Pixel && (pm.orb_hash == kSceneResolveOrbHash || pm.orb_hash == kSceneResolve1xOrbHash);
+    p.scene_resolve = stage == Gcn::Stage::Pixel && IsSceneResolve(pm.orb_hash);
     p.velocity_resolve = stage == Gcn::Stage::Pixel && IsDlaaVelocityResolve(pm.orb_hash);
     p.orb_hash = pm.orb_hash;
     Gcn::Input& in = p.in;

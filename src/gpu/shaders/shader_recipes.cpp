@@ -43,7 +43,8 @@ Gcn::Input Recipe::Input() const {
     in.blend_interlock = h.reserved & 0xFFFFu;
     in.no_storage_read_nofmt = (h.reserved >> 16 & 1) != 0;
     in.no_float_controls = (h.reserved >> 17 & 1) != 0;
-    in.object_motion = std::uint16_t(h.reserved >> 18);
+    in.object_motion = std::uint16_t(h.reserved >> 18 & 0x1FFFu);
+    in.frag_scale = h.reserved & kRecipeFragScaled ? Recipes::frag_scale : 0;
     in.ps_input_ena = h.ps_input_ena, in.ps_input_addr = h.ps_input_addr, in.col_format = h.col_format;
     std::memcpy(in.ps_input_cntl, h.cntl, sizeof(h.cntl)), std::memcpy(in.threads, h.threads, sizeof(h.threads));
     std::memcpy(in.mrt_class, h.mrt_class, 8), std::memcpy(in.mrt_map, h.mrt_map, 8);
@@ -75,7 +76,7 @@ Recipe Recipe::From(const Gcn::Input& in, std::uint64_t code_hash, std::uint64_t
     std::memcpy(h.mrt_class, in.mrt_class, 8), std::memcpy(h.mrt_map, in.mrt_map, 8);
     h.nspec = std::uint16_t(spec.size()), h.stage = std::uint8_t(in.stage), h.rect = in.rect;
     h.reserved = (in.blend_interlock & 0xFFFFu) | (in.no_storage_read_nofmt ? (1u << 16) : 0u) | (in.no_float_controls ? (1u << 17) : 0u) |
-                 (std::uint32_t(in.object_motion) << 18);
+                 (std::uint32_t(in.object_motion & 0x1FFFu) << 18) | (in.frag_scale ? kRecipeFragScaled : 0u);
     for (const Gcn::SlotSpec& s : spec) r.spec.push_back(Gcn::Pack(s));
     return r;
 }
@@ -85,9 +86,9 @@ Recipes& Recipes::Instance() {
     return r;
 }
 
-void Recipes::Configure(const std::filesystem::path& dir, unsigned scene_log2) {
+void Recipes::Configure(const std::filesystem::path& dir, unsigned scene_log2, std::uint64_t sr_frag_scale) {
     std::scoped_lock l(lock);
-    sample_log2 = scene_log2;
+    sample_log2 = scene_log2, frag_scale = sr_frag_scale;
     std::filesystem::create_directories(dir);
     const auto path = dir / (PieceHash::UsesAes() ? "recipes-hash2-aes.bin" : "recipes-hash2-xxh.bin");
     std::uintmax_t good = 8;  // end of the last whole record
@@ -177,7 +178,8 @@ void Recipes::Report() const {
 }
 
 void Recipes::Note(std::uint64_t key, const Gcn::Input& in, std::span<const Gcn::SlotSpec> spec, bool cached) {
-    if (!enabled) return;
+    // A scaled variant other than the session's SR scale could not rebuild its key from the recipe.
+    if (!enabled || (in.frag_scale && in.frag_scale != frag_scale)) return;
     std::scoped_lock l(lock);
     if (!keys.insert(key).second) return;
     ++fresh, fresh_cached += cached;
@@ -236,7 +238,7 @@ std::vector<GraphicsPipelineKey> Recipes::Pipelines(bool no_storage_read_nofmt, 
     std::unordered_map<std::uint64_t, Local> local{{kClearRectVsKey, {kClearRectVsKey, false}}};  // Id -> this GPU's variant
     local.reserve(variants.size() + 1);
     for (const Recipe& r : variants)
-        if (interlock || !(r.h.reserved & 0xFFFFu)) local.try_emplace(r.Id(), Local{KeyOf(r, no_storage_read_nofmt, no_float_controls), HoldsSamples(r)});
+        if ((interlock || !(r.h.reserved & 0xFFFFu)) && (frag_scale || !(r.h.reserved & kRecipeFragScaled))) local.try_emplace(r.Id(), Local{KeyOf(r, no_storage_read_nofmt, no_float_controls), HoldsSamples(r)});
     std::vector<GraphicsPipelineKey> out;
     out.reserve(kept.size());
     for (const PipelineRecipe& p : kept) {

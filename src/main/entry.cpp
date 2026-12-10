@@ -339,7 +339,16 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             // made from its SPIR-V (all GPU-assisted validation can instrument).
             if (!std::getenv("GOW3_NO_SHADER_CACHE")) {
                 Gpu::ShaderCache::Instance().Configure(app / PortDir::ShaderCache, aot ? Gpu::CacheKind::Aot : Gpu::CacheKind::Jit);
-                Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(EffectiveMsaa(config)));
+                // DLSS SR: the guest/display ratio a pixel shader drawing into a display target scales its position by (as
+                // the renderer computes it from the display target), which its recipes rebuild with.
+                std::uint64_t sr_frag = 0;
+                if (config.anti_aliasing == AntiAliasing::Dlss) {
+                    const auto [render_w, render_h] = RenderSize(config);
+                    const float out_w = float(Resolutions[config.resolution].width), out_h = float(Resolutions[config.resolution].height);
+                    if (std::uint32_t(out_w) != render_w || std::uint32_t(out_h) != render_h)
+                        sr_frag = std::bit_cast<std::uint32_t>(float(render_w) / out_w) | std::uint64_t(std::bit_cast<std::uint32_t>(float(render_h) / out_h)) << 32;
+                }
+                Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(EffectiveMsaa(config)), sr_frag);
             }
             Gpu::Aot::game_directory = game;
             Gpu::Aot::lazy = config.lazy_aot;

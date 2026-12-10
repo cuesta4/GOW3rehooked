@@ -563,7 +563,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (sr_possible && !block_now && draw_ps_addr) {
         auto [it, fresh] = orb_hash_cache.try_emplace(draw_ps_addr, 0);
         if (fresh) it->second = OrbShaderHash(draw_ps_addr, cpu);
-        resolve_ps = it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash;
+        resolve_ps = IsSceneResolve(it->second);
     }
     for (u32 k = 0; k < 8 && mode == 1; ++k) {
         const u32* cb = &ctx[0x318 + k * 15];

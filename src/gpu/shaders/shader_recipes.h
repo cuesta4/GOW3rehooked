@@ -25,8 +25,11 @@ struct RecipeHead {
     std::uint8_t mrt_class[8], mrt_map[8];
     std::uint16_t nspec;  // slots' Pack words follow
     std::uint8_t stage, rect;
+    // Low 16 bits: blend_interlock; bit 16: no_storage_read_nofmt; 17: no_float_controls; 18..30: object_motion;
+    // 31: DLSS SR fragment scale (the session's, Recipes::frag_scale).
     std::uint32_t reserved = 0;
 };
+inline constexpr std::uint32_t kRecipeFragScaled = 1u << 31;
 struct Recipe {
     RecipeHead h;
     std::vector<std::uint64_t> spec;
@@ -59,7 +62,9 @@ class Recipes {
 public:
     static Recipes& Instance();
     // Loads recipes from `dir` (created if missing); until then nothing is recorded. `sample_log2`: the scene's sample count.
-    void Configure(const std::filesystem::path& dir, unsigned sample_log2);
+    // `sr_frag_scale`: Gcn::Input::frag_scale of this session's DLSS SR (0: no SR), what scaled recipes rebuild with.
+    void Configure(const std::filesystem::path& dir, unsigned sample_log2, std::uint64_t sr_frag_scale = 0);
+    static inline std::uint64_t frag_scale = 0;  // set by Configure, before the AOT and the JIT read recipes
     // A draw needs the translation `key` of `in` (code and fetch set) with `spec`: kept once, written at the next flush. `cached`: the
     // shader cache already holds it (a new recipe that is cached was built by the AOT's contract: its hit rate).
     void Note(std::uint64_t key, const Gcn::Input& in, std::span<const Gcn::SlotSpec> spec, bool cached);

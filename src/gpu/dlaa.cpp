@@ -437,6 +437,9 @@ void Renderer::Impl::BeginDlaaFrame() {
         }
     }
     if (stats.replay) return;
+    // A submission without an evaluation (no scene resolve: a menu or screen the resolve list misses) would leave the
+    // camera jittering with nothing to resolve it.
+    if (!std::exchange(dlaa.evaluated, false)) Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now();
     if (dlaa.last_begin.time_since_epoch().count()) {
         const double ms = std::chrono::duration<double, std::milli>(now - dlaa.last_begin).count();
@@ -505,7 +508,7 @@ bool Renderer::Impl::DlaaResolveDraw(const CpuRead& cpu) {
     if (!ps_addr) return false;
     auto [it, fresh] = orb_hash_cache.try_emplace(ps_addr, 0);
     if (fresh) it->second = OrbShaderHash(ps_addr, cpu);
-    if (it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash) return dlaa.walk_resolved = true, RedirectChanged(), true;
+    if (IsSceneResolve(it->second)) return dlaa.walk_resolved = true, RedirectChanged(), true;
     return IsDlaaVelocityResolve(it->second);
 }
 
@@ -722,6 +725,16 @@ void Renderer::Impl::DlaaEvaluate() {
     // NGX evaluation: render resolution in, output resolution out in SR (native in DLAA), the applied jitter in
     // render pixels, history kept unless reset (feature creation -- an output-size change recreates it -- or a cut).
     const bool reset = created || !dlaa.have_last || camera.seq != dlaa.last_seq + 1 || !MatricesNear(camera.prev, dlaa.last_cur);
+    if (reset && !created && dlaa.have_last) {  // a reset rebuilds the output from this frame alone: count them by cause
+        const bool gap = camera.seq != dlaa.last_seq + 1;
+        (gap ? dlaa.resets_gap : dlaa.resets_cut)++;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - dlaa.resets_since >= std::chrono::seconds(2)) {
+            Gow3::Log(std::format("DLAA: history reset {} times since the last report ({} camera snapshots skipped or repeated, {} camera cuts; "
+                                  "last: snapshot {} after {})", dlaa.resets_gap + dlaa.resets_cut, dlaa.resets_gap, dlaa.resets_cut, camera.seq, dlaa.last_seq));
+            dlaa.resets_gap = dlaa.resets_cut = 0, dlaa.resets_since = now;
+        }
+    }
     {
         if (!color_view) {
             Barrier(cmd, true);
@@ -776,7 +789,7 @@ void Renderer::Impl::DlaaEvaluate() {
         BeginDisplayRedirect(scene);  // from here the scene's flip buffer stands redirected to the display target
     } else
         Add(hz.w, scene.t.img), Barrier(cmd, true);  // before what follows draws over the scene or samples it
-    dlaa.last_seq = camera.seq, dlaa.have_last = true;
+    dlaa.last_seq = camera.seq, dlaa.have_last = true, dlaa.evaluated = true;
     std::memcpy(dlaa.last_cur, camera.cur, sizeof(dlaa.last_cur));
     Gow3::DlaaCapture::jitter_ready.store(true, std::memory_order_relaxed);
 }

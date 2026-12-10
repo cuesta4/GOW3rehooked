@@ -1503,6 +1503,9 @@ struct Renderer::Impl {
         float last_cur[16]{};
         std::chrono::steady_clock::time_point last_begin{};
         bool logged_no_depth = false, logged_no_snap = false, logged_no_anchor = false;
+        bool evaluated = false;  // this submission reached the evaluation (else the next frame's camera is not jittered)
+        u32 resets_gap = 0, resets_cut = 0;          // history resets since resets_since (logged at most every 2 s)
+        std::chrono::steady_clock::time_point resets_since{};
     } dlaa;
     bool SetupDlaa();
     void DestroyDlaa();

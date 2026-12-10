@@ -59,9 +59,13 @@ inline constexpr u64 kDofCompositeOrbHash = 0x1b4f84d1cc5f5f9eULL;
 inline constexpr u64 kLinearCopyCsOrbHash = 0xccdebd80f02a77aaULL;
 // The scene's MSAA resolve: fog and tone mapping per sample, then their average (cb0: the LDR scene, cb1: HDR / 8 for the
 // luminance and the bloom). It samples the multisampled depth and color; transparents, particles and post come after it.
-// Without MSAA, its single-sampled variant does the same.
+// Without MSAA, its single-sampled variant does the same; the title menu's has no fog (R_FX.WAD, next to it).
 inline constexpr u64 kSceneResolveOrbHash = 0x475a4146e3a74097ULL;
 inline constexpr u64 kSceneResolve1xOrbHash = 0x636d699dd969e8ffULL;
+inline constexpr u64 kSceneResolve1xNoFogOrbHash = 0x9b45493e45544d1dULL;
+constexpr bool IsSceneResolve(u64 orb_hash) {
+    return orb_hash == kSceneResolveOrbHash || orb_hash == kSceneResolve1xOrbHash || orb_hash == kSceneResolve1xNoFogOrbHash;
+}
 struct Compiled {
     VkShaderEXT s = VK_NULL_HANDLE;        // Tier 1 (Objects)
     VkShaderModule mod = VK_NULL_HANDLE;   // Tiers 2/3 graphics stage

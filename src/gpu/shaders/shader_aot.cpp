@@ -188,7 +188,10 @@ void Renderer::Impl::AotBuild() {
     // What the recipes met orders the lazy AOT's work: their variants' keys (with the contract's PS variants of the programs
     // they met, added below) and their PS programs' code.
     std::unordered_set<u64> met_keys, met_ps;
-    std::erase_if(recipes, [&](Recipe& r) { return r.Adapt(no_srnf, no_fc), !met_keys.insert(r.Key()).second; });
+    // DLSS SR's scaled variants rebuild with this session's scale: none without SR.
+    std::erase_if(recipes, [&](Recipe& r) {
+        return (!Recipes::frag_scale && (r.h.reserved & kRecipeFragScaled)) || (r.Adapt(no_srnf, no_fc), !met_keys.insert(r.Key()).second);
+    });
     for (const Recipe& r : recipes) if (r.h.stage == u8(Gcn::Stage::Pixel)) met_ps.insert(r.h.code_hash);
     const auto note_met = [&](const Recipe& r, u64 key) {
         if (r.h.stage == u8(Gcn::Stage::Pixel) && met_ps.contains(r.h.code_hash)) met_keys.insert(key);
