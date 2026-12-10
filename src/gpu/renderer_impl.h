@@ -905,6 +905,7 @@ struct Renderer::Impl {
     struct Prepared {
         Gcn::Input in;
         bool motion_blur = false;
+        bool velocity_resolve = false;
         bool stencil_resolve = false;
         bool dof_composite = false;
         bool linear_copy = false;
@@ -1405,13 +1406,14 @@ struct Renderer::Impl {
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
         VkSampler point = VK_NULL_HANDLE;
-        Tex mv, output;                              // RG16F motion, the scene format's DLAA output (both of the scene's size)
+        Tex mv, output;                              // RG16F motion, RGBA8 UNORM DLAA output (both of the scene's size)
+        Target objects{};                           // private second attachment of the game's VelocityPass
+        u64 velocity_base = 0;                      // guest velocity target initialized in this submission
         VkImageView depth_view = VK_NULL_HANDLE;     // sampled view of the resolved depth target (by base and image)
         u64 depth_view_base = 0;
         VkImage depth_view_img = VK_NULL_HANDLE;
         u32 size = 0;                                // width | height << 16 of mv/output
-        u64 feat_w = 0, feat_h = 0;                  // the feature's size and output format (recreated when they change)
-        VkFormat feat_fmt = VK_FORMAT_UNDEFINED;
+        u64 feat_w = 0, feat_h = 0;                  // the feature's size (recreated when it changes)
         bool feature = false;
         u32 eval_fails = 0;
         Gow3::DlaaCapture::Snapshot camera;
@@ -1426,6 +1428,9 @@ struct Renderer::Impl {
     bool SetupDlaa();
     void DestroyDlaa();
     void BeginDlaaFrame();
+    void BeginDlaaVelocityPass(const Target& velocity);
+    static bool IsDlaaVelocityResolve(u64 shader);
+    u16 DlaaMotionExport(Gcn::Stage stage, u64 shader) const;
     // Right after the resolve draw (from SceneResolved): motion generation, NGX evaluation into `output`, copy back.
     void DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip);
     bool DlaaResolveDraw(const CpuRead& cpu);  // the walk: is this draw the scene resolve (record it serially)?

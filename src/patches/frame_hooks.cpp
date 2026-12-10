@@ -189,7 +189,11 @@ void PS4_SYSV_ABI OnPrepareMotion(u64 resolve, u64 camera) {
     std::memcpy(snapshot.cur, cur, sizeof(snapshot.cur));
     std::memcpy(snapshot.prev, prev, sizeof(snapshot.prev));
     TranslateClip(snapshot.cur, {-jitter.x, -jitter.y});
-    if (std::memcmp(prev, last_cur, sizeof(last_cur)) == 0) TranslateClip(snapshot.prev, {-last_jitter.x, -last_jitter.y});
+    if (std::memcmp(prev, last_cur, sizeof(last_cur)) == 0) {
+        TranslateClip(snapshot.prev, {-last_jitter.x, -last_jitter.y});
+        snapshot.prev_jitter_x = last_jitter.x;
+        snapshot.prev_jitter_y = last_jitter.y;
+    }
     snapshot.jitter_x = jitter.x;
     snapshot.jitter_y = jitter.y;
     std::memcpy(last_cur, cur, sizeof(last_cur));

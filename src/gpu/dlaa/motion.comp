@@ -10,21 +10,57 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D depthTex;
 layout(set = 0, binding = 1, rg16f) uniform image2D mvOut;
+layout(set = 0, binding = 2) uniform sampler2D objectMotion;
 layout(push_constant) uniform Push {
-    mat4 invCur;    // inverse of the current view-projection
-    mat4 prevVP;    // previous view-projection
+    mat4 reprojection; // previous view-projection times inverse of current view-projection
     vec2 size;      // render size in pixels
     vec2 jitNdc;    // viewport jitter in NDC: (-2*jx/W, +2*jy/H) for a (+jx, +jy) pixel offset
+    vec2 objectJitter; // current minus previous projection jitter, in NDC
     float zRemap;
-    float pad;
+    uint hasObjects;
 };
+
+vec4 objectSample(vec2 uv, float depth) {
+    // The native pass rasterizes at half resolution. Reject a vector from another surface, even
+    // when the half-res silhouette crosses the current pixel in the full-res depth buffer.
+    ivec2 extent = textureSize(objectMotion, 0);
+    vec2 texel = uv * vec2(extent) - 0.5;
+    vec4 nearest = texelFetch(objectMotion, clamp(ivec2(floor(texel + 0.5)), ivec2(0), extent - 1), 0);
+    if (nearest.a <= 0.5) return vec4(0.0);
+    float logDepth = log2(max(1.0 - depth, 1.e-7));
+    if (abs(nearest.z - logDepth) < 0.06) return nearest;
+    vec4 best = vec4(0.0);
+    float bestDiff = 0.06;
+    ivec2 lo = ivec2(floor(texel));
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            vec4 candidate = texelFetch(objectMotion, clamp(lo + ivec2(x, y), ivec2(0), extent - 1), 0);
+            float diff = abs(candidate.z - logDepth);
+            if (candidate.a > 0.5 && diff < bestDiff) {
+                best = candidate;
+                bestDiff = diff;
+            }
+        }
+    }
+    return best;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(size.x) || px.y >= int(size.y)) return;
     float d = texelFetch(depthTex, px, 0).x;
-    vec2 ndc = vec2((float(px.x) + 0.5) / size.x * 2.0 - 1.0, 1.0 - (float(px.y) + 0.5) / size.y * 2.0) + jitNdc;
+    vec2 uv = (vec2(px) + 0.5) / size;
+    if (hasObjects != 0) {
+        vec4 object = objectSample(uv, d);
+        if (object.a > 0.5 && !any(isnan(object.xy)) && !any(isinf(object.xy))) {
+            vec2 pixels = (objectJitter - object.xy) * size * vec2(0.5, -0.5);
+            imageStore(mvOut, px, vec4(clamp(pixels, vec2(-65504.0), vec2(65504.0)), 0.0, 0.0));
+            return;
+        }
+    }
+    vec2 ndc = uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0) + jitNdc;
     float z = zRemap > 0.5 ? d * 2.0 - 1.0 : d;
-    vec4 prev = prevVP * (invCur * vec4(ndc, z, 1.0));
+    vec4 prev = reprojection * vec4(ndc, z, 1.0);
     vec2 mv = vec2(0.0);
     if (abs(prev.w) > 1e-6) {
         vec2 delta = (prev.xy / prev.w - ndc) * size * vec2(0.5, -0.5);

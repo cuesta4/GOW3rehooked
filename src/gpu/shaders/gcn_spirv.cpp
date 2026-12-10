@@ -1597,6 +1597,19 @@ void Gen::Exp(const Inst& i) {
         }
         for (Id& x : c)
             if (!x) x = Zero(cls);
+        if (ps && in.object_motion && tgt == 0) {
+            const Id input = b.Global(Ptr(spv::StorageClassInput, tV4F), spv::StorageClassInput);
+            b.Decorate(input, spv::DecorationLocation, {2});
+            const Id raw = Ld(input, tV4F);
+            if (!gFragCoord) gFragCoord = Builtin(spv::StorageClassInput, tV4F, spv::BuiltInFragCoord, false);
+            const Id z = Extract(tF32, Ld(gFragCoord, tV4F), 2);
+            const Id log_depth = E(tF32, GLSLstd450Log2, FMax(FSub(CF(1.f), z), CF(1.e-7f)));
+            // Preserve the preceding object's vector wherever this material does not cover the pixel.
+            const Id coverage = SelF(FGt(c[3], CF(0.5f)), CF(1.f), CF(0.f));
+            b.Do(spv::OpStore, OutVar(gOut, 1, tV4F),
+                 R(spv::OpCompositeConstruct, tV4F, Extract(tF32, raw, 0), Extract(tF32, raw, 1), log_depth, coverage));
+            mrt_mask |= 2;
+        }
         const u32 m = in.mrt_map[tgt];
         b.Do(spv::OpStore, OutVar(gOut, tgt, V4(cls)), R(spv::OpCompositeConstruct, V4(cls), c[m & 3], c[m >> 2 & 3], c[m >> 4 & 3], c[m >> 6 & 3]));
         mrt_mask |= 1u << tgt;
@@ -1783,6 +1796,12 @@ void Gen::Op(const Inst& i, bool last, bool loop) {
 }
 
 void Gen::OneInst(const Inst& i, bool last, bool loop) {
+    if (!ps && in.object_motion && i.pc == in.object_motion) {
+        // The two NDC deltas are still signed floats in v5/v6 here, before the native blur's scale, clamp and bias.
+        const Id raw = R(spv::OpCompositeConstruct, tV4F, Fu(LdU(Vr(5))), Fu(LdU(Vr(6))), CF(0.f), CF(0.f));
+        b.Do(spv::OpStore, OutVar(gParam, 2, tV4F), raw);
+        params.insert(2);
+    }
     if (particle_distortion && distort_skip_srgb && i.pc >= 67 && i.pc <= 105) return;
     if (velocity_raw && i.pc >= velocity_encode && i.pc <= velocity_encode + 38) {
         if (i.pc == velocity_encode) for (u32 r = 1; r <= 3; ++r) St(Vr(r), LdU(Vr(r + 1)));

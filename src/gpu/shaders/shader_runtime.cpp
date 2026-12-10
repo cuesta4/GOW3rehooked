@@ -515,8 +515,10 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     p.dof_composite = stage == Gcn::Stage::Pixel && pm.orb_hash == kDofCompositeOrbHash;
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
     p.scene_resolve = stage == Gcn::Stage::Pixel && (pm.orb_hash == kSceneResolveOrbHash || pm.orb_hash == kSceneResolve1xOrbHash);
+    p.velocity_resolve = stage == Gcn::Stage::Pixel && IsDlaaVelocityResolve(pm.orb_hash);
     Gcn::Input& in = p.in;
     in.stage = stage, in.code = code, in.fetch = fetch, in.rsrc1 = rsrc1, in.rsrc2 = rsrc2;
+    in.object_motion = DlaaMotionExport(stage, pm.orb_hash);
     in.probe = stage == Gcn::Stage::Vertex && stats.trace && vertex_probe.buf && probes.size() < kProbes && stat_count < kProbes;
     in.boom = stage == Gcn::Stage::Vertex && boom_on && !stats.trace;
     in.rect = rect && stage == Gcn::Stage::Vertex;
@@ -631,6 +633,7 @@ u64 TranslationKey(u64 program_key, const Gcn::Input& in, std::span<const Gcn::S
         key = ::Gpu::PieceHash::ShaderKey(in.ps_input_cntl, sizeof(in.ps_input_cntl),
                                    ::Gpu::PieceHash::ShaderKey(&in.mrt_class, 16, key ^ in.ps_input_ena ^ (u64)in.ps_input_addr << 32 ^ in.col_format));
     if (in.blend_interlock) key = ::Gpu::PieceHash::ShaderKey(&in.blend_interlock, sizeof(in.blend_interlock), key);
+    if (in.object_motion) key ^= 0x4f424a4d4f54494full + in.object_motion;
     if (in.no_storage_read_nofmt) key ^= 0x53544F524E4F5244ull;
     if (in.no_float_controls) key ^= 0x464C544354524C30ull;
     return key;

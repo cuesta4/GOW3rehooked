@@ -800,6 +800,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const size_t vs_stored = draw_stored.size();
     const bool probe_vs = prep.in.probe;
     const bool clear_vs = rect_vs && ClearVs(prep.in.code);
+    const bool velocity_vs = prep.in.object_motion != 0;
     const bool shadow_quad = vs && prim == 6 && op == 0x2D && b[0] == 4 && instances <= 1 && mask0 == VK_COLOR_COMPONENT_B_BIT &&
                              !stats.trace && !boom_on && vs_const_patches.empty() && draw_stored.empty() && ShadowQuad(prep.pkey, prep.in, vs_table);
     vs_rts = draw_rts.size();
@@ -825,6 +826,13 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const bool scene_resolve = ps && prep.scene_resolve && !blend_mode && color[0] && color[0]->samples == 1;
     const u64 resolve_db_base = (u64)ctx[0x014] << 8;  // the resolve draw's DB target (DLAA's depth when bound_depth is not it)
     const Target* const resolve_depth = scene_resolve ? SampledDepth(vs_rts, *color[0]) : nullptr;
+    if (dlaa.on && prep.velocity_resolve && color[0]) BeginDlaaVelocityPass(*color[0]);
+    const bool object_motion = velocity_vs && ps && prep.in.object_motion && color_count == 1 && !blend_mode;
+    if (object_motion) {
+        color[1] = &dlaa.objects;
+        color_view[1] = dlaa.objects.t.view;
+        color_count = 2;
+    }
     if (blend_mode) {
         ps_table.push_back(blend_element);
         draw_rts.push_back({color[0]->t.img, true});
@@ -865,11 +873,19 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     BlendState& bs = blend_memo;
     if (color_count) {
-        u32 key[18]{bool(ps) | color_count << 9, target_mask};
+        u32 key[18]{bool(ps) | color_count << 9 | u32(object_motion) << 17, target_mask};
         for (u32 k = 0; k < color_count; ++k) key[0] |= u32(color[k] != nullptr) << (k + 1), key[2 + k] = ctx[0x1E0 + k], key[10 + k] = ctx[0x31C + k * 15];
         if (std::memcmp(bs.key, key, sizeof(key))) {
             std::memcpy(bs.key, key, sizeof(key)), bs.square = false, bs.square_color_mask = 0, bs.square_alpha_mask = 0, bs.unsupported = 0;
             for (u32 k = 0; k < color_count; ++k) {
+                if (object_motion && k == 1) {
+                    bs.blend[k] = true;
+                    bs.mask[k] = 0xf;
+                    bs.eq[k] = {VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                                VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+                    bs.square_blend[k] = false;
+                    continue;
+                }
                 const u32 bc = ctx[0x1E0 + k], info = ctx[0x31C + k * 15], nt = info >> 8 & 7;  // CB_COLOR_INFO NUMBER_TYPE: 0 UNORM, 6 SRGB
                 const bool sep = bc >> 29 & 1;
                 u32 cs = bc & 0x1F, cf = bc >> 5 & 7, cd = bc >> 8 & 0x1F, as = sep ? bc >> 16 & 31 : cs, af = sep ? bc >> 21 & 7 : cf,
@@ -897,7 +913,8 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (caps.path != ShaderPath::Objects) {
         raw_state.color_count = u8(color_count);
         for (u32 k = 0; k < color_count; ++k) {
-            raw_state.color_formats[k] = color_view[k] ? ColorFormat(ctx[0x318 + k * 15 + 4]) : VK_FORMAT_UNDEFINED;
+            raw_state.color_formats[k] = object_motion && k == 1 ? dlaa.objects.fmt :
+                                         color_view[k] ? ColorFormat(ctx[0x318 + k * 15 + 4]) : VK_FORMAT_UNDEFINED;
             raw_state.blend[k] = {u8(bs.blend[k] ? 1 : 0), u8(bs.mask[k]),
                                   u8(bs.eq[k].srcColorBlendFactor), u8(bs.eq[k].dstColorBlendFactor), u8(bs.eq[k].colorBlendOp),
                                   u8(bs.eq[k].srcAlphaBlendFactor), u8(bs.eq[k].dstAlphaBlendFactor), u8(bs.eq[k].alphaBlendOp)};
@@ -1256,7 +1273,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (!draw_stored.empty()) EndRendering(false), Barrier(cmd);
     else if (blend_mode) EndRendering();
     if (scene_resolve) SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
-    for (u32 k = 0; k < color_count; ++k)  // the blend memo holds this draw's masks up to color_count only
+    for (u32 k = 0; k < color_count - u32(object_motion); ++k)  // write back guest attachments only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
     WriteBack();
     Count(stats.draws);

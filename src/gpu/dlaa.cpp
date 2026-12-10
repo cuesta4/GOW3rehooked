@@ -15,8 +15,8 @@
 // Motion vectors are generated here at render resolution (dlaa/motion.comp) by reprojecting the
 // resolved depth with the guest camera's current and previous view-projections (published per pass
 // by the hook in patches/frame_hooks.cpp; gpu/dlaa_state.h), in pixels, current -> previous,
-// excluding jitter. The main camera applies the jitter and supplies the offset to NGX. The game's own half-resolution
-// velocity target is not used: it is 8-bit, biased and magnitude-clamped (research/dlss-plan.md).
+// excluding jitter. The game's VelocityPass overlays motion from its animated geometry using a second attachment with
+// the vectors before the native blur's clamp and encoding. The main camera supplies the sample offset to NGX.
 #include "gpu/renderer_impl.h"
 #include "gpu/dlaa_state.h"
 #include "main/host.h"
@@ -229,18 +229,19 @@ NgxResource NgxImageResource(VkImageView view, VkImage image, VkImageAspectFlags
     return r;
 }
 
-// The inverse of a column-major 4x4 (element (row, col) at [col * 4 + row]), or false when singular.
-bool Invert4(const float m[16], float inv[16]) {
+// Transform current clip space directly to previous clip space. Compose in double precision once
+// per frame instead of undoing and reapplying the view-projection in every pixel.
+bool Reproject(const float cur[16], const float prev[16], float transform[16]) {
     double a[4][8]{};
     for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) a[r][c] = m[c * 4 + r];
+        for (int c = 0; c < 4; ++c) a[r][c] = cur[c * 4 + r];
         a[r][4 + r] = 1.0;
     }
     for (int c = 0; c < 4; ++c) {
         int pivot = c;
         for (int r = c + 1; r < 4; ++r)
             if (std::fabs(a[r][c]) > std::fabs(a[pivot][c])) pivot = r;
-        if (std::fabs(a[pivot][c]) < 1e-12) return false;
+        if (!std::isfinite(a[pivot][c]) || std::fabs(a[pivot][c]) < 1e-12) return false;
         if (pivot != c)
             for (int k = 0; k < 8; ++k) std::swap(a[c][k], a[pivot][k]);
         for (int r = 0; r < 4; ++r) {
@@ -250,9 +251,15 @@ bool Invert4(const float m[16], float inv[16]) {
         }
     }
     for (int r = 0; r < 4; ++r) {
-        const double d = a[r][4 + r];
-        if (!std::isfinite(d) || d == 0.0) return false;
-        for (int c = 0; c < 4; ++c) inv[c * 4 + r] = float(a[r][4 + c] / d);
+        // The left half is diagonal after elimination. Normalize the inverse in the right half.
+        for (int c = 4; c < 8; ++c) a[r][c] /= a[r][r];
+    }
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            double v = 0.0;
+            for (int k = 0; k < 4; ++k) v += prev[k * 4 + r] * a[k][4 + c];
+            transform[c * 4 + r] = float(v);
+        }
     }
     return true;
 }
@@ -264,14 +271,14 @@ bool MatricesNear(const float* a, const float* b) {
 }
 
 struct DlaaPush {
-    float inv_cur[16];
-    float prev_vp[16];
+    float reprojection[16];
     float size[2];
     float jit_ndc[2];
+    float object_jitter[2];
     float z_remap;
-    float pad;
+    u32 has_objects;
 };
-static_assert(sizeof(DlaaPush) == 152);  // two mat4, two vec2, two floats (the shader's std430 push layout)
+static_assert(sizeof(DlaaPush) == 96);
 } // namespace
 
 void Renderer::SetDlaa(bool on) {
@@ -348,9 +355,10 @@ bool Renderer::Impl::SetupDlaa() {
     dlaa.ngx = ngx;
     // The motion pipeline (dlaa/motion.comp): sampled depth in, storage motion out, matrices by push constant.
     constexpr VkDescriptorType kSampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kStorage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    const VkDescriptorSetLayoutBinding bindings[]{{0, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {1, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    const VkDescriptorSetLayoutBinding bindings[]{{0, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {1, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                                  {2, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
     const VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2, bindings};
+                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (u32)std::size(bindings), bindings};
     if (vkCreateDescriptorSetLayout(dev, &sci, nullptr, &dlaa.set) != VK_SUCCESS) return fail("DLAA motion descriptor layout failed; DLAA is off");
     const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DlaaPush)};
     const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlaa.set, 1, &pc};
@@ -379,6 +387,7 @@ void Renderer::Impl::DestroyDlaa() {
     Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     if (dlaa.mv.img) FreeImage(dlaa.mv);
     if (dlaa.output.img) FreeImage(dlaa.output);
+    if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
     vkDestroyImageView(dev, dlaa.depth_view, nullptr);
     vkDestroyPipeline(dev, dlaa.motion, nullptr);
     vkDestroySampler(dev, dlaa.point, nullptr);
@@ -393,6 +402,7 @@ void Renderer::Impl::DestroyDlaa() {
 }
 
 void Renderer::Impl::BeginDlaaFrame() {
+    dlaa.velocity_base = 0;
     if (stats.replay) return;
     const auto now = std::chrono::steady_clock::now();
     if (dlaa.last_begin.time_since_epoch().count()) {
@@ -403,6 +413,57 @@ void Renderer::Impl::BeginDlaaFrame() {
     if (!dlaa.camera.seq) dlaa.have_last = false;
 }
 
+bool Renderer::Impl::IsDlaaVelocityResolve(u64 shader) {
+    return shader == 0x29966d1be34790b4ull || shader == 0xe26e97249596004cull;
+}
+
+u16 Renderer::Impl::DlaaMotionExport(Gcn::Stage stage, u64 shader) const {
+    if (!dlaa.on || !dlaa.velocity_base || (u64(ctx[0x318]) << 8) != dlaa.velocity_base || stats.trace || stats.replay) return 0;
+    // VelocityPass in R_FX.WAD. Each VS computes its signed delta into v5/v6 immediately before this instruction.
+    if (stage == Gcn::Stage::Vertex) switch (shader) {
+        case 0xd0b03eeba10c6e6bull: return 0x19d;
+        case 0xa985b11e202405f7ull: case 0xebbf041540b15f88ull: return 0x1a0;
+        case 0x3e2bd8e331e9cdf7ull: case 0x317bdf5d31e9cdf7ull: case 0xbcabf17831e9cdf7ull:
+        case 0xd5294e7831e9cdf7ull: case 0x8233449831e9cdf7ull: case 0x426f4a6f31e9cdf7ull: return 0x1b1;
+        case 0x51415aedfbdd4a71ull: case 0xd3342709fbdd4a71ull: case 0x13c8ec79fbdd4a71ull:
+        case 0x51ba4f0ffbdd4a71ull: case 0xdff2db6afbdd4a71ull: case 0x12c7abfffbdd4a71ull: return 0x1b2;
+        case 0x1f08886d834806eeull: case 0x1eb60177834806eeull: case 0xb9869329834806eeull: return 0x1ae;
+    }
+    if (stage == Gcn::Stage::Pixel) switch (shader) {
+        case 0xd0b03eebc03ffde3ull: case 0xa985b11ecc59e40aull: case 0xebbf0415cc59e40aull:
+        case 0x3e2bd8e369b01d95ull: case 0x51415aed69b01d95ull: case 0x317bdf5dbff45030ull: case 0xd3342709bff45030ull:
+        case 0xbcabf178d8d8ad32ull: case 0x13c8ec79d8d8ad32ull: case 0xd5294e78f998dd83ull: case 0x51ba4f0ff998dd83ull:
+        case 0x8233449894a76abfull: case 0xdff2db6a94a76abfull: case 0x426f4a6f48ae8d0dull: case 0x12c7abff48ae8d0dull:
+        case 0x1f08886d446b6ac0ull: case 0x1eb601771948aa34ull: case 0xb9869329f34011ceull: return 1;
+    }
+    return 0;
+}
+
+void Renderer::Impl::BeginDlaaVelocityPass(const Target& velocity) {
+    if (stats.trace || stats.replay || dlaa.velocity_base || velocity.samples != 1) return;
+    Target& out = dlaa.objects;
+    const bool fresh = !out.t.img || out.w != velocity.w || out.h != velocity.h;
+    if (fresh) {
+        if (out.t.img) graves.own.push_back(out.t);
+        out = {};
+        out.w = velocity.w, out.h = velocity.h, out.samples = 1;
+        out.fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        out.t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, out.fmt, out.w, out.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        if (!out.t.img) return;
+    }
+    EndRendering();
+    if (fresh) ToGeneral(cmd, out.t.img, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkClearColorValue clear{};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    TempLabel(cmd, "DLAA object motion clear");
+    vkCmdClearColorImage(cmd, out.t.img, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+    TempLabelEnd(cmd);
+    Barrier(cmd);
+    dlaa.velocity_base = velocity.base;
+}
+
 bool Renderer::Impl::DlaaResolveDraw(const CpuRead& cpu) {
     if (!dlaa.on || stats.trace) return false;
     if ((ctx[0x202] >> 4 & 7) != 1) return false;
@@ -410,7 +471,7 @@ bool Renderer::Impl::DlaaResolveDraw(const CpuRead& cpu) {
     if (!ps_addr) return false;
     auto [it, fresh] = orb_hash_cache.try_emplace(ps_addr, 0);
     if (fresh) it->second = OrbShaderHash(ps_addr, cpu);
-    return it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash;
+    return it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash || IsDlaaVelocityResolve(it->second);
 }
 
 void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip) {
@@ -420,6 +481,8 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     if (scene.fmt != VK_FORMAT_R8G8B8A8_UNORM && scene.fmt != VK_FORMAT_R8G8B8A8_SRGB) return;
     const auto& camera = dlaa.camera;
     if (dlaa.have_last && dlaa.last_seq == camera.seq) return;
+    // The camera jitters only while frames reach the evaluation below: a skipped frame would show it raw.
+    Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     if (!camera.seq) {
         if (!dlaa.logged_no_snap) {
             dlaa.logged_no_snap = true;
@@ -448,14 +511,15 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
         Gow3::Log(std::format("DLAA: depth for NGX is {:#x} ({}x{}, format {}, {} samples, via {})", z->base, z->w, z->h, int(z->fmt), z->samples,
                               bound == z ? "the resolve draw's depth" : "its DB target"));
     }
-    float inv_cur[16];
-    if (!Invert4(camera.cur, inv_cur)) {
+    DlaaPush push{};
+    if (!Reproject(camera.cur, camera.prev, push.reprojection)) {
         ngx->Fail("the current view-projection is not invertible; DLAA skipped this frame");
         return;
     }
     const u32 want_size = scene.w | scene.h << 16;
     bool fresh_images = false;
-    if (dlaa.size != want_size || !dlaa.mv.img || !dlaa.output.img || dlaa.feat_fmt != scene.fmt) {
+    // The flip buffers differ in format (UNORM and SRGB images); the output is UNORM for both, so only the size matters.
+    if (dlaa.size != want_size || !dlaa.mv.img || !dlaa.output.img) {
         for (Tex* t : {&dlaa.mv, &dlaa.output})
             if (t->img) graves.own.push_back(*t), *t = {};
         constexpr VkImageUsageFlags kOut = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -467,10 +531,9 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
         if (!dlaa.mv.img || !dlaa.output.img) {
             ngx->Fail("DLAA image allocation failed; DLAA is off");
             dlaa.on = false;
-            Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
             return;
         }
-        dlaa.size = want_size, dlaa.feat_fmt = scene.fmt, fresh_images = true;
+        dlaa.size = want_size, fresh_images = true;
     }
     if (!dlaa.depth_view || dlaa.depth_view_img != z->t.img || dlaa.depth_view_base != z->base) {
         if (dlaa.depth_view) graves.views.push_back(std::exchange(dlaa.depth_view, VK_NULL_HANDLE));
@@ -479,7 +542,6 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
         if (!dlaa.depth_view) {
             ngx->Fail("DLAA sampled depth view creation failed; DLAA is off");
             dlaa.on = false;
-            Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
             return;
         }
     }
@@ -509,7 +571,6 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
             ngx->feature = nullptr;
             ngx->Fail(std::format("DLSS feature creation failed (0x{:08x}); DLAA is off", r));
             dlaa.on = false;
-            Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
             Barrier(cmd, true);
             return;
         }
@@ -518,22 +579,23 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     }
     // Motion vectors from the depth reprojection.
     {
-        DlaaPush push{};
-        std::memcpy(push.inv_cur, inv_cur, sizeof(push.inv_cur));
-        std::memcpy(push.prev_vp, camera.prev, sizeof(push.prev_vp));
         push.size[0] = float(scene.w), push.size[1] = float(scene.h);
         push.jit_ndc[0] = -camera.jitter_x, push.jit_ndc[1] = -camera.jitter_y;
+        push.object_jitter[0] = camera.jitter_x - camera.prev_jitter_x;
+        push.object_jitter[1] = camera.jitter_y - camera.prev_jitter_y;
         push.z_remap = gl_clip ? 1.0f : 0.0f;
+        push.has_objects = dlaa.velocity_base != 0;
         vkCmdPushConstants(cmd, dlaa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push), dyn.pushed = false;
         constexpr VkImageLayout g = VK_IMAGE_LAYOUT_GENERAL;
-        const VkDescriptorImageInfo in[2]{{dlaa.point, dlaa.depth_view, g}, {VK_NULL_HANDLE, dlaa.mv.view, g}};
-        VkWriteDescriptorSet w[2];
-        for (u32 b = 0; b < 2; ++b)
+        const VkDescriptorImageInfo in[]{{dlaa.point, dlaa.depth_view, g}, {VK_NULL_HANDLE, dlaa.mv.view, g},
+                                         {dlaa.point, push.has_objects ? dlaa.objects.t.view : dlaa.depth_view, g}};
+        VkWriteDescriptorSet w[std::size(in)];
+        for (u32 b = 0; b < std::size(in); ++b)
             w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
                     b == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
         TempLabel(cmd, "DLAA motion");
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.motion);
-        PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, 2, w);
+        PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, (u32)std::size(w), w);
         vkCmdDispatch(cmd, (scene.w + 7) / 8, (scene.h + 7) / 8, 1);
         TempLabelEnd(cmd);
     }
@@ -571,7 +633,6 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
             if (++dlaa.eval_fails >= 3) {
                 Gow3::Log("DLAA: NGX evaluation failed repeatedly; DLAA is off, the scene renders without DLAA");
                 dlaa.on = false;
-                Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
             }
             Barrier(cmd, true);
             return;

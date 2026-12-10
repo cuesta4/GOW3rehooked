@@ -11,6 +11,7 @@ struct Snapshot {
     float cur[16]{};
     float prev[16]{};
     float jitter_x{}, jitter_y{};
+    float prev_jitter_x{}, prev_jitter_y{};
 };
 inline std::atomic<bool> jitter_ready{false};
 inline Snapshot pending;

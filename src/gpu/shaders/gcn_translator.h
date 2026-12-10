@@ -89,6 +89,7 @@ struct Input {
     std::uint8_t mrt_map[8]{0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4};
     std::uint32_t threads[3]{1, 1, 1};           // COMPUTE_NUM_THREAD_X/Y/Z
     std::uint32_t blend_interlock = 0;            // samples in low byte; bit 8 selects MAX
+    std::uint16_t object_motion = 0;             // VelocityPass: VS instruction before encoding, or 1 for the PS export
     bool probe = false;  // VS diagnostics: the first invocation stores gl_Position and gl_VertexIndex at res[slots..+1]
     std::uint32_t probe_pc = ~0u;  // registers stored after this instruction instead of at the position export
     bool boom = false;  // VS counts exploded positions (first index, its loads, gl_Position) at res[slots..+1] (live)
