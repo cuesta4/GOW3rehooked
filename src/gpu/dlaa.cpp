@@ -94,7 +94,8 @@ using NgxDestroyParamsFn = NgxResult (*)(NgxParameter*);
 using NgxCreateFn = NgxResult (*)(VkDevice, VkCommandBuffer, int feature, NgxParameter*, NgxHandle**);
 using NgxEvaluateFn = NgxResult (*)(VkCommandBuffer, const NgxHandle*, const NgxParameter*, void* progress_callback);
 using NgxReleaseFn = NgxResult (*)(NgxHandle*);
-using NgxShutdownFn = NgxResult (*)(VkDevice);
+// The core's export, unlike the SDK header's wrapper, also writes a 32-bit value through its second argument.
+using NgxShutdownFn = NgxResult (*)(VkDevice, std::uint32_t*);
 
 // NVSDK_NGX_Parameter's Set/Get overloads reached through its vtable. The slot order differs between
 // the MSVC-laid-out Windows core and the Itanium-layout Linux core; this build may use either ABI
@@ -228,7 +229,7 @@ struct NgxState {
         params = nullptr;
         if (capabilities && destroy_parameters) destroy_parameters(capabilities);
         capabilities = nullptr;
-        if (initialized && shutdown && dev) shutdown(dev);
+        if (std::uint32_t out = 0; initialized && shutdown && dev) shutdown(dev, &out);
         initialized = false;
 #ifdef _WIN32
         if (core) FreeLibrary(core);
