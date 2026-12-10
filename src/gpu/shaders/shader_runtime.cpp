@@ -341,8 +341,9 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
         if (n + k <= kInputs) std::memcpy(inputs + n, w, k * 4);
         n += k;
     };
-    const u32 head[7]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend};
-    put(head, 7);
+    const float sr_bias = SrBiasNow();  // SR scene bias: in the inputs, so Recent reuses only same-bias sampler elements
+    const u32 head[8]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend, std::bit_cast<u32>(sr_bias)};
+    put(head, 8);
     if (stage == Gcn::Stage::Pixel) {  // input enables, COL_FORMAT, the 8 CB_COLOR*_INFO (15 registers apart), input controls
         const u32 ps[11]{ctx[0x1B3], ctx[0x1B4], ctx[0x1C5], ctx[0x31C], ctx[0x32B], ctx[0x33A], ctx[0x349], ctx[0x358], ctx[0x367], ctx[0x376], ctx[0x385]};
         put(ps, 11), put(&ctx[0x191], 32);
@@ -371,16 +372,33 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
             }
     Specify(stage, p);
     bool subs = false, keep = !stats.trace && n <= kInputs;
-    slot_used.clear();
-    for (size_t k = 0; k < p.slots->size(); ++k) {
-        const auto& slot = (*p.slots)[k];
-        const bool tex = p.desc[k] && slot.kind != Gcn::SlotKind::Sampler;
-        tex_sub = 0;
-        const u32 e = !p.desc[k] ? 0 : tex ? Texture(p.desc[k], p.spec[k], slot.kind == Gcn::SlotKind::Storage, p.stencil_resolve) : Sampler(p.desc[k]);
-        table.push_back(e), slot_used.push_back(tex ? tex_used : MemoTex{nullptr, e, VK_NULL_HANDLE, 0}), keep &= !tex || tex_keep;
-        if (tex_sub)  // the slot samples part of its image: one variant of the program (the extents come from the T# and the image)
-            p.spec[k].part = true, subs = true;
-    }
+    slot_used.assign(p.slots->size(), {});
+    slot_elems.assign(p.slots->size(), 0);
+    // Texture/storage slots first (pass 0), samplers after (pass 1): a sampler then knows whether the textures it
+    // samples are render targets, which the SR scene bias must not touch (shadow/depth/post inputs).
+    for (int pass = 0; pass < 2; ++pass)
+        for (size_t k = 0; k < p.slots->size(); ++k) {
+            const auto& slot = (*p.slots)[k];
+            const bool smp = slot.kind == Gcn::SlotKind::Sampler;
+            if ((pass == 1) != smp) continue;
+            tex_sub = 0;
+            u32 e = 0;
+            if (p.desc[k] && !smp) {
+                e = Texture(p.desc[k], p.spec[k], slot.kind == Gcn::SlotKind::Storage, p.stencil_resolve);
+                slot_used[k] = tex_used, keep &= tex_keep;
+                if (tex_sub)  // the slot samples part of its image: one variant of the program (the extents come from the T# and the image)
+                    p.spec[k].part = true, subs = true;
+            } else if (p.desc[k]) {
+                float sbias = sr_bias;
+                if (k < 64)
+                    for (size_t j = 0; j < p.slots->size() && sbias; ++j)
+                        if ((*p.slots)[j].kind == Gcn::SlotKind::Texture && ((*p.slots)[j].samplers >> k & 1) && slot_used[j].target) sbias = 0;
+                e = Sampler(p.desc[k], sbias);
+                slot_used[k] = {nullptr, e, VK_NULL_HANDLE, 0};
+            }
+            slot_elems[k] = e;
+        }
+    for (size_t k = 0; k < p.slots->size(); ++k) table.push_back(slot_elems[k]);
     if (p.motion_blur) table.push_back(std::bit_cast<u32>(motion_blur_rate));
     if (subs) p.key = TranslationKey(p.pkey, p.in, p.spec);
     const ShaderRef s = Translated(stage, prog, cpu, p, out_mask);

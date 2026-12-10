@@ -240,7 +240,7 @@ bool Execute(u32 header, const u32* p, u32 payload, std::vector<DeferredFence>* 
             }
         }
         break;
-    case DmaData: {
+    case DmaData: {  // SR: a redirected flip source was blitted display -> guest image at the packet's walk position (SrDmaBlit) and written back, so this memmove reads the guest-sized copy like any linear target
         const u32 dst = p[0] >> 20 & 3, src = p[0] >> 29 & 3, bytes = p[5] & 0x1fffff;
         if ((dst != 0 && dst != 3) || (p[5] >> 26 & 3)) break;  // GDS or register address spaces
         auto* to = reinterpret_cast<u8*>(u64(p[3]) | u64(p[4]) << 32);

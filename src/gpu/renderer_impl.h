@@ -549,11 +549,6 @@ struct Renderer::Impl {
     const Target* GetTarget(u64 base, u32 pitch, u32 height, VkFormat fmt, bool depth, bool stencil, u32 extent, u32 samples, u32 tile);
     void RegisterStencil();
     VkImageView TargetAttachment(const Target& t, VkFormat fmt);
-    // Display-target redirection for DLSS SR (defined with the display target): the host image at output size
-    // standing for a guest flip buffer, and the redirect begun once NGX has written it (dlaa.cpp's evaluation).
-    Target* DisplayTarget(const Target& scene);
-    void BeginDisplayRedirect(const Target& scene);
-    const Target* Redirected(u64 base) const;
     u32 TargetBlendElement(const Target& t);
     u32 TargetView(Target& rt, u64 key, u32 binding, VkImage img, VkImageViewType vtype, VkFormat fmt, VkImageAspectFlags aspect,
                    VkComponentMapping map, VkImageUsageFlags usage, const char* fail_note = nullptr);
@@ -573,7 +568,7 @@ struct Renderer::Impl {
     void BeginDisplayRedirect(const Target& scene);         // from the evaluation to the submission's end
     const Target* Redirected(u64 base) const;               // the display target standing for `base` now, or null
     const Target* DisplayLocked(u64 base) const;            // Redirected with targets_lock held
-    bool SrActive(u32 w, u32 h) const { return dlaa.on && dlaa.out_w && dlaa.out_h && (dlaa.out_w != w || dlaa.out_h != h); }
+    bool SrActive(u32 w, u32 h) const { return dlaa.on && dlaa.SrActive(w, h); }
     void ClearDisplayRedirect();                            // a submission's start
     void DestroyDisplayTargets();
 
@@ -808,7 +803,9 @@ struct Renderer::Impl {
     static std::string TempWriter(const GpuWrite& w, const GuestTex& g);
     static void TempCopy(const char* what, const GuestTex& g, const std::string& why = {});
     u32 Texture(const u32* t, const Gcn::SlotSpec& spec, bool storage, bool stencil_resolve);
-    u32 Sampler(const u32* s);
+    u32 Sampler(const u32* s, float lod_bias);
+    float SrBiasNow();  // SR mipLodBias for the draw/dispatch on this thread (0: none); see textures.cpp
+    void SrDmaBlit(const u32* p);  // a DMA_DATA packet at its walk position: a redirected source blits display -> guest image
     bool Describe(GuestTex& g, const u32* t);
     void Resync(GuestTex& g);
     void Check(GuestTex& g);
@@ -872,6 +869,7 @@ struct Renderer::Impl {
     };
     static thread_local Memo memo;
     u64 epoch = 0;
+    bool sr_serial = false;  // this submission records serially (Submit sets it; only the walking thread reads it)
     Memo& Memos() {
         if (memo.owner != this) memo = {}, memo.owner = this;
         const u64 e = std::atomic_ref(epoch).load(std::memory_order_acquire);
@@ -886,6 +884,10 @@ struct Renderer::Impl {
     static inline thread_local bool table_ps = false;  // the table being built is a pixel shader's
     // Set by Texture when the T# is the top-left part of the image it binds: w | h << 16 | image w << 32 | image h << 48.
     static inline thread_local u64 tex_sub = 0;
+    // SR bias suppression of the draw being recorded on this thread, stamped with its draw_seq (Draw sets it for
+    // depth-only draws; a dispatch's seq never matches, so dispatches are never suppressed this way).
+    static inline thread_local u64 sr_stamp = ~0ull;
+    static inline thread_local bool sr_suppress = false;
     // Texture's last call, for Recent: the memo entry it used (all null: nothing to redo); `tex_keep` false: a result a
     // repeat must not skip (a Note after the checks).
     static inline thread_local MemoTex tex_used{};
@@ -959,6 +961,7 @@ struct Renderer::Impl {
     static constexpr u32 kInputs = 512;
     static inline thread_local u32 inputs[kInputs];                  // Shader's: what makes its variant and slot elements
     static inline thread_local std::vector<MemoTex> slot_used;       // Shader's: each slot's, for Recent
+    static inline thread_local std::vector<u32> slot_elems;          // Shader's: each slot's element (textures pass, then samplers)
     ShaderRef Shader(Gcn::Stage stage, u64 prog, const u32* user, const CpuRead& cpu, u32 rsrc1, u32 rsrc2, u64& out_mask,
                      bool rect, std::vector<u32>& table, u32 blend = 0, bool identified = false);
     static const u32* Locate(const Gcn::Path& path, u32 n, const u32* user, const CpuRead& cpu) {
@@ -1428,8 +1431,8 @@ struct Renderer::Impl {
     // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS, native (DLAA) or upscaling from a lower render size (SR) ----
     struct Dlaa {
         bool on = false;             // requested and the NGX core initialized (feature made lazily at the first resolve)
-        u32 out_w = 0, out_h = 0;    // the output size (0: unset; equal to the render size for DLAA)
-        int perf_quality = 5;        // NVSDK_NGX_PerfQuality_Value of the output
+        std::atomic<u32> sr_pub_bias_bits{0};  // this submission's SR bias (bit-cast float), published at its scene resolve for the parallel blocks
+        std::atomic<u32> sr_render_size{0};    // last scene's w | h << 16: the bias predictor before the next resolve
         void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
         u32 out_w = 0, out_h = 0;    // SetNgxOutput: the DLSS output size (0: same as the render size, DLAA)
         int perf_quality = 5;        // SetNgxOutput: NGX PerfQualityValue (DLAA keeps 5)
