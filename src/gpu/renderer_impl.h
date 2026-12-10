@@ -527,8 +527,9 @@ struct Renderer::Impl {
         Tex stencil_copy{};
         Tex storage_copy{};  // a dispatch's storage image when the driver gives the target's format none (Intel SRGB): copied in and back
         std::vector<VkImageView> owned_views;            // image views created for `views`
+        bool display = false;                            // a DLSS SR display target: pitch/height hold the guest render size
     };
-    std::mutex targets_lock;  // `targets` insertions vs FindTarget from other threads
+    mutable std::mutex targets_lock;  // `targets` insertions vs FindTarget from other threads
     std::map<std::tuple<u64, u32, u32, VkFormat, u32>, Target> targets;
     // Bases with a target drawn since their memory was last rewritten (`rendered` not ~0u): a T# over one is looked up
     // among every target sharing it, the others are plain textures.
@@ -560,6 +561,21 @@ struct Renderer::Impl {
     u32 StencilTexture(Target& target, const u32* t, u32 binding);
     u32 StencilMsTexture(Target& target, u32 binding);
     void WriteBackTarget(const Target& t, u32 pitch, VkRect2D area);
+    // DLSS Super Resolution display redirection (textures.cpp): host images at the output size standing for a guest
+    // flip buffer, by its base and never in `targets` (the guest target stays the DLSS input until the evaluation).
+    // `disp_active`: redirected since this submission's evaluation; `flip_bases`: bases FindTarget presented (or an
+    // evaluation redirected): in a submission with no scene resolve they redirect from the first draw (menus).
+    std::map<u64, Target> display_targets;                  // targets_lock
+    std::unordered_map<u64, const Target*> disp_active;     // targets_lock
+    std::unordered_set<u64> flip_bases;                     // targets_lock
+    u64 redirect_gen = 0;                                   // atomic_ref: memo generations (Memos)
+    Target* DisplayTarget(const Target& scene);             // the display target for `scene.base`, made or remade at the output size
+    void BeginDisplayRedirect(const Target& scene);         // from the evaluation to the submission's end
+    const Target* Redirected(u64 base) const;               // the display target standing for `base` now, or null
+    const Target* DisplayLocked(u64 base) const;            // Redirected with targets_lock held
+    bool SrActive(u32 w, u32 h) const { return dlaa.on && dlaa.out_w && dlaa.out_h && (dlaa.out_w != w || dlaa.out_h != h); }
+    void ClearDisplayRedirect();                            // a submission's start
+    void DestroyDisplayTargets();
 
     // Guest textures by T#: image filled from the mirror (detiled by tiling.comp when tiled) at the start of the frame.
     struct Layout {
@@ -845,7 +861,7 @@ struct Renderer::Impl {
     };
     struct Memo {
         const Impl* owner = nullptr;
-        u64 epoch = ~0ull;
+        u64 epoch = ~0ull, redirect_gen = ~0ull;
         Flat<MemoTarget> targets;
         Flat<MemoAttach> target_attach;
         Flat<u32> samplers;
@@ -858,8 +874,13 @@ struct Renderer::Impl {
     u64 epoch = 0;
     Memo& Memos() {
         if (memo.owner != this) memo = {}, memo.owner = this;
-        if (const u64 e = std::atomic_ref(epoch).load(std::memory_order_acquire); memo.epoch != e)
-            memo.tex.clear(), memo.targets.clear(), memo.target_attach.clear(), memo.epoch = e;
+        const u64 e = std::atomic_ref(epoch).load(std::memory_order_acquire);
+        const u64 rg = std::atomic_ref(redirect_gen).load(std::memory_order_acquire);
+        if (memo.epoch != e || memo.redirect_gen != rg) {
+            memo.tex.clear(), memo.targets.clear(), memo.target_attach.clear();
+            if (memo.redirect_gen != rg) memo.progs.clear();  // slot elements of a redirected base changed with it
+            memo.epoch = e, memo.redirect_gen = rg;
+        }
         return memo;
     }
     static inline thread_local bool table_ps = false;  // the table being built is a pixel shader's
@@ -1407,6 +1428,8 @@ struct Renderer::Impl {
     // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS, native (DLAA) or upscaling from a lower render size (SR) ----
     struct Dlaa {
         bool on = false;             // requested and the NGX core initialized (feature made lazily at the first resolve)
+        u32 out_w = 0, out_h = 0;    // the output size (0: unset; equal to the render size for DLAA)
+        int perf_quality = 5;        // NVSDK_NGX_PerfQuality_Value of the output
         void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
         u32 out_w = 0, out_h = 0;    // SetNgxOutput: the DLSS output size (0: same as the render size, DLAA)
         int perf_quality = 5;        // SetNgxOutput: NGX PerfQualityValue (DLAA keeps 5)
