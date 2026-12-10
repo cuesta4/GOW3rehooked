@@ -555,6 +555,10 @@ struct Renderer::Impl {
     u32 StencilTexture(Target& target, const u32* t, u32 binding);
     u32 StencilMsTexture(Target& target, u32 binding);
     void WriteBackTarget(const Target& t, u32 pitch, VkRect2D area);
+    // SR display redirection (agent A): the output-size target standing for a guest flip buffer base, else nullptr.
+    Target* DisplayTarget(const Target& scene);
+    void BeginDisplayRedirect(const Target& scene);
+    const Target* Redirected(u64 base) const;
 
     // Guest textures by T#: image filled from the mirror (detiled by tiling.comp when tiled) at the start of the frame.
     struct Layout {
@@ -787,7 +791,9 @@ struct Renderer::Impl {
     static std::string TempWriter(const GpuWrite& w, const GuestTex& g);
     static void TempCopy(const char* what, const GuestTex& g, const std::string& why = {});
     u32 Texture(const u32* t, const Gcn::SlotSpec& spec, bool storage, bool stencil_resolve);
-    u32 Sampler(const u32* s);
+    u32 Sampler(const u32* s, float lod_bias);
+    float SrBiasNow();  // SR mipLodBias for the draw/dispatch on this thread (0: none); see textures.cpp
+    void SrDmaBlit(const u32* p);  // a DMA_DATA packet at its walk position: a redirected source blits display -> guest image
     bool Describe(GuestTex& g, const u32* t);
     void Resync(GuestTex& g);
     void Check(GuestTex& g);
@@ -851,6 +857,7 @@ struct Renderer::Impl {
     };
     static thread_local Memo memo;
     u64 epoch = 0;
+    bool sr_serial = false;  // this submission records serially (Submit sets it; only the walking thread reads it)
     Memo& Memos() {
         if (memo.owner != this) memo = {}, memo.owner = this;
         if (const u64 e = std::atomic_ref(epoch).load(std::memory_order_acquire); memo.epoch != e)
@@ -860,6 +867,10 @@ struct Renderer::Impl {
     static inline thread_local bool table_ps = false;  // the table being built is a pixel shader's
     // Set by Texture when the T# is the top-left part of the image it binds: w | h << 16 | image w << 32 | image h << 48.
     static inline thread_local u64 tex_sub = 0;
+    // SR bias suppression of the draw being recorded on this thread, stamped with its draw_seq (Draw sets it for
+    // depth-only draws; a dispatch's seq never matches, so dispatches are never suppressed this way).
+    static inline thread_local u64 sr_stamp = ~0ull;
+    static inline thread_local bool sr_suppress = false;
     // Texture's last call, for Recent: the memo entry it used (all null: nothing to redo); `tex_keep` false: a result a
     // repeat must not skip (a Note after the checks).
     static inline thread_local MemoTex tex_used{};
@@ -933,6 +944,7 @@ struct Renderer::Impl {
     static constexpr u32 kInputs = 512;
     static inline thread_local u32 inputs[kInputs];                  // Shader's: what makes its variant and slot elements
     static inline thread_local std::vector<MemoTex> slot_used;       // Shader's: each slot's, for Recent
+    static inline thread_local std::vector<u32> slot_elems;          // Shader's: each slot's element (textures pass, then samplers)
     ShaderRef Shader(Gcn::Stage stage, u64 prog, const u32* user, const CpuRead& cpu, u32 rsrc1, u32 rsrc2, u64& out_mask,
                      bool rect, std::vector<u32>& table, u32 blend = 0, bool identified = false);
     static const u32* Locate(const Gcn::Path& path, u32 n, const u32* user, const CpuRead& cpu) {
@@ -1402,6 +1414,10 @@ struct Renderer::Impl {
     // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS at native resolution ----
     struct Dlaa {
         bool on = false;             // requested and the NGX core initialized (feature made lazily at the first resolve)
+        u32 out_w = 0, out_h = 0;    // SR output size (agent C's contract fields; 0: out == render, i.e. DLAA)
+        int perf_quality = 5;
+        std::atomic<u32> sr_pub_bias_bits{0};  // this submission's SR bias (bit-cast float), published at its scene resolve for the parallel blocks
+        std::atomic<u32> sr_render_size{0};    // last scene's w | h << 16: the bias predictor before the next resolve
         void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;

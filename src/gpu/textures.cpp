@@ -2342,6 +2342,15 @@ void Renderer::Impl::WriteBackTarget(const Target& t, u32 pitch, VkRect2D area) 
     const u64 tb = TexelBytes(t.fmt), lo = t.base + ((u64)y0 * pitch + x0) * tb, hi = t.base + ((u64)(y1 - 1) * pitch + x1) * tb;
     if (hi > mirror_size) return;
     EndRendering();
+    if (const Target* disp = Redirected(t.base)) {  // SR: the draw landed in the display target; downscale its rect into the guest image first
+        if (TexelBytes(disp->fmt) != tb) return Note("SR write-back: display/guest texel sizes differ, the guest copy goes stale");
+        const u32 sx0 = u32((u64)x0 * disp->w / t.w), sy0 = u32((u64)y0 * disp->h / t.h);
+        const u32 sx1 = std::min<u32>(u32(((u64)x1 * disp->w + t.w - 1) / t.w), disp->w), sy1 = std::min<u32>(u32(((u64)y1 * disp->h + t.h - 1) / t.h), disp->h);
+        const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{(int)sx0, (int)sy0, 0}, {(int)sx1, (int)sy1, 1}},
+                               {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{(int)x0, (int)y0, 0}, {(int)x1, (int)y1, 1}}};
+        vkCmdBlitImage(cmd, disp->t.img, VK_IMAGE_LAYOUT_GENERAL, t.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+        Barrier(cmd);  // before the copy to the mirror below
+    }
     BindPages(lo, hi);
     const VkBufferImageCopy bc{0, pitch, y1 - y0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int)x0, (int)y0, 0}, {x1 - x0, y1 - y0, 1}};
     ImageToMirror(cmd, t.t.img, bc, lo, (x1 - x0) * tb, pitch * tb, 1);
@@ -2359,7 +2368,46 @@ void Renderer::Impl::WriteBackTarget(const Target& t, u32 pitch, VkRect2D area) 
     }
 }
 
+// A DMA_DATA packet (the luminance copy) at its walk position, on the walking thread with the serial command
+// buffer current: when its source is a redirected flip base, the guest image takes the display target downscaled
+// (linear) and its range is written back, so the CPU memmove (gpu_thread Execute, after this Submit) reads the
+// guest-sized copy at retire like any linear target. Before the evaluation nothing is redirected, so copies then
+// keep the render-size image. Off-base sources and DMA into a redirected base keep guest memory unchanged.
+void Renderer::Impl::SrDmaBlit(const u32* p) {
+    const u32 dst_sel = p[0] >> 20 & 3, src_sel = p[0] >> 29 & 3;
+    if ((src_sel != 0 && src_sel != 3) || (dst_sel != 0 && dst_sel != 3) || (p[5] >> 26 & 3) || !(p[5] & 0x1fffff)) return;
+    const u64 src = u64(p[1]) | u64(p[2] & 0xFFFF) << 32, dst = u64(p[3]) | u64(p[4]) << 32;
+    const Target* disp = Redirected(src);
+    if (!disp) return;
+    if (Redirected(dst)) return Note("SR DMA into a redirected flip buffer: the display target is not written");
+    VkImage guest_img = VK_NULL_HANDLE;
+    u32 gw = 0, gh = 0, gpitch = 0, gheight = 0;
+    VkFormat gfmt = VK_FORMAT_UNDEFINED;
+    {
+        std::scoped_lock lock(targets_lock);
+        TargetsAt(src, [&](const Target& t) {
+            if (!t.depth && t.samples == 1 && (!guest_img || (u64)t.w * t.h > (u64)gw * gh))
+                guest_img = t.t.img, gw = t.w, gh = t.h, gpitch = t.pitch, gheight = t.height, gfmt = t.fmt;
+        });
+    }
+    if (!guest_img || TexelBytes(gfmt) != TexelBytes(disp->fmt)) return Note("SR DMA source: no matching guest target, the copy goes stale");
+    EndRendering();
+    const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)disp->w, (int)disp->h, 1}},
+                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)gw, (int)gh, 1}}};
+    vkCmdBlitImage(cmd, disp->t.img, VK_IMAGE_LAYOUT_GENERAL, guest_img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+    Add(hz.w, guest_img);
+    Barrier(cmd);
+    const u64 seq = std::atomic_ref(write_seq).fetch_add(1) + 1;
+    PushWrite({src, src + (u64)gpitch * gheight * TexelBytes(gfmt), seq, nullptr});
+    if (temp_copylog) std::fprintf(stderr, "COPY SR-DMA %llx %ux%u -> guest %ux%u\n", (unsigned long long)src, disp->w, disp->h, gw, gh);
+}
+
 bool Renderer::FindTarget(std::uint64_t base, Surface& out) {
+    if (const Impl::Target* disp = d->Redirected(base)) {  // SR: the display target stands for this guest base (the presenter included)
+        out = {disp->t.img, disp->fmt, disp->w, disp->h};
+        std::atomic_ref(disp->used).store(std::atomic_ref(d->frame).load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return true;
+    }
     std::scoped_lock lock(d->targets_lock);
     const Impl::Target* shown = nullptr;
     d->TargetsAt(base, [&](const Impl::Target& t) {
@@ -2754,10 +2802,33 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
     return tex_sub = sub, tex_used = memo[key] = {&g, v->second.element, VK_NULL_HANDLE, sub}, v->second.element;
 }
 
+// SR mip bias for the draw on this thread: pre-evaluation scene draws sample materials sharper by log2(render/out)
+// (negative). Parallel blocks are pre-resolve by construction, so they take the bias the walk published at the
+// resolve (thread-safe, immune to the walk having advanced); serial draws before the evaluation take the pending
+// scene's exact size, and before the resolve the last scene's (velocity draws, pure-serial submissions). Post-
+// evaluation draws, DLAA and menus (nothing published) get none. Depth-only draws are stamped suppressed in Draw
+// (shadow/depth passes sample only for cuts; the shadow maps lit draws sample are render targets, excluded by the
+// caller per sampler in shader_runtime.cpp).
+float Renderer::Impl::SrBiasNow() {
+    if (!dlaa.on || !dlaa.out_w || !dlaa.out_h || stats.trace || stats.replay) return 0;
+    if (sr_stamp == draw_seq && sr_suppress) return 0;
+    const auto bias_for = [&](u32 w, u32 h) {
+        return w && h && (w != dlaa.out_w || h != dlaa.out_h) ? std::log2(float(w) / float(dlaa.out_w)) : 0.0f;
+    };
+    if (in_worker) return std::bit_cast<float>(dlaa.sr_pub_bias_bits.load(std::memory_order_relaxed));
+    if (dlaa.pending.scene) return bias_for(dlaa.pending.scene->w, dlaa.pending.scene->h);
+    if (!dlaa.walk_resolved && (prep.velocity_resolve || sr_serial)) {
+        const u32 sz = dlaa.sr_render_size.load(std::memory_order_relaxed);
+        return bias_for(sz & 0xFFFF, sz >> 16);
+    }
+    return 0;
+}
+
 // S# -> VkSampler (shadPS4 Sampler fields and liverpool_to_vk.cpp mappings); unnormalized coordinates are scaled in the shader.
-u32 Renderer::Impl::Sampler(const u32* s) {
+u32 Renderer::Impl::Sampler(const u32* s, float lod_bias) {
     if (stats.trace && !stats.trace_lines.empty()) stats.trace_lines.back() += std::format(" | S {:08x} {:08x} {:08x} {:08x}", s[0], s[1], s[2], s[3]);
-    const u64 key = ::Gpu::PieceHash::SamplerKey(s, 16);
+    u64 key = ::Gpu::PieceHash::SamplerKey(s, 16);
+    if (lod_bias) key ^= std::bit_cast<u32>(lod_bias) * 0x9E3779B97F4A7C15ull + 0xD1B54A32D192ED03ull;  // the biased variant of this S#
     auto& memo = Memos().samplers;
     if (const u32* e = memo.Find(key)) return *e;
     std::scoped_lock res(res_lock);
@@ -2778,7 +2849,7 @@ u32 Renderer::Impl::Sampler(const u32* s) {
     ci.magFilter = mag & 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, ci.minFilter = min & 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = clamp(r0), ci.addressModeV = clamp(r0 >> 3), ci.addressModeW = clamp(r0 >> 6);
-    ci.mipLodBias = float(s16(((r1 & 0x3FFF) ^ 0x2000) - 0x2000)) / 256.0f;
+    ci.mipLodBias = float(s16(((r1 & 0x3FFF) ^ 0x2000) - 0x2000)) / 256.0f + lod_bias;  // guest bias plus the SR scene bias
     ci.anisotropyEnable = aniso && (mag >= 2 || min >= 2), ci.maxAnisotropy = float(1u << std::min(aniso, 4u));
     ci.compareEnable = compare != 0, ci.compareOp = VkCompareOp(compare);
     ci.minLod = float(r0 >> 32 & 0xFFF) / 256.0f, ci.maxLod = float(r0 >> 44 & 0xFFF) / 256.0f;
@@ -3291,6 +3362,10 @@ bool Renderer::Impl::TryLinearCopyDispatch(const u32* b, const CpuRead& cpu) {
     const u64 dst_hi = dst.base + ((u64)(dst_y + copy_h - 1) * dst.pitch + dst_x + copy_w) * bpp;
     if (src_hi <= src_lo || src_hi > mirror_size || dst_hi <= dst_lo || dst_hi > mirror_size) return false;
     if (src_lo < dst_hi && dst_lo < src_hi) return false;
+    // SR: a redirected side lives in the display target, never in the mirror fast paths below; the generic dispatch
+    // samples it through Texture (agent A) and writes the guest-sized destination. Before the evaluation nothing
+    // is redirected, so the refraction copy keeps the render-size image.
+    if (Redirected(src.base) || Redirected(dst.base)) return false;
 #ifndef GOW3_OFFLINE
     if (Gow3::GpuThread::VideoFrameVersion(src.base) || Gow3::GpuThread::VideoFrameVersion(dst.base)) return false;
 #endif

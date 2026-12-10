@@ -604,6 +604,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         }
     }
     if (rw == ~0u) return Count(stats.skipped), Note("draw without attachments skipped");
+    sr_stamp = draw_seq, sr_suppress = color_count == 0;  // SR: depth-only draws (shadow/depth passes) take no scene bias (SrBiasNow)
 
     // Restrict early tests to shaders without guest side effects, depth exports or dynamic discard.
     const u64 ps_addr = draw_ps_addr;
@@ -1282,7 +1283,17 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false, si});
     if (!draw_stored.empty()) EndRendering(false), Barrier(cmd);
     else if (blend_mode) EndRendering();
-    if (scene_resolve) SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
+    if (scene_resolve) {
+        SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
+        // SR: publish this submission's scene bias for its parallel blocks (recorded after this walk) and cache the
+        // render size for the next submission's pre-resolve draws. Only when a resolve was recorded (pending set):
+        // without an evaluation there is no upscale to compensate.
+        if (dlaa.on && dlaa.out_w && dlaa.out_h && !stats.trace && !stats.replay) {
+            dlaa.sr_render_size.store(color[0]->w | color[0]->h << 16, std::memory_order_relaxed);
+            if (dlaa.pending.scene && (color[0]->w != dlaa.out_w || color[0]->h != dlaa.out_h))
+                dlaa.sr_pub_bias_bits.store(std::bit_cast<u32>(std::log2(float(color[0]->w) / float(dlaa.out_w))), std::memory_order_relaxed);
+        }
+    }
     for (u32 k = 0; k < color_count - u32(object_motion); ++k)  // write back guest attachments only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
     WriteBack();
@@ -1339,6 +1350,17 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     auto twin_copies = [&](bool back) {
         if (!back || !stored) Barrier(cmd);
         for (const Target* t : twins) {
+            if (const Target* disp = Redirected(t->base)) {  // SR: the twin trades with the display target, scaled (the guest copy would be stale)
+                if (TexelBytes(t->fmt) == TexelBytes(disp->fmt)) {
+                    const VkImage src = back ? t->storage_copy.img : disp->t.img, dst = back ? disp->t.img : t->storage_copy.img;
+                    const u32 sw = back ? t->w : disp->w, sh = back ? t->h : disp->h, dw = back ? disp->w : t->w, dh = back ? disp->h : t->h;
+                    const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)sw, (int)sh, 1}},
+                                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)dw, (int)dh, 1}}};
+                    vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+                } else Note("SR storage twin: texel sizes differ, the copy is skipped");
+                if (back) Add(hz.w, disp->t.img);
+                continue;
+            }
             const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {t->w, t->h, 1}};
             vkCmdCopyImage(cmd, back ? t->storage_copy.img : t->t.img, VK_IMAGE_LAYOUT_GENERAL, back ? t->t.img : t->storage_copy.img,
                            VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
@@ -1724,6 +1746,8 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     }
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
     if (r.smaa.want.load(std::memory_order_relaxed) != r.smaa.size) r.ResizeSmaa();
+    r.sr_serial = r.threads.empty() || r.stats.trace;
+    if (r.dlaa.on) r.dlaa.sr_pub_bias_bits.store(0, std::memory_order_relaxed);  // this submission publishes its SR bias at its resolve, if any
     if (r.dlaa.on) r.BeginDlaaFrame();
     if (r.stats.trace) r.BeginTraceProbes();
     // Guest ranges the CPU wrote since the last frame, and the last frame's GPU writes: textures over them are uploaded again.
@@ -1796,7 +1820,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         if (r.caps.reset_cmd_after_depth) r.cmd = r.Secondary(0), Impl::split_block = nullptr, Impl::split_rec = 0;
         else vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
-            if (Impl::Effect(op)) r.Collect(op, b);
+            if (Impl::Effect(op)) {
+                r.Collect(op, b);
+                if (op == 0x50) r.SrDmaBlit(b);  // SR: a redirected DMA source blits display -> guest image at this position
+            }
             switch (op) {
             case 0x27:
             case 0x2D:
@@ -1886,7 +1913,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             return r.storage_draw_progs.contains(ps_a ^ (vs_a * 0x9E3779B97F4A7C15ull));
         };
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
-            if (Impl::Effect(op)) return r.Collect(op, b);
+            if (Impl::Effect(op)) {
+                if (op == 0x50 && !r.blocks.empty() && r.blocks.back().serial) r.SrDmaBlit(b);  // SR: only a serial segment can follow the evaluation
+                return r.Collect(op, b);
+            }
             const bool draw = op == 0x27 || op == 0x2D || op == 0x35;
             if (draw && r.ShouldSkipMotionBlur(cpu)) {
                 r.skipped_draws.push_back({si, i});
