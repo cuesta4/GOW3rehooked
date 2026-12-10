@@ -627,10 +627,31 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (sr_possible)
         for (const Target* t : color)
             if (t && t->display) { scale_eff = t; break; }
-    // A display target is at output size and a guest depth at render size: no common render area, so the draw goes
-    // without depth (a depth clear in its own pass), else the render area would cut it to the render size.
+    // A display target is at output size and a guest depth at render size: the draw tests its output-size twin, scaled
+    // from the guest depth at its first use in the submission (the title menu masks its logo by depth). Without one it
+    // goes without depth (a depth clear in its own pass), else the render area would cut it to the render size.
     const auto fit_depth = [&](const Target* disp) {
-        if (!depth || (depth->w >= disp->w && depth->h >= disp->h)) return;
+        if (!depth || depth->display || (depth->w >= disp->w && depth->h >= disp->h)) return;
+        if (DisplayDepth* dd = (z_effect || db_clear) ? DisplayDepthFor(*depth, *disp) : nullptr) {
+            Target& z = dd->t;
+            if (std::atomic_ref(dd->synced).exchange(frame) != frame) {
+                EndRendering(), Barrier(cmd);  // the guest depth's writes before the blit
+                const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT | (z.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+                const u32 sw = std::min(depth->w, disp->pitch), sh_ = std::min(depth->h, disp->height);
+                const int dw = int(std::lround(double(sw) * z.w / z.pitch)), dh = int(std::lround(double(sh_) * z.h / z.height));
+                const VkImageBlit blit{{aspect, 0, 0, 1}, {{0, 0, 0}, {int(sw), int(sh_), 1}}, {aspect, 0, 0, 1},
+                                       {{0, 0, 0}, {std::min(dw, int(z.w)), std::min(dh, int(z.h)), 1}}};
+                TempLabel(cmd, "SR display depth");
+                vkCmdBlitImage(cmd, depth->t.img, VK_IMAGE_LAYOUT_GENERAL, z.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+                TempLabelEnd(cmd);
+                Barrier(cmd), Add(hz.w, z.t.img);
+            }
+            depth = &z, rw = rh = ~0u;
+            for (const Target* t : color)
+                if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
+            rw = std::min(rw, z.w), rh = std::min(rh, z.h);
+            return;
+        }
         if (z_effect) Note("SR: a draw into the display target loses its render-size depth test");
         if (db_clear) clear_apart = depth;
         depth = nullptr, rw = rh = ~0u;
@@ -776,7 +797,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     x1 = std::min<int>(x1, rw), y1 = std::min<int>(y1, rh);
     VkRect2D sc{{x0, y0}, {(u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)}};
-    full_depth_clear = clear_z && sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width >= clear_z->w && sc.extent.height >= clear_z->h;
+    // An SR display depth clears the guest rectangle scaled to it (its pitch/height: the render size).
+    full_depth_clear = clear_z && sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width >= (clear_z->display ? clear_z->pitch : clear_z->w) &&
+                       sc.extent.height >= (clear_z->display ? clear_z->height : clear_z->h);
     const VkViewport vp_guest = vp;
     const VkRect2D sc_guest = sc;
     // A redirected draw rasterizes at the output size: viewport and scissor scale by output/render on both axes
@@ -792,6 +815,12 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
 
     if (db_clear) {
         auto clear = [&](const Target* z, VkRect2D r) {
+            if (z->display) {
+                const double sx = double(z->w) / z->pitch, sy = double(z->h) / z->height;
+                const int x0 = int(std::lround(r.offset.x * sx)), y0 = int(std::lround(r.offset.y * sy));
+                const int x1 = int(std::lround((r.offset.x + r.extent.width) * sx)), y1 = int(std::lround((r.offset.y + r.extent.height) * sy));
+                r = {{x0, y0}, {u32(std::max(0, x1 - x0)), u32(std::max(0, y1 - y0))}};
+            }
             r.extent.width = std::min<u32>(r.extent.width, z->w - std::min<u32>(z->w, r.offset.x));
             r.extent.height = std::min<u32>(r.extent.height, z->h - std::min<u32>(z->h, r.offset.y));
             VkClearAttachment ca{clear_pending};

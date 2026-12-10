@@ -581,6 +581,15 @@ struct Renderer::Impl {
     static inline thread_local RedirectCache redirect_cache;
     void RedirectChanged() { if (sr_possible) std::atomic_ref(redirect_gen).fetch_add(1, std::memory_order_release); }
     Target* DisplayTarget(const Target& scene);             // the display target for `scene.base`, made or remade at the output size
+    // The depth a draw into a display target tests against: an output-size twin of the guest depth target `z` (by its
+    // base, never in `targets` or read as a texture), scaled from it at its first use in a submission (`synced`: that
+    // submission's frame). Null when the format cannot be blitted: the draw then goes without depth.
+    struct DisplayDepth {
+        Target t;
+        u32 synced = ~0u;
+    };
+    std::map<u64, DisplayDepth> display_depths;             // targets_lock
+    DisplayDepth* DisplayDepthFor(const Target& z, const Target& disp);
     void BeginDisplayRedirect(const Target& scene);         // from the evaluation to the submission's end
     // The display target standing for `base` on this thread now, or null: drawn (attachments, write-backs; `make`: a
     // flip buffer a draw redirects by making its display target) or read (textures, copies). Lock-free but

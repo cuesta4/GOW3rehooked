@@ -2480,6 +2480,37 @@ Renderer::Impl::Target* Renderer::Impl::DisplayTarget(const Target& scene) {
     }
 }
 
+Renderer::Impl::DisplayDepth* Renderer::Impl::DisplayDepthFor(const Target& z, const Target& disp) {
+    const auto fits = [&](const DisplayDepth& d) { return d.t.w == disp.w && d.t.h == disp.h && d.t.fmt == z.fmt && d.t.stencil == z.stencil; };
+    {
+        std::scoped_lock lock(targets_lock);
+        if (auto it = display_depths.find(z.base); it != display_depths.end() && fits(it->second)) return &it->second;
+    }
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(pd, z.fmt, &fp);
+    constexpr VkFormatFeatureFlags kBlit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((fp.optimalTilingFeatures & kBlit) != kBlit) return Note("SR: a draw into the display target loses its depth test (depth format without blits)"), nullptr;
+    const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT | (z.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    DisplayDepth d;
+    Target& t = d.t;
+    t.base = z.base, t.w = disp.w, t.h = disp.h, t.pitch = disp.pitch, t.height = disp.height, t.samples = 1, t.fmt = z.fmt;
+    t.depth = true, t.stencil = z.stencil, t.display = true;
+    {
+        std::scoped_lock res(res_lock);
+        t.t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, t.fmt, t.w, t.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, aspect, 1, 0, true);
+        if (!t.t.img) return Note("SR: display depth allocation failed"), nullptr;
+        fresh.push_back({t.t.img, aspect});
+    }
+    std::scoped_lock lock(targets_lock);
+    if (auto it = display_depths.find(z.base); it != display_depths.end()) {
+        if (fits(it->second)) return graves.own.push_back(t.t), &it->second;  // made by another recording thread meanwhile
+        graves.own.push_back(it->second.t.t);
+        display_depths.erase(it);
+    }
+    return &display_depths.emplace(z.base, std::move(d)).first->second;
+}
+
 void Renderer::Impl::BeginDisplayRedirect(const Target& scene) {
     if (!SrActive(scene.w, scene.h)) return;
     Target* d = DisplayTarget(scene);
@@ -2506,7 +2537,9 @@ void Renderer::Impl::DestroyDisplayTargets() {
         if (t.stencil_copy.img) FreeImage(t.stencil_copy);
         if (t.storage_copy.img) FreeImage(t.storage_copy);
     }
-    display_targets.clear(), disp_active.clear(), flip_bases.clear();
+    for (auto& [base, d] : display_depths)
+        if (d.t.t.img) FreeImage(d.t.t);
+    display_targets.clear(), display_depths.clear(), disp_active.clear(), flip_bases.clear();
 }
 
 bool Renderer::FindTarget(std::uint64_t base, Surface& out) {
