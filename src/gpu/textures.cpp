@@ -2380,17 +2380,19 @@ const Renderer::Impl::RedirectCache& Renderer::Impl::Redirects() const {
     if (c.owner == this && c.gen == gen.load(std::memory_order_acquire) && c.worker == in_worker) return c;
     std::scoped_lock lock(targets_lock);
     c.owner = this, c.gen = gen.load(std::memory_order_relaxed), c.worker = in_worker, c.n_on = c.n_make = c.n_read = 0;
-    // No scene resolve yet (menus, videos, loading screens): a presented flip buffer stands redirected from its first draw.
-    const bool menu = !stats.replay && !stats.trace && !dlaa.walk_resolved;
+    if (stats.replay || stats.trace) return c;
+    // A presented flip buffer is drawn at output size from its first draw (menus, videos, and in game the composite the
+    // engine copies the post-processed scene into), except the scene resolved into one until its evaluation: the
+    // guest image is the DLSS input.
+    const auto flip = [&](u64 b) { return flip_bases.contains(b) && b != dlaa.resolved_base; };
     for (const auto& [b, d] : display_targets) {
-        if (!SrActive(d.pitch, d.height) || stats.replay || stats.trace) continue;
+        if (!SrActive(d.pitch, d.height)) continue;
         const bool active = !in_worker && disp_active.contains(b);
-        if (c.n_on < std::size(c.on) && (active || (menu && flip_bases.contains(b)))) c.on[c.n_on++] = {b, &d};
+        if (c.n_on < std::size(c.on) && (active || flip(b))) c.on[c.n_on++] = {b, &d};
         if (c.n_read < std::size(c.read) && (active || in_worker || b != dlaa.resolved_base)) c.read[c.n_read++] = {b, &d};
     }
-    if (menu)
-        for (const u64 b : flip_bases)
-            if (c.n_make < std::size(c.make) && !display_targets.contains(b)) c.make[c.n_make++] = b;
+    for (const u64 b : flip_bases)
+        if (c.n_make < std::size(c.make) && flip(b) && !display_targets.contains(b)) c.make[c.n_make++] = b;
     return c;
 }
 
@@ -2473,7 +2475,6 @@ Renderer::Impl::Target* Renderer::Impl::DisplayTarget(const Target& scene) {
         Target* made = &display_targets.emplace(scene.base, std::move(t)).first->second;
         display_seeds.push_back({made->t.img, scene.t.img, made->w, made->h, scene.w, scene.h});
         if (auto a = disp_active.find(scene.base); a != disp_active.end()) a->second = made;
-        flip_bases.insert(scene.base);
         RedirectChanged();
         return made;
     }
@@ -2486,11 +2487,10 @@ void Renderer::Impl::BeginDisplayRedirect(const Target& scene) {
     std::atomic_ref(d->rendered).store(frame, std::memory_order_relaxed);
     std::scoped_lock lock(targets_lock);
     disp_active[scene.base] = d;
-    flip_bases.insert(scene.base);
     RedirectChanged();
 }
 
-void Renderer::Impl::ClearDisplayRedirect() {  // after BeginDlaaFrame reset walk_resolved: the menu answers change too
+void Renderer::Impl::ClearDisplayRedirect() {  // after BeginDlaaFrame reset resolved_base: the flip answers change too
     std::scoped_lock lock(targets_lock);
     disp_active.clear();
     RedirectChanged();
@@ -2861,15 +2861,19 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
         });
         if (rt) {
             if (std::atomic_ref(rt->used).load(std::memory_order_relaxed) != frame) std::atomic_ref(rt->used).store(frame, std::memory_order_relaxed);
-            // Redirected since the evaluation (or a menu submission): the display target is the texture, at full size.
+            // Redirected (the evaluated scene, a presented flip buffer): the display target is the texture, at full size;
+            // the program keeps the T#'s extent for it (SlotSpec::scaled).
             // A dispatch addresses texels by integer coordinates: it keeps the guest-size image, synced around it.
             const Target* eff = sr_possible && !rt->depth && rt->samples == 1 && kind < 4 ? RedirectedRead(rt->base) : nullptr;
             if (eff && dispatching) sr_cs.push_back({rt, storage}), eff = nullptr;
+            // SlotSpec::scaled takes the T#'s extent for the guest image's: a T# over part of it keeps the guest image.
+            if (eff && ((t[2] & 0x3FFF) + 1 != rt->w || (t[2] >> 14 & 0x3FFF) + 1 != rt->h))
+                Note("SR: a T# over part of a redirected target reads its guest image"), eff = nullptr;
             Target& use_rt = eff ? *const_cast<Target*>(eff) : *rt;
             u64 sub = 0;
             const u32 e = TargetTexture(use_rt, t, kind, binding, sub);
             if (!e) return tex_keep = false, 0;
-            if (eff) sub = 0;
+            if (eff) sub = storage ? 0 : kSrScaledSub;
             tex_used = memo[key] = {nullptr, e, use_rt.t.img, sub, &use_rt}, draw_rts.push_back({use_rt.t.img, storage}), tex_sub = sub;
             return e;
         }

@@ -578,7 +578,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             std::atomic_ref(color[k]->bgra).store(bgra, std::memory_order_relaxed);
         // DLSS SR: a redirected flip buffer's draw renders into its display target.
         if (sr_possible && !color[k]->depth && color[k]->samples == 1 && !resolve_ps && SrActive(color[k]->w, color[k]->h)) {
-            bool make = false;  // a menu's first draw to a presented flip buffer without its display target yet
+            bool make = false;  // the first draw to a presented flip buffer without its display target yet
             const Target* disp = Redirected(color[k]->base, &make);
             if (make) disp = DisplayTarget(*color[k]);
             if (disp) {
@@ -871,6 +871,12 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
                              !stats.trace && !boom_on && vs_const_patches.empty() && draw_stored.empty() && ShadowQuad(prep.pkey, prep.in, vs_table);
     vs_rts = draw_rts.size();
     // Depth-only passes still run the PS when it exports Z or kills (DB_SHADER_CONTROL Z_EXPORT / KILL_ENABLE).
+    if (sr_possible) {  // SR: a PS rasterizing into a display target (this one, or the anchor's swap below) sees guest pixel positions
+        const Target* f = scale_eff;
+        for (u32 k = 0; k < 8 && !f && eval_scene; ++k)
+            if (color[k] && color[k]->base == eval_scene->base) f = Redirected(eval_scene->base);
+        sr_frag = f ? std::bit_cast<u32>(float(f->pitch) / float(f->w)) | u64(std::bit_cast<u32>(float(f->height) / float(f->h))) << 32 : 0;
+    }
     ps_const_patches.clear();
     const_patches = &ps_const_patches;
     ShaderRef ps = ps_addr && (mode == 1 || ctx[0x203] & 0x41)

@@ -557,10 +557,10 @@ struct Renderer::Impl {
     u32 StencilMsTexture(Target& target, u32 binding);
     void WriteBackTarget(const Target& t, u32 pitch, VkRect2D area);
     // DLSS Super Resolution display redirection (textures.cpp): host images at the output size standing for a guest
-    // flip buffer, by its base and never in `targets` (the guest target stays the DLSS input until the evaluation).
-    // `disp_active`: redirected since this submission's evaluation (the walk's own recording only: parallel blocks are
-    // before the resolve); `flip_bases`: bases FindTarget presented (or an evaluation redirected): until the walk passes
-    // a scene resolve they redirect from the first draw (menus). Every change bumps `redirect_gen` under targets_lock.
+    // target, by its base and never in `targets`: the evaluated scene (the guest target stays the DLSS input until the
+    // evaluation) and the presented flip buffers. `disp_active`: redirected since this submission's evaluation (the
+    // walk's own recording only: parallel blocks are before the resolve); `flip_bases`: bases FindTarget presented, drawn redirected from their first draw but the scene resolved into one until its
+    // evaluation. Every change bumps `redirect_gen` under targets_lock.
     std::map<u64, Target> display_targets;                  // targets_lock
     std::unordered_map<u64, const Target*> disp_active;     // targets_lock
     std::unordered_set<u64> flip_bases;                     // targets_lock
@@ -583,7 +583,7 @@ struct Renderer::Impl {
     Target* DisplayTarget(const Target& scene);             // the display target for `scene.base`, made or remade at the output size
     void BeginDisplayRedirect(const Target& scene);         // from the evaluation to the submission's end
     // The display target standing for `base` on this thread now, or null: drawn (attachments, write-backs; `make`: a
-    // flip buffer a draw redirects by making its display target, menus) or read (textures, copies). Lock-free but
+    // flip buffer a draw redirects by making its display target) or read (textures, copies). Lock-free but
     // for a rebuild after a change.
     const RedirectCache& Redirects() const;
     const Target* Redirected(u64 base, bool* make = nullptr) const;
@@ -915,6 +915,9 @@ struct Renderer::Impl {
     static inline thread_local bool table_ps = false;  // the table being built is a pixel shader's
     // Set by Texture when the T# is the top-left part of the image it binds: w | h << 16 | image w << 32 | image h << 48.
     static inline thread_local u64 tex_sub = 0;
+    static constexpr u64 kSrScaledSub = 1ull << 31;  // tex_sub instead: a DLSS SR display target binds for the T# (SlotSpec::scaled)
+    // SR: the draw being recorded on this thread rasterizes into a display target: Gcn::Input::frag_scale of its PS.
+    static inline thread_local u64 sr_frag = 0;
     // SR bias suppression of the draw being recorded on this thread, stamped with its draw_seq (Draw sets it for
     // depth-only draws; a dispatch's seq never matches, so dispatches are never suppressed this way).
     static inline thread_local u64 sr_stamp = ~0ull;

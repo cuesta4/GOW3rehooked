@@ -180,7 +180,7 @@ std::shared_future<Compiled> Renderer::Impl::Async(Gcn::Stage stage, u64 prog, c
     Stats::Compile rec{prog, p.key, (u32)stage, miss ? 0u : 1u << 31, ~0u};
     auto pack = [](const Gcn::SlotSpec& s, u32* w) {
         w[0] = u32(s.dim) | u32(s.cls) << 4 | s.unnormalized << 8 | s.degamma << 9 | s.srgb << 10 | s.vfmt << 11 | u32(s.dfmt) << 12 | u32(s.nfmt) << 16 | u32(s.dst_sel) << 20;
-        w[1] = s.part;
+        w[1] = s.part | s.scaled << 1;
     };
     if (auto [it, first] = variants.try_emplace(prog | (u64)stage); first) {
         rec.changed |= 1, it->second = std::move(now);

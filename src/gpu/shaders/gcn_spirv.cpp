@@ -1326,18 +1326,20 @@ void Gen::Mimg(const Inst& i) {
     // Sub-rectangle of the bound image: texel accesses outside the T# read zero / are dropped, like the hardware's bounds.
     // Its extent comes from the T# in the SGPRs (word 2), at most the image's (read from the bound image: not part of the key).
     const bool sub = t.part && (kind == 0 || kind == 1) && !d1;
+    // DLSS SR display target for the T#'s whole image (Texture binds one only then): the T#'s extent against the image's.
+    const bool scaled = t.scaled && !sub && !storage && (kind == 0 || kind == 1) && !d1;
     auto size_xy = [&]() -> Id {  // the image's size, x and y
         const Id s = ImageSize(img, kind, storage);
         if (kind == 0) return s;
         return R(spv::OpVectorShuffle, tV2I, s, s, 0u, 1u);
     };
     Id isize, tsize;
-    if (sub) {
+    if (sub || scaled) {
         isize = size_xy();
         const Id w = Sg((i.w1 >> 16 & 0x1F) * 4 + 2);
         const Id ext = R(spv::OpIAdd, tV2U, R(spv::OpCompositeConstruct, tV2U, And(w, 0x3FFFu), And(Shr(w, 14), 0x3FFFu)), R(spv::OpCompositeConstruct, tV2U, CU(1), CU(1)));
         const Id ei = R(spv::OpBitcast, tV2I, ext);
-        tsize = E(tV2I, GLSLstd450SMin, ei, isize);
+        tsize = scaled ? ei : E(tV2I, GLSLstd450SMin, ei, isize);
     }
     auto inside = [&](Id c) {  // c: ivec2 or ivec3
         const Id cxy = c_is2(c) ? c : R(spv::OpVectorShuffle, tV2I, c, c, 0u, 1u);
@@ -1356,6 +1358,12 @@ void Gen::Mimg(const Inst& i) {
     };
     auto v2i = [&](Id x, Id y) { return R(spv::OpCompositeConstruct, tV2I, x, y); };
     auto v3i = [&](Id x, Id y, Id z) { return R(spv::OpCompositeConstruct, tV3I, x, y, z); };
+    auto to_image = [&](Id c) {  // scaled: a T# texel -> the image's texel under its center, (2c + 1) * image / (2 * T#)
+        const Id cxy = c_is2(c) ? c : R(spv::OpVectorShuffle, tV2I, c, c, 0u, 1u), two = v2i(CI(2), CI(2));
+        const Id m = R(spv::OpSDiv, tV2I, R(spv::OpIMul, tV2I, R(spv::OpIAdd, tV2I, R(spv::OpIMul, tV2I, cxy, two), v2i(CI(1), CI(1))), isize),
+                       R(spv::OpIMul, tV2I, tsize, two));
+        return c_is2(c) ? m : v3i(Extract(tI32, m, 0), Extract(tI32, m, 1), Extract(tI32, c, 2));
+    };
     // Integer texel coordinates: x[, y][, z | slice]
     auto icoords = [&]() -> Id {
         switch (t.dim) {
@@ -1382,7 +1390,7 @@ void Gen::Mimg(const Inst& i) {
                 extra_depth = FMax(Extract(tF32, s2, 0), Extract(tF32, s3, 0));
             }
         }
-        else e = R(spv::OpImageFetch, vec4t, img, c, 0x2u, op == 1 ? ia() : CI(0));
+        else e = R(spv::OpImageFetch, vec4t, img, scaled ? to_image(c) : c, 0x2u, op == 1 ? ia() : CI(0));
         if (sub) e = Sel(vec4t, inside(c), e, R(spv::OpCompositeConstruct, vec4t, zero, zero, zero, zero));
         if (storage && t.dst_sel) {  // the view cannot swizzle: DST_SEL here (0, 1 or a texel channel per component)
             Id s[4];
@@ -1428,7 +1436,7 @@ void Gen::Mimg(const Inst& i) {
             const Id s = R(spv::OpImageQuerySizeLod, two ? tV2I : tV3I, img, lod);
             r[0] = comp(s, 0), r[1] = comp(s, 1), r[2] = two ? CI(1) : comp(s, 2), r[3] = R(spv::OpImageQueryLevels, tI32, img);
         }
-        if (sub) r[0] = Extract(tI32, tsize, 0), r[1] = Extract(tI32, tsize, 1);
+        if (sub || scaled) r[0] = Extract(tI32, tsize, 0), r[1] = Extract(tI32, tsize, 1);
         u32 n = vdata;
         for (u32 c = 0; c < 4; ++c)
             if (dmask >> c & 1) WV(n++, Ui(r[c]));
@@ -1476,7 +1484,7 @@ void Gen::Mimg(const Inst& i) {
     if ((unorm || spec[i.smp].unnormalized) && kind <= 2) {
         if (kind <= 1) {
             Id denom;
-            if (sub) {
+            if (sub || scaled) {
                 denom = R(spv::OpConvertSToF, tV2F, tsize);
             } else if (d1) {
                 const Id sz = ImageSize(img, kind, storage);
@@ -2033,7 +2041,11 @@ bool Gen::Run(std::vector<u32>& words, u64& out_mask) {
         const u32 layout = in.ps_input_addr ? in.ps_input_addr : in.ps_input_ena;
         Id frag;
         auto fc = [&] {
-            if (!frag) frag = R(spv::OpLoad, tV4F, gFragCoord ? gFragCoord : (gFragCoord = Builtin(spv::StorageClassInput, tV4F, spv::BuiltInFragCoord, false)));
+            if (frag) return frag;
+            frag = R(spv::OpLoad, tV4F, gFragCoord ? gFragCoord : (gFragCoord = Builtin(spv::StorageClassInput, tV4F, spv::BuiltInFragCoord, false)));
+            if (in.frag_scale)  // SR display target: the guest's pixel positions
+                frag = R(spv::OpFMul, tV4F, frag, R(spv::OpCompositeConstruct, tV4F, CF(std::bit_cast<float>(u32(in.frag_scale))),
+                                                     CF(std::bit_cast<float>(u32(in.frag_scale >> 32))), CF(1.f), CF(1.f)));
             return frag;
         };
         u32 v = 0;

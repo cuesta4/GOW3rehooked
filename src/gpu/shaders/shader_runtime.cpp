@@ -342,8 +342,9 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
         n += k;
     };
     const float sr_bias = sr_possible ? SrBiasNow() : 0.0f;  // SR scene bias: in the inputs, so Recent reuses only same-bias sampler elements
-    const u32 head[8]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend, std::bit_cast<u32>(sr_bias)};
-    put(head, sr_possible ? 8 : 7);
+    const u64 frag = stage == Gcn::Stage::Pixel ? sr_frag : 0;  // SR: drawing into a display target (Draw)
+    const u32 head[10]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend, std::bit_cast<u32>(sr_bias), u32(frag), u32(frag >> 32)};
+    put(head, sr_possible ? 10 : 7);
     if (stage == Gcn::Stage::Pixel) {  // input enables, COL_FORMAT, the 8 CB_COLOR*_INFO (15 registers apart), input controls
         const u32 ps[11]{ctx[0x1B3], ctx[0x1B4], ctx[0x1C5], ctx[0x31C], ctx[0x32B], ctx[0x33A], ctx[0x349], ctx[0x358], ctx[0x367], ctx[0x376], ctx[0x385]};
         put(ps, 11), put(&ctx[0x191], 32);
@@ -389,8 +390,8 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
             if (p.desc[k] && !smp) {
                 e = Texture(p.desc[k], p.spec[k], slot.kind == Gcn::SlotKind::Storage, p.stencil_resolve);
                 slot_used[k] = tex_used, keep &= tex_keep;
-                if (tex_sub)  // the slot samples part of its image: one variant of the program (the extents come from the T# and the image)
-                    p.spec[k].part = true, subs = true;
+                if (tex_sub)  // the slot samples part of its image, or (SR) a display target for it: one variant of the program
+                    (tex_sub == kSrScaledSub ? p.spec[k].scaled : p.spec[k].part) = true, subs = true;
             } else if (p.desc[k]) {
                 float sbias = sr_bias;
                 if (k < 64)
@@ -438,7 +439,7 @@ ShaderRef Renderer::Impl::Translated(Gcn::Stage stage, u64 prog, const CpuRead& 
     if (const auto* m = memo.Find(key)) return out_mask = m->second, m->first;
     // First use of this variant on the thread (translated now, found in the cache or made ready ahead by Discover or a
     // warm pass): kept as a recipe for the AOT.
-    if (!stats.trace && !p.in.probe && !p.in.boom) Recipes::Instance().Note(key, p.in, p.spec, ShaderCache::Instance().Contains(key));
+    if (!stats.trace && !p.in.probe && !p.in.boom && !p.in.frag_scale) Recipes::Instance().Note(key, p.in, p.spec, ShaderCache::Instance().Contains(key));
     {
         std::shared_lock lock(prog_lock);
         if (found()) return memo[key] = {shaders.find(key)->second, out_mask}, shaders.find(key)->second;
@@ -576,7 +577,7 @@ void Renderer::Impl::Specify(Gcn::Stage stage, Prepared& p) {
     Gcn::Input& in = p.in;
     if (stage == Gcn::Stage::Compute) std::copy_n(&sh[0x207], 3, in.threads);  // COMPUTE_NUM_THREAD_X/Y/Z
     if (stage == Gcn::Stage::Pixel) {
-        in.ps_input_ena = ctx[0x1B3], in.ps_input_addr = ctx[0x1B4], in.col_format = ctx[0x1C5];
+        in.ps_input_ena = ctx[0x1B3], in.ps_input_addr = ctx[0x1B4], in.col_format = ctx[0x1C5], in.frag_scale = sr_frag;
         std::memcpy(in.ps_input_cntl, &ctx[0x191], sizeof(in.ps_input_cntl));
         for (u32 k = 0; k < 32; ++k) in.ps_input_cntl[k] &= -u32(p.use->ps->attrs >> k & 1);  // only the interpolants the code reads count
         for (u32 k = 0; k < 8; ++k) {
@@ -658,6 +659,7 @@ u64 TranslationKey(u64 program_key, const Gcn::Input& in, std::span<const Gcn::S
     if (in.object_motion) key ^= 0x4f424a4d4f54494full + in.object_motion;
     if (in.no_storage_read_nofmt) key ^= 0x53544F524E4F5244ull;
     if (in.no_float_controls) key ^= 0x464C544354524C30ull;
+    if (in.frag_scale) key = ::Gpu::PieceHash::ShaderKey(&in.frag_scale, sizeof(in.frag_scale), key ^ 0x4652414753434C45ull);
     return key;
 }
 

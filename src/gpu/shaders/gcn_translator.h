@@ -96,6 +96,9 @@ struct Input {
     bool rect = false;  // VS expands a 3-vertex DI_PT_RECTLIST into a 4-vertex triangle strip: each vertex runs the program for the three corners
     bool no_storage_read_nofmt = false;  // GPU lacks shaderStorageImageReadWithoutFormat: keep image_load on Texture (OpImageFetch) instead of merging into Storage
     bool no_float_controls = false;      // GPU lacks shaderSignedZeroInfNanPreserveFloat32
+    // PS drawing into a DLSS SR display target: the position inputs scaled back to the guest's pixels (x | y << 32, the
+    // float bits of guest / display size per axis; 0: none), so the program sees the render size it was written for.
+    std::uint64_t frag_scale = 0;
 };
 
 // Per slot, from the descriptor at draw time (part of the translation key).
@@ -116,17 +119,20 @@ struct SlotSpec {
     // 2D texture or storage slot bound to a larger image: the T# is its top-left part, as big as the T#'s extent, which the
     // program reads from the T# (it may change every frame) against the bound image's size (false: the whole image).
     bool part = false;
+    // 2D texture slot bound to a DLSS SR display target standing for the T#'s image at another size: unnormalized
+    // coordinates, texel loads and size queries keep the T#'s extent (from the T#), normalized sampling the whole image.
+    bool scaled = false;
 };
 // The spec as one word, field by field (the struct has padding): what the translation key hashes.
 inline std::uint64_t Pack(const SlotSpec& s) {
     return std::uint64_t(s.dim) | std::uint64_t(s.cls) << 4 | std::uint64_t(s.unnormalized) << 8 | std::uint64_t(s.degamma) << 9 | std::uint64_t(s.srgb) << 10 |
-           std::uint64_t(s.vfmt) << 11 | std::uint64_t(s.part) << 12 | std::uint64_t(s.dfmt) << 16 | std::uint64_t(s.nfmt) << 24 | std::uint64_t(s.dst_sel) << 32 |
+           std::uint64_t(s.vfmt) << 11 | std::uint64_t(s.part) << 12 | std::uint64_t(s.scaled) << 13 | std::uint64_t(s.dfmt) << 16 | std::uint64_t(s.nfmt) << 24 | std::uint64_t(s.dst_sel) << 32 |
            std::uint64_t(s.msaa4) << 48 | std::uint64_t(s.stencil) << 49;
 }
 inline SlotSpec Unpack(std::uint64_t w) {  // Pack's inverse
     SlotSpec s;
     s.dim = Dim(w & 15), s.cls = Class(w >> 4 & 15), s.unnormalized = w >> 8 & 1, s.degamma = w >> 9 & 1, s.srgb = w >> 10 & 1, s.vfmt = w >> 11 & 1;
-    s.part = w >> 12 & 1, s.dfmt = std::uint8_t(w >> 16), s.nfmt = std::uint8_t(w >> 24), s.dst_sel = std::uint16_t(w >> 32);
+    s.part = w >> 12 & 1, s.scaled = w >> 13 & 1, s.dfmt = std::uint8_t(w >> 16), s.nfmt = std::uint8_t(w >> 24), s.dst_sel = std::uint16_t(w >> 32);
     s.msaa4 = w >> 48 & 1;
     s.stencil = w >> 49 & 1;
     return s;
