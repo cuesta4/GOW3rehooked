@@ -387,6 +387,7 @@ Renderer::~Renderer() {
     if (d->q_stat) vkDestroyQueryPool(d->dev, d->q_stat, nullptr), vkDestroyQueryPool(d->dev, d->q_occ, nullptr);
     d->DestroySmaa();
     d->DestroyDlaa();
+    d->DestroyDisplayTargets();
     d->DestroyTextures();
     for (int k = 0; k < 2; ++k, d->SwapFrame()) {
         for (auto* v : {&d->stage, &d->stage_dev, &d->frame_temp})
@@ -556,6 +557,14 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const Target* color[8]{};
     VkImageView color_view[8]{};
     u32 rw = ~0u, rh = ~0u, col_format = ctx[0x1C5], target_mask = ctx[0x08E], color_count = 0;
+    // DLSS SR: the scene resolve draw itself never redirects (its guest image is the DLSS input). On this thread
+    // only: workers rely on the walk's resolve state.
+    bool resolve_ps = false;
+    if (!block_now && draw_ps_addr && dlaa.on) {
+        auto [it, fresh] = orb_hash_cache.try_emplace(draw_ps_addr, 0);
+        if (fresh) it->second = OrbShaderHash(draw_ps_addr, cpu);
+        resolve_ps = it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash;
+    }
     for (u32 k = 0; k < 8 && mode == 1; ++k) {
         const u32* cb = &ctx[0x318 + k * 15];
         const VkFormat fmt = ColorFormat(cb[4]);
@@ -567,6 +576,22 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         if (const bool bgra = AmdGpu::MrtSwizzle(cb[4] >> 11 & 3, AmdGpu::DataFormat(cb[4] >> 2 & 0x1F)).Map(0) == 2;
             std::atomic_ref(color[k]->bgra).load(std::memory_order_relaxed) != bgra)
             std::atomic_ref(color[k]->bgra).store(bgra, std::memory_order_relaxed);
+        // DLSS SR: a redirected flip buffer's draw renders into its display target.
+        if (!color[k]->depth && color[k]->samples == 1 && SrActive(color[k]->w, color[k]->h) && !resolve_ps) {
+            const Target* disp = Redirected(color[k]->base);
+            if (!disp && !stats.replay && !stats.trace && !dlaa.pending.scene && !dlaa.walk_resolved) {  // a menu submission's first draw to this flip buffer
+                bool flip = false;
+                {
+                    std::scoped_lock lock(targets_lock);
+                    flip = flip_bases.contains(color[k]->base);
+                }
+                if (flip) disp = DisplayTarget(*color[k]);
+            }
+            if (disp) {
+                std::atomic_ref(disp->rendered).store(frame, std::memory_order_relaxed);
+                color[k] = disp;
+            }
+        }
         color_view[k] = fmt == color[k]->fmt ? color[k]->t.view : TargetAttachment(*color[k], fmt);
         rw = std::min(rw, color[k]->w), rh = std::min(rh, color[k]->h), color_count = k + 1;
     }
@@ -604,6 +629,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         }
     }
     if (rw == ~0u) return Count(stats.skipped), Note("draw without attachments skipped");
+    const Target* scale_eff = nullptr;  // the display target this draw rasterizes against (color[0] first)
+    for (const Target* t : color)
+        if (t && t->display) scale_eff = t, break;
 
     // Restrict early tests to shaders without guest side effects, depth exports or dynamic discard.
     const u64 ps_addr = draw_ps_addr;
@@ -729,7 +757,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const bool gl_clip = !(clip >> 19 & 1);
     const float xs = vte & 1 ? F(ctx[0x10F]) : 1.0f, xo = vte & 2 ? F(ctx[0x110]) : 0.0f, ys = vte & 4 ? F(ctx[0x111]) : 1.0f,
                 yo = vte & 8 ? F(ctx[0x112]) : 0.0f, zs = vte & 16 ? F(ctx[0x113]) : 1.0f, zo = vte & 32 ? F(ctx[0x114]) : 0.0f;
-    const VkViewport vp{xo - xs, yo - ys, 2 * xs, 2 * ys, std::clamp(gl_clip ? zo - zs : zo, 0.0f, 1.0f), std::clamp(zo + zs, 0.0f, 1.0f)};
+    VkViewport vp{xo - xs, yo - ys, 2 * xs, 2 * ys, std::clamp(gl_clip ? zo - zs : zo, 0.0f, 1.0f), std::clamp(zo + zs, 0.0f, 1.0f)};
     if (vp.width <= 0 || vp.height == 0) return Count(stats.skipped), Note("degenerate viewport skipped");
     auto tl = [&](u32 r) { return std::pair<int, int>((int)(r & 0x7FFF), (int)(r >> 16 & 0x7FFF)); };
     auto [x0, y0] = tl(ctx[0x00C]);
@@ -740,8 +768,20 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         x0 = std::max(x0, a), y0 = std::max(y0, bb), x1 = std::min(x1, c), y1 = std::min(y1, d);
     }
     x1 = std::min<int>(x1, rw), y1 = std::min<int>(y1, rh);
-    const VkRect2D sc{{x0, y0}, {(u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)}};
+    VkRect2D sc{{x0, y0}, {(u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)}};
     full_depth_clear = clear_z && sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width >= clear_z->w && sc.extent.height >= clear_z->h;
+    const VkViewport vp_guest = vp;
+    const VkRect2D sc_guest = sc;
+    // A redirected draw rasterizes at the output size: viewport and scissor scale by output/render on both axes
+    // (the render area follows rw/rh from the display attachments; the depth clear below keeps the guest rectangle).
+    auto apply_scale = [&](const Target* eff) {
+        const float sx = float(eff->w) / float(eff->pitch), sy = float(eff->h) / float(eff->height);
+        vp.x = vp_guest.x * sx, vp.y = vp_guest.y * sy, vp.width = vp_guest.width * sx, vp.height = vp_guest.height * sy;
+        const int ox = std::min<int>(eff->w, int(std::lround(sc_guest.offset.x * sx))), oy = std::min<int>(eff->h, int(std::lround(sc_guest.offset.y * sy)));
+        const int ex = std::min<int>(eff->w, int(std::lround((sc_guest.offset.x + sc_guest.extent.width) * sx)));
+        const int ey = std::min<int>(eff->h, int(std::lround((sc_guest.offset.y + sc_guest.extent.height) * sy)));
+        sc = {{ox, oy}, {(u32)std::max(0, ex - ox), (u32)std::max(0, ey - oy)}};
+    };
 
     if (db_clear) {
         auto clear = [&](const Target* z, VkRect2D r) {
@@ -775,6 +815,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         for (u32 k = 0; k < 8; ++k) writes_color |= color[k] && target_mask >> (4 * k) & 0xF;
         if (!writes_color || mode != 1 || !(sh[0x08] | sh[0x09])) return void(Count(stats.draws));
     }
+    if (scale_eff) apply_scale(scale_eff);
 
     // Programs and their draw tables.
     ps_table.clear();
@@ -808,12 +849,24 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     // Depth-only passes still run the PS when it exports Z or kills (DB_SHADER_CONTROL Z_EXPORT / KILL_ENABLE).
     ps_const_patches.clear();
     const_patches = &ps_const_patches;
+    // In SR the anchor draw's own slots must already bind the display target: identify the PS first and evaluate
+    // before its slots resolve (Shader identifies again). A VS-only sample falls through to the check after.
+    const Target* eval_scene = nullptr;
+    if (dlaa.pending.scene && !block_now && ps_addr && (mode == 1 || ctx[0x203] & 0x41) &&
+        Identify(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, prep))
+        for (size_t k = 0; k < prep.desc.size() && !eval_scene; ++k) {
+            if (!prep.desc[k] || (*prep.slots)[k].kind == Gcn::SlotKind::Sampler) continue;
+            const u32* t = prep.desc[k];
+            if ((((u64)t[0] | (u64)(t[1] & 0x3F) << 32) << 8) == dlaa.pending.scene->base) eval_scene = dlaa.pending.scene;
+        }
+    if (eval_scene) DlaaEvaluate();
     ShaderRef ps = ps_addr && (mode == 1 || ctx[0x203] & 0x41)
                        ? Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, blend_mode)
                        : ShaderRef{};
     const_patches = nullptr;
     if (ps) collect_stored();
-    if (blend_mode && std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == color[0]->t.img; })) {
+    const Target* color0_eff = blend_mode && color[0] ? Redirected(color[0]->base) : nullptr;
+    if (blend_mode && std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == (color0_eff ? color0_eff->t.img : color[0]->t.img); })) {
         blend_mode = 0;
         draw_rts.resize(vs_rts);
         draw_stored.resize(vs_stored);
@@ -826,8 +879,45 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     // DLAA evaluates the resolved scene, with the transparents drawn over it since, before the first draw that samples
     // it: the post chain. Draws past the resolve record serially (DlaaResolveDraw), so this is the walk's own thread.
     if (dlaa.pending.scene && !block_now &&
-        std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == dlaa.pending.scene->t.img; }))
+        std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == dlaa.pending.scene->t.img; })) {
+        eval_scene = dlaa.pending.scene;
         DlaaEvaluate();
+    }
+    // The anchor draw resolved its attachments before the evaluation: point them at the display target instead,
+    // with the render area and viewport/scissor scaled to it, and the hazards on the image actually used.
+    if (const Target* disp = eval_scene ? Redirected(eval_scene->base) : nullptr) {
+        bool swapped = false;
+        for (u32 k = 0; k < 8; ++k)
+            if (color[k] && color[k]->base == eval_scene->base && color[k]->samples == 1 && !color[k]->display) {
+                const VkFormat cf = ColorFormat(ctx[0x318 + k * 15 + 4]);
+                color[k] = disp, swapped = true;
+                color_view[k] = cf == disp->fmt ? disp->t.view : TargetAttachment(*disp, cf);
+            }
+        if (swapped) {
+            std::atomic_ref(disp->rendered).store(frame, std::memory_order_relaxed);
+            rw = rh = ~0u;
+            for (const Target* t : color)
+                if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
+            if (depth) rw = std::min(rw, depth->w), rh = std::min(rh, depth->h);
+            apply_scale(disp);
+            for (auto& u : draw_rts)
+                if (u.first == eval_scene->t.img) u.first = disp->t.img;
+            if (blend_mode && color[0] == disp) {
+                if (disp->t.usage & VK_IMAGE_USAGE_STORAGE_BIT)
+                    blend_element = TargetBlendElement(*disp);
+                else {  // no storage image for the interlock: redo the PS as a plain draw (as the self-sample redo)
+                    blend_mode = 0;
+                    draw_rts.resize(vs_rts);
+                    draw_stored.resize(vs_stored);
+                    ps_const_patches.clear();
+                    const_patches = &ps_const_patches;
+                    ps = Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table);
+                    const_patches = nullptr;
+                    if (ps) collect_stored();
+                }
+            }
+        }
+    }
     // The scene's resolve and the depth it samples, for the pass that follows it (SceneResolved).
     const bool scene_resolve = ps && prep.scene_resolve && !blend_mode && color[0] && color[0]->samples == 1;
     const u64 resolve_db_base = (u64)ctx[0x014] << 8;  // the resolve draw's DB target (DLAA's depth when bound_depth is not it)
@@ -1725,6 +1815,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
     if (r.smaa.want.load(std::memory_order_relaxed) != r.smaa.size) r.ResizeSmaa();
     if (r.dlaa.on) r.BeginDlaaFrame();
+    if (r.dlaa.on) r.ClearDisplayRedirect();
     if (r.stats.trace) r.BeginTraceProbes();
     // Guest ranges the CPU wrote since the last frame, and the last frame's GPU writes: textures over them are uploaded again.
     r.dirty.clear();

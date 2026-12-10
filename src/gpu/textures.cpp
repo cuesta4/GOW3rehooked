@@ -1935,7 +1935,7 @@ void Renderer::Impl::EvictTextures(u32 age, bool defer_elements, bool vram) {
             for (auto& [f, v] : t.attach)
                 if (v && v != t.t.view) graves.views.push_back(v);
             for (auto [key, el] : t.views)
-                if (el) free_elements[key >> 44 & 0xFF].push_back(el);
+                if (el) free_elements[u32(key >> 44)].push_back(el);
             if (t.t.img) graves.own.push_back(t.t);
             if (t.stencil_copy.img) graves.own.push_back(t.stencil_copy);
             if (t.storage_copy.img) graves.own.push_back(t.storage_copy);
@@ -2335,10 +2335,10 @@ u32 Renderer::Impl::StencilTexture(Target& target, const u32* t, u32 binding) {
 
 // A linear color target (CB tile index 8: the 1x1 luminance the CPU reads) goes back to the mirror after each draw to it.
 // Only the drawn rectangle: the surface's declared slice can span unrelated data (the 1x1 luminance target declares
-// 128x64 texels over shader programs).
+// 128x64 texels over shader programs). A display target has no guest memory at its size: never written back.
 void Renderer::Impl::WriteBackTarget(const Target& t, u32 pitch, VkRect2D area) {
     const u32 x0 = (u32)area.offset.x, y0 = (u32)area.offset.y, x1 = std::min(t.w, x0 + area.extent.width), y1 = std::min(t.h, y0 + area.extent.height);
-    if (t.samples > 1 || x1 <= x0 || y1 <= y0) return;
+    if (t.display || t.samples > 1 || x1 <= x0 || y1 <= y0) return;
     const u64 tb = TexelBytes(t.fmt), lo = t.base + ((u64)y0 * pitch + x0) * tb, hi = t.base + ((u64)(y1 - 1) * pitch + x1) * tb;
     if (hi > mirror_size) return;
     EndRendering();
@@ -2359,14 +2359,139 @@ void Renderer::Impl::WriteBackTarget(const Target& t, u32 pitch, VkRect2D area) 
     }
 }
 
+// ---- DLSS SR display targets ----
+
+const Renderer::Impl::Target* Renderer::Impl::DisplayLocked(u64 base) const {
+    const auto it = display_targets.find(base);
+    if (it == display_targets.end()) return nullptr;
+    const Target& d = it->second;
+    if (!SrActive(d.pitch, d.height)) return nullptr;
+    if (disp_active.contains(base)) return &d;
+    // No scene resolve in this submission (menus, videos, loading screens): a presented flip buffer is the display target.
+    if (!stats.replay && !stats.trace && !dlaa.pending.scene && !dlaa.walk_resolved && flip_bases.contains(base)) return &d;
+    return nullptr;
+}
+
+const Renderer::Impl::Target* Renderer::Impl::Redirected(u64 base) const {
+    std::scoped_lock lock(targets_lock);
+    return DisplayLocked(base);
+}
+
+Renderer::Impl::Target* Renderer::Impl::DisplayTarget(const Target& scene) {
+    const u32 want_w = dlaa.out_w ? dlaa.out_w : scene.w, want_h = dlaa.out_h ? dlaa.out_h : scene.h;
+    const auto rgba8 = [](VkFormat f) { return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB; };
+    const auto fits = [&](const Target& d) { return d.w == want_w && d.h == want_h && (d.fmt == scene.fmt || (rgba8(d.fmt) && rgba8(scene.fmt))); };
+    {
+        std::scoped_lock lock(targets_lock);
+        if (auto it = display_targets.find(scene.base); it != display_targets.end() && fits(it->second)) return &it->second;
+    }
+    Target t{};
+    t.base = scene.base, t.w = want_w, t.h = want_h, t.pitch = scene.w, t.height = scene.h, t.samples = 1, t.display = true;
+    t.fmt = scene.fmt;
+    // Storage usage for NGX's UNORM output view, as GetTarget makes it for an SRGB target (extended usage through UINT).
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(pd, t.fmt, &fp);
+    bool storage = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    VkImageCreateFlags flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!storage && t.fmt == VK_FORMAT_R8G8B8A8_SRGB) {
+        vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R8G8B8A8_UINT, &fp);
+        VkImageFormatProperties ip{};
+        const auto extended = flags | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+            vkGetPhysicalDeviceImageFormatProperties(pd, t.fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage | VK_IMAGE_USAGE_STORAGE_BIT,
+                                                     extended, &ip) == VK_SUCCESS &&
+            ip.maxExtent.width >= want_w && ip.maxExtent.height >= want_h && ip.sampleCounts & VK_SAMPLE_COUNT_1_BIT)
+            storage = true, flags = extended;
+        if (!storage) {  // an UNORM image carries the same bytes through SRGB views and takes storage usage
+            t.fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            vkGetPhysicalDeviceFormatProperties(pd, t.fmt, &fp);
+            storage = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        }
+    }
+    if (storage) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    else Note(std::format("DLSS display target for {:#x}: format {} has no storage image support", scene.base, int(t.fmt)));
+    {
+        std::scoped_lock res(res_lock);
+        t.t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, t.fmt, want_w, want_h, 1, 1, VK_SAMPLE_COUNT_1_BIT, usage,
+                        VK_IMAGE_ASPECT_COLOR_BIT, 1, flags, true);
+        if (!t.t.img) return Note("DLSS display target allocation failed"), nullptr;
+        fresh.push_back({t.t.img, VK_IMAGE_ASPECT_COLOR_BIT});
+        std::scoped_lock lock(targets_lock);
+        if (auto it = display_targets.find(scene.base); it != display_targets.end()) {
+            Target& old = it->second;
+            if (fits(old)) {  // made by another recording thread meanwhile: keep theirs
+                graves.own.push_back(t.t);
+                return &old;
+            }
+            graves.views.insert(graves.views.end(), old.owned_views.begin(), old.owned_views.end());
+            for (auto& [f, v] : old.attach)
+                if (v && v != old.t.view) graves.views.push_back(v);
+            for (auto [key, el] : old.views)
+                if (el) free_elements[u32(key >> 44)].push_back(el);
+            if (old.t.img) graves.own.push_back(old.t);
+            if (old.stencil_copy.img) graves.own.push_back(old.stencil_copy);
+            if (old.storage_copy.img) graves.own.push_back(old.storage_copy);
+            display_targets.erase(it);
+        }
+        Target* made = &display_targets.emplace(scene.base, std::move(t)).first->second;
+        if (auto a = disp_active.find(scene.base); a != disp_active.end()) a->second = made;
+        flip_bases.insert(scene.base);
+        std::atomic_ref(redirect_gen).fetch_add(1, std::memory_order_release);
+        return made;
+    }
+}
+
+void Renderer::Impl::BeginDisplayRedirect(const Target& scene) {
+    if (!SrActive(scene.w, scene.h)) return;
+    Target* d = DisplayTarget(scene);
+    if (!d) return;
+    {
+        std::scoped_lock lock(targets_lock);
+        disp_active[scene.base] = d;
+        flip_bases.insert(scene.base);
+    }
+    std::atomic_ref(d->rendered).store(frame, std::memory_order_relaxed);
+    std::atomic_ref(redirect_gen).fetch_add(1, std::memory_order_release);  // the memos' target elements change with it
+}
+
+void Renderer::Impl::ClearDisplayRedirect() {
+    std::scoped_lock lock(targets_lock);
+    disp_active.clear();
+}
+
+void Renderer::Impl::DestroyDisplayTargets() {
+    for (auto& [base, t] : display_targets) {
+        (void)base;
+        for (auto v : t.owned_views) vkDestroyImageView(dev, v, nullptr);
+        for (auto& [f, v] : t.attach)
+            if (v && v != t.t.view) vkDestroyImageView(dev, v, nullptr);
+        if (t.t.img) FreeImage(t.t);
+        if (t.stencil_copy.img) FreeImage(t.stencil_copy);
+        if (t.storage_copy.img) FreeImage(t.storage_copy);
+    }
+    display_targets.clear(), disp_active.clear(), flip_bases.clear();
+}
+
 bool Renderer::FindTarget(std::uint64_t base, Surface& out) {
     std::scoped_lock lock(d->targets_lock);
     const Impl::Target* shown = nullptr;
-    d->TargetsAt(base, [&](const Impl::Target& t) {
-        if (!t.depth && t.samples == 1 && t.w * t.h > out.w * out.h) out = {t.t.img, t.fmt, t.w, t.h}, shown = &t;
-    });
+    // The display target stands for the flip buffer once a submission wrote it (this one, or the last the presenter lags).
+    if (const Impl::Target* disp = d->DisplayLocked(base)) {
+        const u32 rendered = std::atomic_ref(disp->rendered).load(std::memory_order_relaxed);
+        const u32 now = std::atomic_ref(d->frame).load(std::memory_order_relaxed);
+        if (rendered != ~0u && now - rendered <= 1) out = {disp->t.img, disp->fmt, disp->w, disp->h}, shown = disp;
+    }
+    if (!shown)
+        d->TargetsAt(base, [&](const Impl::Target& t) {
+            if (!t.depth && t.samples == 1 && t.w * t.h > out.w * out.h) out = {t.t.img, t.fmt, t.w, t.h}, shown = &t;
+        });
     // On display: used, so EvictTextures keeps it while the game flips it without drawing it.
-    if (shown) std::atomic_ref(shown->used).store(std::atomic_ref(d->frame).load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (shown) {
+        std::atomic_ref(shown->used).store(std::atomic_ref(d->frame).load(std::memory_order_relaxed), std::memory_order_relaxed);
+        d->flip_bases.insert(base);
+    }
     return out.image != VK_NULL_HANDLE;
 }
 
@@ -2669,7 +2794,15 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
             return tex_keep = false, StencilTexture(*it->second.first, t, binding);
     const u64 hash = ::Gpu::PieceHash::TextureKey(t, 32), key = hash + binding * 0x9E3779B97F4A7C15ull;
     auto& memo = Memos().tex;
-    if (const MemoTex* m = stats.trace ? nullptr : memo.Find(key)) return tex_used = *m, Reuse(*m, t, storage);
+    if (const MemoTex* m = stats.trace ? nullptr : memo.Find(key)) {
+        // A redirected base changed its standing target since the memo: resolve it again below.
+        bool stale = false;
+        if (m->target) {
+            const Target* eff = Redirected(m->target->base);
+            stale = m->target->display ? eff != m->target : eff && eff != m->target;
+        }
+        if (!stale) return tex_used = *m, Reuse(*m, t, storage);
+    }
     std::scoped_lock res(res_lock);
     if (stats.trace && !stats.trace_lines.empty())
         stats.trace_lines.back() += std::format(" | T {:x} {}x{} fmt {}/{} tile {} type {} kind {}{}", base, (t[2] & 0x3FFF) + 1, (t[2] >> 14 & 0x3FFF) + 1,
@@ -2699,10 +2832,14 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
         });
         if (rt) {
             if (std::atomic_ref(rt->used).load(std::memory_order_relaxed) != frame) std::atomic_ref(rt->used).store(frame, std::memory_order_relaxed);
+            // Redirected since the evaluation (or a menu submission): the display target is the texture, at full size.
+            const Target* eff = !rt->depth && rt->samples == 1 && kind < 4 ? Redirected(rt->base) : nullptr;
+            Target& use_rt = eff ? *const_cast<Target*>(eff) : *rt;
             u64 sub = 0;
-            const u32 e = TargetTexture(*rt, t, kind, binding, sub);
+            const u32 e = TargetTexture(use_rt, t, kind, binding, sub);
             if (!e) return tex_keep = false, 0;
-            tex_used = memo[key] = {nullptr, e, rt->t.img, sub, rt}, draw_rts.push_back({rt->t.img, storage}), tex_sub = sub;
+            if (eff) sub = 0;
+            tex_used = memo[key] = {nullptr, e, use_rt.t.img, sub, &use_rt}, draw_rts.push_back({use_rt.t.img, storage}), tex_sub = sub;
             return e;
         }
         if (!theirs && !stats.replay) {  // the game reused the memory: textures, until a target is drawn there again
