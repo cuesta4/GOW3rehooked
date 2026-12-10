@@ -371,7 +371,9 @@ bool Renderer::Impl::SetupDlaa() {
         int init_result = 0;
         NgxGetI(ngx->capabilities, "SuperSampling.FeatureInitResult", &init_result);
         return fail(needs_driver ? "DLSS needs a newer NVIDIA driver; DLAA is off"
-                                 : std::format("DLSS is unavailable (nvngx_dlss not found next to the executable or in GOW3_DLSS_DIR; init result {:#x}); DLAA is off",
+                                 : std::format("DLSS is unavailable: nvngx_dlss.dll is not included with Rehooked; download it from the NVIDIA DLSS SDK "
+                                             "(https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel) and place it next to gow3.exe "
+                                             "(or in GOW3_DLSS_DIR) (init result {:#x}); DLAA/DLSS is off",
                                                init_result));
     }
     if (NgxFailed(ngx->allocate_parameters(&ngx->params)) || !ngx->params)

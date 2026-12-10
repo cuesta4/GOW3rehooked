@@ -135,6 +135,8 @@ The game's default is 2x MSAA and trilinear texture filtering. You can go up to 
 
 From the title menu, open **Rehooked → Graphics → Post Effects** to choose SMAA for the 3D scene, CMAA2 or Fast Adaptive AA for the finished image, or SMAA + FAAA to apply both SMAA and Fast Adaptive AA.
 
+On NVIDIA RTX GPUs, **DLAA** anti-aliases the 3D scene at the selected resolution, and **DLSS** renders it below the selected resolution (set by **DLSS Quality**) and reconstructs it up to it. Both need NVIDIA's `nvngx_dlss.dll`, which Rehooked does not include: download it from the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel) and place it in the game folder, next to `gow3.exe`.
+
 **Rehooked → Graphics** also lets you toggle **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
 
 When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1 to enlarge and Lanczos 2 to shrink (better).
@@ -269,7 +271,8 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 | --- | --- | --- |
 | MSAA | Off, **2x**, 4x | Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
 | Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost. |
-| Post Effects | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA | SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. |
+| Post Effects | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA, DLAA, DLSS | SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. DLAA and DLSS (NVIDIA RTX) replace MSAA and need `nvngx_dlss.dll` next to `gow3.exe` (see [Image quality](#image-quality)). |
+| DLSS Quality | **Quality**, Balanced, Performance, Ultra Performance | How far below the selected resolution DLSS renders the 3D scene: two thirds, 58%, half or one third. Only used when Post Effects is DLSS. |
 | Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail. |
 | Motion Blur | **On**, Off | The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU. |
 | Depth of Field | **On**, Off | Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU. |
