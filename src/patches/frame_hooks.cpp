@@ -134,6 +134,7 @@ thread_local struct {
     CameraJitter offset;
 } applied_jitter;
 float dlaa_width, dlaa_height;
+u32 dlaa_phases = 32;  // Halton jitter phases: 32 at native size, more below it so each output pixel is sampled
 constexpr u64 kGuestRenderFrame = 0x1a78024;
 
 float Halton(u32 index, u32 base) {
@@ -159,7 +160,7 @@ void PS4_SYSV_ABI OnBuildProjection(u64 camera) {
     if (camera != dlaa_camera) return;
     applied_jitter = {camera, *Guest<const u32*>(kGuestRenderFrame), {}};
     if (!DlaaCapture::jitter_ready.load(std::memory_order_relaxed)) return;
-    const u32 sample = (applied_jitter.frame % 32) + 1;
+    const u32 sample = (applied_jitter.frame % dlaa_phases) + 1;
     const CameraJitter jitter{2.0f * (Halton(sample, 2) - 0.5f) / dlaa_width,
                               -2.0f * (Halton(sample, 3) - 0.5f) / dlaa_height};
     applied_jitter.offset = jitter;
@@ -604,9 +605,12 @@ void AddFrameHooks(Detours& detours, const Config& config) {
         {0x168f00, reinterpret_cast<const void*>(OnGodRaysUpdate)},
         {0x169870, reinterpret_cast<const void*>(OnGodRaysRender)},
     });
-    if (config.anti_aliasing == AntiAliasing::Dlaa) {
-        dlaa_width = float(Resolutions[config.resolution].width);
-        dlaa_height = float(Resolutions[config.resolution].height);
+    if (UsesNgx(config)) {
+        const auto [render_w, render_h] = RenderSize(config);
+        dlaa_width = float(render_w);
+        dlaa_height = float(render_h);
+        const float ratio = float(Resolutions[config.resolution].width) / float(render_w);
+        dlaa_phases = std::max(32u, u32(std::ceil(8.f * ratio * ratio)));
         constexpr u8 finalize_camera[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb};
         constexpr u8 build_projection[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00};
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,

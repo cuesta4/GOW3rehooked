@@ -260,9 +260,15 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
         const auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
         Extras::LoadFromConfig(config);
         GpuThread::Configure(config.anisotropy, config.anti_aliasing == AntiAliasing::Smaa || config.anti_aliasing == AntiAliasing::SmaaFaaa,
-                             config.anti_aliasing == AntiAliasing::Dlaa);
-        if (config.anti_aliasing == AntiAliasing::Dlaa && config.msaa != 1)
-            Log("DLAA: MSAA is forced to 1x while DLAA is selected (the saved MSAA choice is kept)");
+                             UsesNgx(config), std::uint32_t(Resolutions[config.resolution].width), std::uint32_t(Resolutions[config.resolution].height),
+                             NgxPerfQuality(config));
+        if (UsesNgx(config) && config.msaa != 1)
+            Log("DLAA/DLSS: MSAA is forced to 1x while DLAA/DLSS is selected (the saved MSAA choice is kept)");
+        if (config.anti_aliasing == AntiAliasing::Dlss) {
+            const auto [render_w, render_h] = RenderSize(config);
+            Log(std::format("DLSS: renders at {}x{}, output {}x{} (perf quality {})", render_w, render_h,
+                            Resolutions[config.resolution].width, Resolutions[config.resolution].height, NgxPerfQuality(config)));
+        }
         if (DebugEnabled()) Log(std::format("Configuration: {} at {:.2f} fps, skip intro {}, skip videos {}, mode {}",
                         Resolutions[config.resolution].name, GameFrameRate(config.fps), config.skip_intro, config.skip_videos,
                         static_cast<int>(config.display_mode)));
@@ -291,7 +297,7 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
 #ifdef _WIN32
         // Create the NGX-capable Vulkan device before the guest reserves its address space.
         // NVIDIA's Windows ICD can fail in vkCreateDevice with NVX_binary_import after that reservation.
-        early_window = flags == 0 && config.anti_aliasing == AntiAliasing::Dlaa;
+        early_window = flags == 0 && UsesNgx(config);
         if (early_window) {
             // Keep the video arena within the renderer's 32 GiB mirror. CUDA can otherwise reserve
             // the low addresses before Orbis sees them. Reserve only this range during Vulkan startup,

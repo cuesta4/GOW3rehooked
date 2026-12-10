@@ -159,8 +159,11 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
     // Resolution patches (kvicken + cuesta4): output size, the fixed 1920x1080 pool render target and its users, and
     // the half-resolution luminance buffers; all of them below 1080p too, since effects sample them with the scene's
     // texel size. Every option includes the Texture Corruption Fix: Video Arena 1.25 GiB -> `arena`.
-    const auto& resolution = Resolutions[config.resolution];
-    if (config.resolution != NativeResolution) {
+    // The guest renders at RenderSize (the output resolution scaled down under DLSS), so it is patched to that size.
+    const auto [render_width, render_height] = RenderSize(config);
+    const auto& output = Resolutions[config.resolution];
+    const Resolution resolution{output.name, int(render_width), int(render_height), output.aspect};
+    if (render_width != 1920 || render_height != 1080) {
         struct Site { u64 rva; u32 size; bool height, half; };
         static constexpr Site sites[]{
             {0x1f0c5b, 4, false}, {0x1f0c63, 4, true}, {0x1f0c6c, 2, false}, {0x1f0c73, 2, true},

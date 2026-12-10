@@ -336,7 +336,8 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
 
 namespace Hooks {
 void AddDisplayHooks(Detours& detours, const Config& config) {
-    const auto& resolution = Resolutions[config.resolution];
+    const auto [render_width, render_height] = RenderSize(config);
+    const Resolution resolution{Resolutions[config.resolution].name, int(render_width), int(render_height), Resolutions[config.resolution].aspect};
     // The orthographic combat HUD spans 32 by 18 at 16:9. Preserve each edge's inset
     // when the horizontal span changes and keep the HUD's vertical scale.
     if (std::abs(resolution.AspectDifference()) > 9)

@@ -151,6 +151,8 @@ public:
     void SetMotionBlurFrameTime(float seconds);
     void SetSmaa(bool on);  // SMAA on the scene right after its resolve (smaa.cpp)
     void SetDlaa(bool on);  // DLAA (NGX) on the scene right after its resolve (dlaa.cpp); falls back off when unavailable
+    // The NGX output (display) size and perf quality, set once after SetDlaa (dlaa.cpp); equal to the render size for DLAA.
+    void SetNgxOutput(std::uint32_t out_w, std::uint32_t out_h, int perf_quality);
 
     // ---- Guest memory, occlusion queries and display surfaces ----
     // Guest memory the GPU may read; staged and copied to the mirror at the next Submit. True when any of it changed.

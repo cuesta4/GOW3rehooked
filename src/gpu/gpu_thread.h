@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <span>
 #include "orbis/common/types.h"
@@ -14,7 +15,7 @@ struct Surface;
 // follow the GPU's work. GOW3_NULL_GPU=1 skips the drawing.
 namespace Gow3::GpuThread {
 // ---- Lifecycle and submission ----
-void Configure(unsigned anisotropy, bool smaa, bool dlaa);
+void Configure(unsigned anisotropy, bool smaa, bool ngx, std::uint32_t out_w, std::uint32_t out_h, int perf_quality);
 void Start();
 // Command buffers as (address, dword count); processed asynchronously in submission order.
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
