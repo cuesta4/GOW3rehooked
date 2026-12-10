@@ -801,6 +801,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const bool probe_vs = prep.in.probe;
     const bool clear_vs = rect_vs && ClearVs(prep.in.code);
     const bool velocity_vs = prep.in.object_motion != 0;
+    const u64 vs_orb = prep.orb_hash;
     const bool shadow_quad = vs && prim == 6 && op == 0x2D && b[0] == 4 && instances <= 1 && mask0 == VK_COLOR_COMPONENT_B_BIT &&
                              !stats.trace && !boom_on && vs_const_patches.empty() && draw_stored.empty() && ShadowQuad(prep.pkey, prep.in, vs_table);
     vs_rts = draw_rts.size();
@@ -822,6 +823,11 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         const_patches = nullptr;
         if (ps) collect_stored();
     }
+    // DLAA evaluates the resolved scene, with the transparents drawn over it since, before the first draw that samples
+    // it: the post chain. Draws past the resolve record serially (DlaaResolveDraw), so this is the walk's own thread.
+    if (dlaa.pending.scene && !block_now &&
+        std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == dlaa.pending.scene->t.img; }))
+        DlaaEvaluate();
     // The scene's resolve and the depth it samples, for the pass that follows it (SceneResolved).
     const bool scene_resolve = ps && prep.scene_resolve && !blend_mode && color[0] && color[0]->samples == 1;
     const u64 resolve_db_base = (u64)ctx[0x014] << 8;  // the resolve draw's DB target (DLAA's depth when bound_depth is not it)
@@ -832,6 +838,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         color[1] = &dlaa.objects;
         color_view[1] = dlaa.objects.t.view;
         color_count = 2;
+    } else if (dlaa.velocity_base && (block_now || !dlaa.pending.scene) && ps && !prep.velocity_resolve &&
+               (u64(ctx[0x318]) << 8) == dlaa.velocity_base) {
+        // Not between the resolve and the evaluation (serial): particles add their own motion to the same target there.
+        DlaaUnknownVelocityDraw(vs_orb, prep.orb_hash);
     }
     if (blend_mode) {
         ps_table.push_back(blend_element);

@@ -910,6 +910,7 @@ struct Renderer::Impl {
         bool dof_composite = false;
         bool linear_copy = false;
         bool scene_resolve = false;
+        u64 orb_hash = 0;  // the program's .orb footer hash (0: none)
         std::vector<Gcn::SlotSpec> spec;
         std::vector<const u32*> desc;   // descriptor of each slot (null: unreadable)
         std::vector<const u32*> fdesc;  // V# of each format load (null: unreadable)
@@ -1408,7 +1409,13 @@ struct Renderer::Impl {
         VkSampler point = VK_NULL_HANDLE;
         Tex mv, output;                              // RG16F motion, RGBA8 UNORM DLAA output (both of the scene's size)
         Target objects{};                           // private second attachment of the game's VelocityPass
-        u64 velocity_base = 0;                      // guest velocity target initialized in this submission
+        u64 velocity_base = 0;                      // guest velocity target initialized in this submission (until the resolve)
+        struct Pending {                            // the scene resolve awaiting its evaluation (scene null: none)
+            const Target* scene = nullptr;          // the targets themselves: views are memoized by Target address
+            const Target* depth = nullptr;
+            bool gl_clip = false;
+        } pending;
+        bool walk_resolved = false;                 // the walk passed the scene resolve: later draws record serially
         VkImageView depth_view = VK_NULL_HANDLE;     // sampled view of the resolved depth target (by base and image)
         u64 depth_view_base = 0;
         VkImage depth_view_img = VK_NULL_HANDLE;
@@ -1423,7 +1430,7 @@ struct Renderer::Impl {
         bool have_last = false;
         float last_cur[16]{};
         std::chrono::steady_clock::time_point last_begin{};
-        bool logged_no_depth = false, logged_no_snap = false;
+        bool logged_no_depth = false, logged_no_snap = false, logged_no_anchor = false;
     } dlaa;
     bool SetupDlaa();
     void DestroyDlaa();
@@ -1431,7 +1438,9 @@ struct Renderer::Impl {
     void BeginDlaaVelocityPass(const Target& velocity);
     static bool IsDlaaVelocityResolve(u64 shader);
     u16 DlaaMotionExport(Gcn::Stage stage, u64 shader) const;
-    // Right after the resolve draw (from SceneResolved): motion generation, NGX evaluation into `output`, copy back.
+    void DlaaUnknownVelocityDraw(u64 vs, u64 ps);  // logs once per pair: a VelocityPass draw whose object motion is lost
+    void DlaaEvaluate();  // the pending resolve, at the first draw that samples the scene (before the post chain)
+    // Right after the resolve draw (from SceneResolved): the inputs for DlaaEvaluate (motion, NGX into `output`, copy back).
     void DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip);
     bool DlaaResolveDraw(const CpuRead& cpu);  // the walk: is this draw the scene resolve (record it serially)?
     // The resolve's depth: not the depth buffer but an R32F target of the scene's size among draw_rts[from..] (the

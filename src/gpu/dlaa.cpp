@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// DLAA (NVIDIA DLSS Super Resolution at native resolution) on the scene right after its resolve
-// (SceneResolved in smaa.cpp, before transparents, particles, post and HUD, so no HUD enters the
-// temporal history). The evaluated output is copied back into the scene target, so the draws and
-// the present that follow consume it.
+// DLAA (NVIDIA DLSS Super Resolution at native resolution) on the scene: its resolve (SceneResolved in
+// smaa.cpp) records the inputs, and the evaluation runs at the first later draw that samples the scene
+// -- the post chain -- so the transparents and particles drawn in between are in the input and neither
+// post nor HUD enters the temporal history. The output is copied back into the scene target, so the
+// draws and the present that follow consume it.
 //
 // NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
 // feature library the core finds through the search paths given at initialization (the executable's
@@ -402,7 +403,14 @@ void Renderer::Impl::DestroyDlaa() {
 }
 
 void Renderer::Impl::BeginDlaaFrame() {
-    dlaa.velocity_base = 0;
+    dlaa.velocity_base = 0, dlaa.walk_resolved = false;
+    if (dlaa.pending.scene) {  // no draw sampled the scene after its resolve: no post chain to anchor on
+        dlaa.pending = {};
+        if (!dlaa.logged_no_anchor) {
+            dlaa.logged_no_anchor = true;
+            Gow3::Log("DLAA: a submission resolved the scene but never sampled it afterwards; DLAA skipped it");
+        }
+    }
     if (stats.replay) return;
     const auto now = std::chrono::steady_clock::now();
     if (dlaa.last_begin.time_since_epoch().count()) {
@@ -466,12 +474,24 @@ void Renderer::Impl::BeginDlaaVelocityPass(const Target& velocity) {
 
 bool Renderer::Impl::DlaaResolveDraw(const CpuRead& cpu) {
     if (!dlaa.on || stats.trace) return false;
+    if (dlaa.walk_resolved) return true;  // up to the evaluation's anchor (Draw), which must run on the walk's thread
     if ((ctx[0x202] >> 4 & 7) != 1) return false;
     const u64 ps_addr = (u64)(sh[0x08] | (u64)sh[0x09] << 32) << 8;
     if (!ps_addr) return false;
     auto [it, fresh] = orb_hash_cache.try_emplace(ps_addr, 0);
     if (fresh) it->second = OrbShaderHash(ps_addr, cpu);
-    return it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash || IsDlaaVelocityResolve(it->second);
+    if (it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash) return dlaa.walk_resolved = true;
+    return IsDlaaVelocityResolve(it->second);
+}
+
+void Renderer::Impl::DlaaUnknownVelocityDraw(u64 vs, u64 ps) {
+    static std::mutex lock;
+    static std::vector<std::pair<u64, u64>> seen;
+    std::scoped_lock guard(lock);
+    if (seen.size() >= 32 || std::find(seen.begin(), seen.end(), std::pair{vs, ps}) != seen.end()) return;
+    seen.push_back({vs, ps});
+    Gow3::Log(std::format("DLAA: VelocityPass draw with shaders outside the object-motion list (vs {:016x}, ps {:016x}); "
+                          "its pixels keep the camera motion", vs, ps));
 }
 
 void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip) {
@@ -511,6 +531,19 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
         Gow3::Log(std::format("DLAA: depth for NGX is {:#x} ({}x{}, format {}, {} samples, via {})", z->base, z->w, z->h, int(z->fmt), z->samples,
                               bound == z ? "the resolve draw's depth" : "its DB target"));
     }
+    // Evaluated at the first draw that samples the scene (DlaaEvaluate, from Draw): the transparents and particles drawn
+    // over it until then belong to the input, and no jittered pixel reaches the post chain or the HUD unresolved.
+    dlaa.pending = {&scene, z, gl_clip};
+}
+
+void Renderer::Impl::DlaaEvaluate() {
+    const Dlaa::Pending p = std::exchange(dlaa.pending, {});
+    const Target& scene = *p.scene;
+    const Target* const z = p.depth;
+    const bool gl_clip = p.gl_clip;
+    auto* const ngx = static_cast<NgxState*>(dlaa.ngx);
+    if (!ngx || !ngx->params) return;
+    const auto& camera = dlaa.camera;
     DlaaPush push{};
     if (!Reproject(camera.cur, camera.prev, push.reprojection)) {
         ngx->Fail("the current view-projection is not invertible; DLAA skipped this frame");
@@ -545,7 +578,7 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
             return;
         }
     }
-    EndRendering(true);  // the resolve's writes before the reads below, and out of its pass
+    EndRendering(true);  // the scene's writes before the reads below, and out of the open pass
     if (fresh_images) ToGeneral(cmd, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT), ToGeneral(cmd, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT);
     bool created = false;
     if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h) {

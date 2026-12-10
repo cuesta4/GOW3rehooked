@@ -516,6 +516,7 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
     p.scene_resolve = stage == Gcn::Stage::Pixel && (pm.orb_hash == kSceneResolveOrbHash || pm.orb_hash == kSceneResolve1xOrbHash);
     p.velocity_resolve = stage == Gcn::Stage::Pixel && IsDlaaVelocityResolve(pm.orb_hash);
+    p.orb_hash = pm.orb_hash;
     Gcn::Input& in = p.in;
     in.stage = stage, in.code = code, in.fetch = fetch, in.rsrc1 = rsrc1, in.rsrc2 = rsrc2;
     in.object_motion = DlaaMotionExport(stage, pm.orb_hash);
