@@ -52,7 +52,7 @@ void Check(VkResult result, const char* what) {
 const Device& Get() { return context; }
 std::mutex& QueueMutex() { return queue_mutex; }
 
-void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool dlaa) {
+void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx) {
     u32 extension_count{};
     const auto* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!extensions) throw std::runtime_error(std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError());
@@ -233,7 +233,7 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool dlaa) {
     context.full_screen_exclusive = caps2 && has(device_available, "VK_EXT_full_screen_exclusive");
     if (context.full_screen_exclusive) device_extensions.push_back("VK_EXT_full_screen_exclusive");
 #endif
-    context.ngx = dlaa && has(device_available, "VK_NVX_binary_import") && has(device_available, "VK_NVX_image_view_handle");
+    context.ngx = ngx && has(device_available, "VK_NVX_binary_import") && has(device_available, "VK_NVX_image_view_handle");
     if (context.ngx) {
         device_extensions.push_back("VK_NVX_binary_import");
         device_extensions.push_back("VK_NVX_image_view_handle");
@@ -255,7 +255,7 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool dlaa) {
     };
     VkResult created = create();
     if (created != VK_SUCCESS && context.ngx) {
-        Log(std::format("DLAA unavailable: Vulkan device creation with NGX failed ({})", int(created)));
+        Log(std::format("NGX unavailable: Vulkan device creation with NGX failed ({})", int(created)));
         device_extensions.resize(device_extensions.size() - 2);
         context.ngx = false;
         requested.clear();

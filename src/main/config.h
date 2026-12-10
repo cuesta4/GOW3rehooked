@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <string_view>
+#include <utility>
 
 namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
-enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa, Dlaa };  // SMAA and DLAA run in the renderer. CMAA2 and FAAA run in the presenter.
+enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa, Dlaa, Dlss };  // SMAA and DLAA/DLSS run in the renderer. CMAA2 and FAAA run in the presenter.
+enum class DlssQuality { Quality, Balanced, Performance, UltraPerformance };
 enum class ScalingFilter { Bilinear, Fsr1 };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
@@ -105,6 +107,7 @@ struct Config {
     unsigned hdr_paper_white = 200;          // nits
     unsigned hdr_peak = 1000;                // nits
     AntiAliasing anti_aliasing = AntiAliasing::None;
+    DlssQuality dlss_quality = DlssQuality::Quality;
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;
@@ -125,23 +128,67 @@ struct Config {
     bool depth_of_field = true;
     bool bloom = true;
 };
-// DLAA temporally anti-aliases the single-sampled scene: the game's MSAA targets stay at 1x while it is selected
-// (the saved MSAA choice is kept and applies again with any other mode).
-inline unsigned EffectiveMsaa(const Config& c) { return c.anti_aliasing == AntiAliasing::Dlaa ? 1 : c.msaa; }
+// NGX (DLAA/DLSS) temporally anti-aliases the single-sampled scene: the game's MSAA targets stay at 1x while it is
+// selected (the saved MSAA choice is kept and applies again with any other mode).
+inline constexpr bool UsesNgx(const Config& c) { return c.anti_aliasing == AntiAliasing::Dlaa || c.anti_aliasing == AntiAliasing::Dlss; }
+inline constexpr unsigned EffectiveMsaa(const Config& c) { return UsesNgx(c) ? 1 : c.msaa; }
+// DLSS renders the scene below the output (configured) resolution and reconstructs it up to it; DLAA renders at it.
+inline float DlssRenderScale(const Config& c) {
+    if (c.anti_aliasing != AntiAliasing::Dlss) return 1.f;
+    switch (c.dlss_quality) {
+        case DlssQuality::Balanced: return 0.58f;
+        case DlssQuality::Performance: return 0.5f;
+        case DlssQuality::UltraPerformance: return 1.f / 3.f;
+        case DlssQuality::Quality: return 2.f / 3.f;
+    }
+    return 1.f;
+}
+// The size the guest renders at: the output resolution scaled for DLSS, each side rounded down to an even number.
+// Integer form of DlssRenderScale so VideoArenaHighByte stays constexpr.
+inline constexpr std::pair<unsigned, unsigned> RenderSize(const Config& c) {
+    unsigned num = 1, den = 1;
+    if (c.anti_aliasing == AntiAliasing::Dlss) {
+        switch (c.dlss_quality) {
+            case DlssQuality::Balanced: num = 29, den = 50; break;
+            case DlssQuality::Performance: num = 1, den = 2; break;
+            case DlssQuality::UltraPerformance: num = 1, den = 3; break;
+            case DlssQuality::Quality: num = 2, den = 3; break;
+        }
+    }
+    const Resolution& r = Resolutions[c.resolution];
+    const auto even = [num, den](unsigned v) {
+        const unsigned scaled = (v * num + den / 2) / den, rounded = scaled & ~1u;
+        return rounded ? rounded : 2u;
+    };
+    return {even(unsigned(r.width)), even(unsigned(r.height))};
+}
+// NVSDK_NGX_PerfQuality_Value for the selected mode (DLAA is its native-resolution value).
+inline int NgxPerfQuality(const Config& c) {
+    if (c.anti_aliasing == AntiAliasing::Dlaa) return 5;
+    switch (c.dlss_quality) {
+        case DlssQuality::Balanced: return 1;
+        case DlssQuality::Performance: return 0;
+        case DlssQuality::UltraPerformance: return 3;
+        case DlssQuality::Quality: return 2;
+    }
+    return 5;
+}
 // MSAA above the game's 2x grows its two color targets and its depth/stencil (4 + 4 + 4 + 1 bytes a sample) inside the
 // Video Arena, and the texture heap (the arena's largest free block - 256 MiB) loses them: at 2160p 4x it fell to 768 MiB
 // and streaming overflowed it, so failed allocations left textures sharing one block (#97). Those bytes go back here.
 // Streaming also overflowed the per-resolution heap at 2160p 1x (banded floor normal maps) until 256 MiB more were added:
 // headroom in proportion to the frame's pixels, 256 MiB at 3840x2160 (about 32 bytes a pixel).
 inline constexpr unsigned VideoArenaHighByte(const Config& c) {
-    const Resolution& r = Resolutions[c.resolution];
+    // The guest's targets are render-sized (below the output resolution under DLSS) at the effective MSAA.
+    const auto [render_w, render_h] = RenderSize(c);
     constexpr auto pixels_1080p = 1920ull * 1080, pixels_4k = 3840ull * 2160;
     constexpr auto span = pixels_4k - pixels_1080p;
-    const auto pixels = static_cast<unsigned long long>(r.width) * r.height;
+    const auto pixels = static_cast<unsigned long long>(render_w) * render_h;
     // Keep the 1080p floor and grow at the rate of the original 1080p and 4K presets.
     const auto above_1080p = pixels > pixels_1080p ? pixels - pixels_1080p : 0;
     const auto arena = 0x70 + ((0x8e - 0x70) * above_1080p + span - 1) / span;
-    const auto msaa = c.msaa > 2 ? 13 * pixels * (c.msaa - 2) : 0;
+    const auto msaa_levels = EffectiveMsaa(c);
+    const auto msaa = msaa_levels > 2 ? 13 * pixels * (msaa_levels - 2) : 0;
     // Reserve another 128 MiB at every resolution for the title-menu corruption test.
     const auto headroom = (128ull << 20) + (256ull << 20) * pixels / pixels_4k;
     return unsigned(arena + ((msaa + headroom + (16ull << 20) - 1) >> 24));

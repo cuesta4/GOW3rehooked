@@ -68,7 +68,9 @@ std::atomic<u64> wait_reg_mem_addr{0};
 std::atomic<Gpu::Renderer*> live{nullptr};
 unsigned configured_anisotropy{};
 bool configured_smaa{};
-bool configured_dlaa{};
+bool configured_ngx{};
+std::uint32_t configured_out_w{}, configured_out_h{};
+int configured_perf_quality{5};
 bool render_off = std::getenv("GOW3_NULL_GPU") != nullptr;
 size_t notes_logged = 0;
 
@@ -282,8 +284,9 @@ Gpu::Renderer* Renderer() {
     if (DebugEnabled()) Log(Gpu::PieceHash::UsesAes() ? "Renderer piece hash: AES-NI" : "Renderer piece hash: XXH3");
     r->SetAnisotropy(configured_anisotropy);
     r->SetSmaa(configured_smaa);
-    if (configured_dlaa && !Vulkan::Get().ngx) Log("DLAA unavailable: the Vulkan device did not enable the NVIDIA NGX extensions");
-    r->SetDlaa(configured_dlaa && Vulkan::Get().ngx);
+    if (configured_ngx && !Vulkan::Get().ngx) Log("DLAA/DLSS unavailable: the Vulkan device did not enable the NVIDIA NGX extensions");
+    r->SetDlaa(configured_ngx && Vulkan::Get().ngx);
+    r->SetNgxOutput(configured_out_w, configured_out_h, configured_perf_quality);
 #ifdef _WIN32
     GuestMemory::Install();
 #endif
@@ -322,7 +325,7 @@ FrameMemory CaptureFrameMemory() {
     if (!eboot) return f;
     const u64 delta = eboot->GetBaseAddress() - kGhidraBase;
     f.motion_blur_dt = *reinterpret_cast<const float*>(delta + 0x013cdca0);
-    if (configured_dlaa) f.dlaa_camera = DlaaCapture::TakeForSubmit();
+    if (configured_ngx) f.dlaa_camera = DlaaCapture::TakeForSubmit();
     if (VideoTrace::Enabled()) {
         const auto* t = reinterpret_cast<const u32*>(delta + 0x02a794f8);
         f.video_base = (u64(t[0]) | (u64(t[1] & 0x3f) << 32)) << 8;
@@ -401,7 +404,7 @@ void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buf
     if (live_cap) LiveFrame::Begin(stats);
     r.SetQueries(mem.rays, mem.rays ? mem.rays + 0x2000 : 0);
     r.SetMotionBlurFrameTime(mem.motion_blur_dt);
-    if (configured_dlaa) r.SetDlaaCamera(mem.dlaa_camera);
+    if (configured_ngx) r.SetDlaaCamera(mem.dlaa_camera);
     if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeginGpuFrame(replay ? 0 : n);
     // Once Submit has staged the deferred arenas, the game may reset them (AwaitCopies).
     if (replay) {
@@ -509,7 +512,10 @@ void Run(const std::stop_token& token) {
 } // namespace
 
 // ---- Lifecycle and submission ----
-void Configure(unsigned anisotropy, bool smaa, bool dlaa) { configured_anisotropy = anisotropy, configured_smaa = smaa, configured_dlaa = dlaa; }
+void Configure(unsigned anisotropy, bool smaa, bool ngx, std::uint32_t out_w, std::uint32_t out_h, int perf_quality) {
+    configured_anisotropy = anisotropy, configured_smaa = smaa, configured_ngx = ngx;
+    configured_out_w = out_w, configured_out_h = out_h, configured_perf_quality = perf_quality;
+}
 
 void Start() {
     CpuProbe::Start();

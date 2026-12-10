@@ -85,7 +85,7 @@ bool continue_available{};
 UI::GameLanguage menu_language{};
 
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, Msaa, Filtering, PostEffects, Scaler,
-                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot,
+                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, DlssQualityOption,
                     OptionCount, Empty = OptionCount };
 constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom};
 struct Setting {
@@ -102,7 +102,8 @@ constexpr auto resolution_names = [] {
 }();
 constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
-    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA", "DLAA"},
+    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA", "DLAA", "DLSS"},
+    dlss_quality[]{"Quality", "Balanced", "Performance", "Ultra Performance"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2"},
     compilation[]{"Sync", "Async"}, mechanisms[]{"JIT", "AOT"};
 Setting settings[OptionCount]{
@@ -113,11 +114,12 @@ Setting settings[OptionCount]{
     {"Scaler", scalers, 0, 116},
     {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
-    {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
+    {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
+    {"DLSS Quality", dlss_quality, 0, 220}
 };
 constexpr Option pages[][kRows - 1]{
     {Aspect, Resolution, DisplayModeOption, Hdr, Fps, Vrr, Vsync, Reflex, Empty},  // the picture, then its timing
-    {Msaa, Filtering, PostEffects, Scaler, MotionBlur, DepthOfField, Bloom, Empty, Empty},
+    {Msaa, Filtering, PostEffects, DlssQualityOption, Scaler, MotionBlur, DepthOfField, Bloom, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
 constexpr std::string_view page_names[]{"Display", "Graphics", "Other"};
@@ -144,14 +146,16 @@ bool Selectable(u32 row) {
     const Option option = pages[page][row];
     return option != Empty && (option != LazyAot || settings[Mechanism].index == u32(ShaderMechanism::Aot)) &&
            (option != Vrr || settings[DisplayModeOption].index != u32(Gow3::DisplayMode::Windowed)) &&
-           (option != Reflex || Vulkan::Get().reflex);
+           (option != Reflex || Vulkan::Get().reflex) &&
+           (option != DlssQualityOption || settings[PostEffects].index == u32(AntiAliasing::Dlss));
 }
 float ValueWidth(std::string_view value) {
     constexpr std::pair<std::string_view, float> widths[]{
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"SMAA + FAAA", 270}, {"DLAA", 110}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
+        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"SMAA + FAAA", 270}, {"DLAA", 110}, {"DLSS", 110},
+        {"Quality", 135}, {"Balanced", 155}, {"Performance", 210}, {"Ultra Performance", 305}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);
@@ -190,7 +194,7 @@ void WriteRow(u32 row) {
         const Setting& setting = settings[option];
         const std::string_view label = UI::Tr(setting.label.data());
         if (!Selectable(row)) {
-            const char* reason = option == Reflex ? "Unavailable" : option == Vrr ? "Full Screen only" : "AOT only";
+            const char* reason = option == Reflex ? "Unavailable" : option == Vrr ? "Full Screen only" : option == DlssQualityOption ? "DLSS only" : "AOT only";
             text = std::format("{} ({})", label, UI::Tr(reason));
         }
         else {
@@ -217,6 +221,7 @@ Config SelectedConfig() {
     config.msaa = MsaaLevels[settings[Msaa].index];
     config.anisotropy = AnisotropyLevels[settings[Filtering].index];
     config.anti_aliasing = AntiAliasing(settings[PostEffects].index);
+    config.dlss_quality = DlssQuality(settings[DlssQualityOption].index);
     config.scaling_filter = ScalingFilter(settings[Scaler].index);
     config.skip_intro = settings[SkipIntro].index;
     config.skip_videos = settings[SkipVideos].index;
@@ -244,6 +249,7 @@ void Configure(const Config& config) {
     settings[Msaa].index = u32(std::ranges::find(MsaaLevels, config.msaa) - MsaaLevels.begin());
     settings[Filtering].index = u32(std::ranges::find(AnisotropyLevels, config.anisotropy) - AnisotropyLevels.begin());
     settings[PostEffects].index = u32(config.anti_aliasing);
+    settings[DlssQualityOption].index = u32(config.dlss_quality);
     settings[Scaler].index = u32(config.scaling_filter);
     settings[MotionBlur].index = config.motion_blur;
     settings[DepthOfField].index = config.depth_of_field;
@@ -1036,6 +1042,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             if (option == Resolution) resolution_choices[settings[Aspect].index] = setting.index;
             if (option == Mechanism) WriteRow(row + 2); // Lazy AOT, greyed out unless AOT
             if (option == DisplayModeOption) WriteRow(row + 1); // VRR, greyed out when windowed
+            if (option == PostEffects) WriteRow(row + 1); // DLSS Quality, greyed out unless DLSS
             if (option >= MotionBlur && option <= Bloom) {
                 Extras::SetEnabled(graphics_toggles[option - MotionBlur], setting.index != 0);
                 initial_indices[option] = setting.index;

@@ -33,7 +33,8 @@ bool Nits(std::string_view value, unsigned min, unsigned max, unsigned& out) {
 
 constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless", "fullscreen"};
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
-constexpr std::array<std::string_view, 6> AntiAliasingModes{"none", "cmaa2", "faaa", "smaa", "smaa_faaa", "dlaa"};
+constexpr std::array<std::string_view, 7> AntiAliasingModes{"none", "cmaa2", "faaa", "smaa", "smaa_faaa", "dlaa", "dlss"};
+constexpr std::array<std::string_view, 4> DlssQualityModes{"quality", "balanced", "performance", "ultra_performance"};
 constexpr std::array<std::string_view, 2> ScalingFilters{"bilinear", "fsr1"};
 constexpr std::array<std::string_view, 2> ShaderModes{"sync", "async"};
 constexpr std::array<std::string_view, 2> ShaderMechanisms{"jit", "aot"};
@@ -123,6 +124,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Nits(value, 400, 10000, config.hdr_peak);
         } else if (key == "anti_aliasing") {
             valid = Choice(value, config.anti_aliasing, AntiAliasingModes);
+        } else if (key == "dlss_quality") {
+            valid = Choice(value, config.dlss_quality, DlssQualityModes);
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
@@ -253,6 +256,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         std::ranges::find(MsaaLevels, config.msaa) == MsaaLevels.end() ||
         unsigned(config.display_mode) >= DisplayModes.size() || unsigned(config.vsync) >= VSyncModes.size() ||
         unsigned(config.scaling_filter) >= ScalingFilters.size() || unsigned(config.anti_aliasing) >= AntiAliasingModes.size() ||
+        unsigned(config.dlss_quality) >= DlssQualityModes.size() ||
         unsigned(config.shader_recompilation) >= ShaderModes.size() ||
         unsigned(config.shader_mechanism) >= ShaderMechanisms.size() ||
         unsigned(config.controller_prompts) >= PromptStyles.size() ||
@@ -266,7 +270,8 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         {"nvidia_reflex", flag(config.nvidia_reflex)}, {"hdr", flag(config.hdr)}, {"hdr_auto", flag(config.hdr_auto)},
         {"hdr_paper_white", std::to_string(config.hdr_paper_white)}, {"hdr_peak", std::to_string(config.hdr_peak)},
         {"msaa", std::to_string(config.msaa)}, {"anisotropy", std::to_string(config.anisotropy)},
-        {"anti_aliasing", std::string(AntiAliasingModes[size_t(config.anti_aliasing)])}, {"scaling_filter", std::string(ScalingFilters[size_t(config.scaling_filter)])},
+        {"anti_aliasing", std::string(AntiAliasingModes[size_t(config.anti_aliasing)])},
+        {"dlss_quality", std::string(DlssQualityModes[size_t(config.dlss_quality)])}, {"scaling_filter", std::string(ScalingFilters[size_t(config.scaling_filter)])},
         {"skip_intro", flag(config.skip_intro)},
         {"skip_videos", flag(config.skip_videos)}, {"cinematics_4k", flag(config.cinematics_4k)},
         {"shader_recompilation", std::string(ShaderModes[size_t(config.shader_recompilation)])},

@@ -139,7 +139,7 @@ const std::vector<KeyInput>& KeyInputs() {
 struct Help { const char* section; const char* name; const char* text; };
 constexpr Help help[]{
     {"Display", "Aspect Ratio", "The shape of the picture."},
-    {"Display", "Resolution", "The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory."},
+    {"Display", "Resolution", "The output resolution. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. With DLSS (Post Effects), the 3D scene renders below it and reconstructs up to it."},
     {"Display", "Display Mode", "Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest."},
     {"Display", "HDR10", "Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display."},
     {"Display", "Frame Rate", "The game runs at 30, 40, 60, 120, 240 or 480 FPS with deltatime. Higher FPS needs more CPU and GPU power."},
@@ -148,7 +148,8 @@ constexpr Help help[]{
     {"Display", "NVIDIA Reflex", "Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex."},
     {"Graphics", "MSAA", "Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory."},
     {"Graphics", "Texture Filtering", "Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost."},
-    {"Graphics", "Post Effects", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages. DLAA (NVIDIA RTX) temporally anti-aliases the 3D scene at native resolution and replaces MSAA; without a supported NVIDIA GPU and the DLSS runtime files next to the game it falls back to no anti-aliasing."},
+    {"Graphics", "Post Effects", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages. DLAA (NVIDIA RTX) temporally anti-aliases the 3D scene at native resolution and replaces MSAA. DLSS (NVIDIA RTX) renders the 3D scene below the selected resolution and reconstructs it up to it, replacing MSAA. Without a supported NVIDIA GPU and the DLSS runtime files next to the game, DLAA and DLSS fall back to no anti-aliasing."},
+    {"Graphics", "DLSS Quality", "How far below the selected resolution DLSS renders the 3D scene. Quality renders at two thirds, Balanced at 58%, Performance at half and Ultra Performance at one third, so each step up costs sharpness for frame rate. Only used when Post Effects is DLSS."},
     {"Graphics", "Scaler", "How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail."},
     {"Graphics", "Motion Blur", "The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU."},
     {"Graphics", "Depth of Field", "Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU."},
