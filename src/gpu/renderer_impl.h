@@ -35,6 +35,7 @@
 #endif
 #include "orbis/common/thread.h"
 #include "gpu/device.h"
+#include "gpu/dlaa_state.h"
 #include "gpu/hazards.h"
 #include "gpu/vk_gpu.h"
 #include "gpu/shaders/gcn_translator.h"
@@ -1396,10 +1397,43 @@ struct Renderer::Impl {
     bool SetupSmaa();
     void ResizeSmaa();  // a frame's start
     void DestroySmaa();
+    // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS at native resolution ----
+    struct Dlaa {
+        bool on = false;             // requested and the NGX core initialized (feature made lazily at the first resolve)
+        void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
+        VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
+        VkSampler point = VK_NULL_HANDLE;
+        Tex mv, output;                              // RG16F motion, the scene format's DLAA output (both of the scene's size)
+        VkImageView depth_view = VK_NULL_HANDLE;     // sampled view of the resolved depth target (by base and image)
+        u64 depth_view_base = 0;
+        VkImage depth_view_img = VK_NULL_HANDLE;
+        u32 size = 0;                                // width | height << 16 of mv/output
+        u64 feat_w = 0, feat_h = 0;                  // the feature's size and output format (recreated when they change)
+        VkFormat feat_fmt = VK_FORMAT_UNDEFINED;
+        bool feature = false;
+        u32 eval_fails = 0;
+        Gow3::DlaaCapture::Snapshot camera;
+        float frame_ms = 16.7f;
+        // History bookkeeping (Submit and serial threads): the last evaluated snapshot and its current matrix.
+        u64 last_seq = 0;
+        bool have_last = false;
+        float last_cur[16]{};
+        std::chrono::steady_clock::time_point last_begin{};
+        bool logged_no_depth = false, logged_no_snap = false;
+    } dlaa;
+    bool SetupDlaa();
+    void DestroyDlaa();
+    void BeginDlaaFrame();
+    // Right after the resolve draw (from SceneResolved): motion generation, NGX evaluation into `output`, copy back.
+    void DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip);
+    bool DlaaResolveDraw(const CpuRead& cpu);  // the walk: is this draw the scene resolve (record it serially)?
     // The resolve's depth: not the depth buffer but an R32F target of the scene's size among draw_rts[from..] (the
     // opaque passes write each pixel's depth there too).
     const Target* SampledDepth(size_t from, const Target& scene);
-    void SceneResolved(const Target& scene, const Target* depth);   // right after the resolve draw
+    void SceneResolved(const Target& scene, const Target* depth, const Target* resolved_depth = nullptr, u64 db_base = 0,
+                       bool gl_clip = false);   // right after the resolve draw
     std::atomic<bool> scene_resolve_logged{false};
 
     // ---- Diagnostics: stats, notes, traced probes and exploded vertices (vk_gpu.cpp) ----

@@ -10,7 +10,7 @@
 namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
-enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa };  // SMAA runs in the renderer. CMAA2 and FAAA run in the presenter.
+enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa, Dlaa };  // SMAA and DLAA run in the renderer. CMAA2 and FAAA run in the presenter.
 enum class ScalingFilter { Bilinear, Fsr1 };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
@@ -125,6 +125,9 @@ struct Config {
     bool depth_of_field = true;
     bool bloom = true;
 };
+// DLAA temporally anti-aliases the single-sampled scene: the game's MSAA targets stay at 1x while it is selected
+// (the saved MSAA choice is kept and applies again with any other mode).
+inline unsigned EffectiveMsaa(const Config& c) { return c.anti_aliasing == AntiAliasing::Dlaa ? 1 : c.msaa; }
 // MSAA above the game's 2x grows its two color targets and its depth/stencil (4 + 4 + 4 + 1 bytes a sample) inside the
 // Video Arena, and the texture heap (the arena's largest free block - 256 MiB) loses them: at 2160p 4x it fell to 768 MiB
 // and streaming overflowed it, so failed allocations left textures sharing one block (#97). Those bytes go back here.

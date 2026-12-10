@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// DLAA motion vectors: per-pixel reprojection of the scene depth from the current camera to the
+// previous one (gpu/dlaa.cpp), in render pixels, current -> previous, without jitter. The matrices
+// are the guest camera's view-projections (column-major, as the game stores them); the scene was
+// rendered with a subpixel camera projection offset (the jitter), so the sample position of a pixel is
+// shifted back by it before unprojection, and the previous position comes from the unjittered
+// previous matrix. Depth is the resolved depth buffer: zRemap 1 maps the Vulkan [0,1] range to the
+// guest clip space [-1,1] (negative-one-to-one draws), 0 keeps it as recorded.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 1, rg16f) uniform image2D mvOut;
+layout(push_constant) uniform Push {
+    mat4 invCur;    // inverse of the current view-projection
+    mat4 prevVP;    // previous view-projection
+    vec2 size;      // render size in pixels
+    vec2 jitNdc;    // viewport jitter in NDC: (-2*jx/W, +2*jy/H) for a (+jx, +jy) pixel offset
+    float zRemap;
+    float pad;
+};
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(size.x) || px.y >= int(size.y)) return;
+    float d = texelFetch(depthTex, px, 0).x;
+    vec2 ndc = vec2((float(px.x) + 0.5) / size.x * 2.0 - 1.0, 1.0 - (float(px.y) + 0.5) / size.y * 2.0) + jitNdc;
+    float z = zRemap > 0.5 ? d * 2.0 - 1.0 : d;
+    vec4 prev = prevVP * (invCur * vec4(ndc, z, 1.0));
+    vec2 mv = vec2(0.0);
+    if (abs(prev.w) > 1e-6) {
+        vec2 delta = (prev.xy / prev.w - ndc) * size * vec2(0.5, -0.5);
+        if (!any(isnan(delta)) && !any(isinf(delta))) mv = clamp(delta, vec2(-65504.0), vec2(65504.0));
+    }
+    imageStore(mvOut, px, vec4(mv, 0.0, 0.0));
+}

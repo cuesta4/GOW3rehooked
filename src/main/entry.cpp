@@ -259,7 +259,10 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
 #endif
         const auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
         Extras::LoadFromConfig(config);
-        GpuThread::Configure(config.anisotropy, config.anti_aliasing == AntiAliasing::Smaa || config.anti_aliasing == AntiAliasing::SmaaFaaa);
+        GpuThread::Configure(config.anisotropy, config.anti_aliasing == AntiAliasing::Smaa || config.anti_aliasing == AntiAliasing::SmaaFaaa,
+                             config.anti_aliasing == AntiAliasing::Dlaa);
+        if (config.anti_aliasing == AntiAliasing::Dlaa && config.msaa != 1)
+            Log("DLAA: MSAA is forced to 1x while DLAA is selected (the saved MSAA choice is kept)");
         if (DebugEnabled()) Log(std::format("Configuration: {} at {:.2f} fps, skip intro {}, skip videos {}, mode {}",
                         Resolutions[config.resolution].name, GameFrameRate(config.fps), config.skip_intro, config.skip_videos,
                         static_cast<int>(config.display_mode)));
@@ -284,6 +287,35 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             if (!IsSupportedEboot(game / "eboot.bin")) Window::ReportStartupError(Window::StartupError::WrongVersion);
             if (BeginLaunchSession(app)) Window::AskAfterCrash(game);
         }
+        bool early_window = false;
+#ifdef _WIN32
+        // Create the NGX-capable Vulkan device before the guest reserves its address space.
+        // NVIDIA's Windows ICD can fail in vkCreateDevice with NVX_binary_import after that reservation.
+        early_window = flags == 0 && config.anti_aliasing == AntiAliasing::Dlaa;
+        if (early_window) {
+            // Keep the video arena within the renderer's 32 GiB mirror. CUDA can otherwise reserve
+            // the low addresses before Orbis sees them. Reserve only this range during Vulkan startup,
+            // then release it for Orbis to take ownership with its own placeholders.
+            struct LowGuestAddresses {
+                std::vector<void*> reservations;
+                ~LowGuestAddresses() {
+                    for (void* base : reservations) VirtualFree(base, 0, MEM_RELEASE);
+                }
+            } low;
+            constexpr uintptr_t limit = 1ull << 35;
+            for (uintptr_t addr = 0x80000000; addr < limit;) {
+                MEMORY_BASIC_INFORMATION region{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(addr), &region, sizeof(region))) break;
+                const auto end = std::min(limit, reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize);
+                if (region.State == MEM_FREE) {
+                    if (void* base = VirtualAlloc(reinterpret_cast<void*>(addr), end - addr, MEM_RESERVE, PAGE_NOACCESS))
+                        low.reservations.push_back(base);
+                }
+                addr = end;
+            }
+            Window::Open(config);
+        }
+#endif
         auto* mounts = Common::Singleton<Core::FileSys::MntPoints>::Instance();
         mounts->Mount(game, "/app0", true);
         mounts->Mount(game, "/hostapp", true);
@@ -301,12 +333,12 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             // made from its SPIR-V (all GPU-assisted validation can instrument).
             if (!std::getenv("GOW3_NO_SHADER_CACHE")) {
                 Gpu::ShaderCache::Instance().Configure(app / PortDir::ShaderCache, aot ? Gpu::CacheKind::Aot : Gpu::CacheKind::Jit);
-                Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(config.msaa));
+                Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(EffectiveMsaa(config)));
             }
             Gpu::Aot::game_directory = game;
             Gpu::Aot::lazy = config.lazy_aot;
-            Gpu::Aot::sample_log2 = std::countr_zero(config.msaa);
-            Window::Open(config);
+            Gpu::Aot::sample_log2 = std::countr_zero(EffectiveMsaa(config));
+            if (!early_window) Window::Open(config);
 #ifndef _WIN32
             if (S4::enabled) S4::Install();
             GuestMemory::Install();

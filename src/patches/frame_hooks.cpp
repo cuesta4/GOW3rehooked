@@ -3,6 +3,7 @@
 #include "debug/live_boom.h"
 #include "debug/live_frame.h"
 #include "gpu/device.h"
+#include "gpu/dlaa_state.h"
 #include "gpu/gpu_thread.h"
 #include "main/host.h"
 #include "orbis/core/memory.h"
@@ -117,6 +118,83 @@ void PS4_SYSV_ABI FlipArenas() {
     if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeforeArenaReset(table[index], table[2]);
     const auto reset = Guest<void(PS4_SYSV_ABI*)(u64)>(0x1aaba0);
     reset(table[2]), reset(table[index]);
+}
+
+// The main camera is shared by the depth and opaque passes. Jitter its projection so passes that
+// use its inverse agree with rasterization and fullscreen draws keep the game's viewport.
+using CameraFn = void(PS4_SYSV_ABI*)(u64);
+CameraFn original_finalize_camera, original_build_projection;
+struct CameraJitter {
+    float x{}, y{};
+};
+thread_local u64 dlaa_camera;
+thread_local struct {
+    u64 camera{};
+    u32 frame{};
+    CameraJitter offset;
+} applied_jitter;
+float dlaa_width, dlaa_height;
+constexpr u64 kGuestRenderFrame = 0x1a78024;
+
+float Halton(u32 index, u32 base) {
+    float factor = 1.0f, sample = 0.0f;
+    while (index) factor /= float(base), sample += factor * float(index % base), index /= base;
+    return sample;
+}
+
+void TranslateClip(float* matrix, CameraJitter offset) {
+    for (int i = 0; i < 16; i += 4) {
+        matrix[i] += offset.x * matrix[i + 3];
+        matrix[i + 1] += offset.y * matrix[i + 3];
+    }
+}
+
+void PS4_SYSV_ABI OnFinalizeCamera(u64 camera) {
+    if (Caller(__builtin_return_address(0)) == 0x0116cc45) dlaa_camera = camera;
+    original_finalize_camera(camera);
+}
+
+void PS4_SYSV_ABI OnBuildProjection(u64 camera) {
+    original_build_projection(camera);
+    if (camera != dlaa_camera) return;
+    applied_jitter = {camera, *Guest<const u32*>(kGuestRenderFrame), {}};
+    if (!DlaaCapture::jitter_ready.load(std::memory_order_relaxed)) return;
+    const u32 sample = (applied_jitter.frame % 32) + 1;
+    const CameraJitter jitter{2.0f * (Halton(sample, 2) - 0.5f) / dlaa_width,
+                              -2.0f * (Halton(sample, 3) - 0.5f) / dlaa_height};
+    applied_jitter.offset = jitter;
+    auto* projection = reinterpret_cast<float*>(camera + 0xc0);
+    auto* inverse = reinterpret_cast<float*>(camera + 0x1c0);
+    TranslateClip(projection, jitter);
+    // P' = T * P, so inv(P') = inv(P) * inv(T), changing only its last column.
+    for (int i = 0; i < 4; ++i)
+        inverse[12 + i] -= jitter.x * inverse[i] + jitter.y * inverse[4 + i];
+}
+
+// PrepareMotionVectorResolve has both camera matrices after rotating its history. Match the raw
+// previous matrix before removing its jitter so a camera cut can invalidate the DLAA history.
+using PrepareMotionFn = void(PS4_SYSV_ABI*)(u64, u64);
+PrepareMotionFn original_prepare_motion;
+void PS4_SYSV_ABI OnPrepareMotion(u64 resolve, u64 camera) {
+    dlaa_camera = camera;
+    original_prepare_motion(resolve, camera);
+    if (!camera) return;
+    thread_local float last_cur[16]{};
+    thread_local CameraJitter last_jitter;
+    const auto* cur = reinterpret_cast<const float*>(camera + 0x40);
+    const auto* prev = reinterpret_cast<const float*>(camera + 0x200);
+    const bool jitter_applied = applied_jitter.camera == camera && applied_jitter.frame == *Guest<const u32*>(kGuestRenderFrame);
+    const CameraJitter jitter = jitter_applied ? applied_jitter.offset : CameraJitter{};
+    DlaaCapture::Snapshot snapshot;
+    std::memcpy(snapshot.cur, cur, sizeof(snapshot.cur));
+    std::memcpy(snapshot.prev, prev, sizeof(snapshot.prev));
+    TranslateClip(snapshot.cur, {-jitter.x, -jitter.y});
+    if (std::memcmp(prev, last_cur, sizeof(last_cur)) == 0) TranslateClip(snapshot.prev, {-last_jitter.x, -last_jitter.y});
+    snapshot.jitter_x = jitter.x;
+    snapshot.jitter_y = jitter.y;
+    std::memcpy(last_cur, cur, sizeof(last_cur));
+    last_jitter = jitter;
+    DlaaCapture::Publish(snapshot);
 }
 
 // 011A5840 (a worker takes a job and returns its node) and 011A5D00 (enqueue) guard the job queue with a bare
@@ -522,6 +600,20 @@ void AddFrameHooks(Detours& detours, const Config& config) {
         {0x168f00, reinterpret_cast<const void*>(OnGodRaysUpdate)},
         {0x169870, reinterpret_cast<const void*>(OnGodRaysRender)},
     });
+    if (config.anti_aliasing == AntiAliasing::Dlaa) {
+        dlaa_width = float(Resolutions[config.resolution].width);
+        dlaa_height = float(Resolutions[config.resolution].height);
+        constexpr u8 finalize_camera[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb};
+        constexpr u8 build_projection[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00};
+        constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,
+                                      0x48, 0x81, 0xec, 0x08, 0x01, 0x00, 0x00};
+        original_finalize_camera = reinterpret_cast<CameraFn>(PrepareTrampoline(0x1cc470, finalize_camera));
+        original_build_projection = reinterpret_cast<CameraFn>(PrepareTrampoline(0x1cbf10, build_projection));
+        original_prepare_motion = reinterpret_cast<PrepareMotionFn>(PrepareTrampoline(0x16c030, prepare_motion));
+        detours.emplace_back(0x1cc470, reinterpret_cast<const void*>(OnFinalizeCamera));
+        detours.emplace_back(0x1cbf10, reinterpret_cast<const void*>(OnBuildProjection));
+        detours.emplace_back(0x16c030, reinterpret_cast<const void*>(OnPrepareMotion));
+    }
     if (config.nvidia_reflex) {
         constexpr u8 input[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
         original_input_update = reinterpret_cast<InputUpdate>(PrepareTrampoline(0x1eec40, input));

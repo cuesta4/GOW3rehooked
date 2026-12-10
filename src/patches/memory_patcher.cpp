@@ -194,7 +194,7 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
     // 1024 high. The uncopied last row went black under the Hera garden lens. Round to nearest instead.
     for (const u64 rva : {0x196caf, 0x196d22}) patches.push_back({rva + 2, {0x2c}, {0x2d}});
     value(0x3cd918, 0x50000000, VideoArenaHighByte(config) << 24);
-    if (config.msaa != 2) value(0x3cdcd0, 1, std::countr_zero(config.msaa));
+    if (const unsigned msaa = EffectiveMsaa(config); msaa != 2) value(0x3cdcd0, 1, std::countr_zero(msaa));
     if (config.fps != 60) { // Keep swing normalization at the original 59.94 Hz for every other rate.
         patches.push_back({0x08ff0a, {0x48, 0x8d, 0x05, 0x6f, 0xdd, 0x33, 0x00}, {0x48, 0x8d, 0x05, 0xf3, 0xdd, 0x2c, 0x00}});
         // The timing helper alone reads these constants. Preserve its original maximum delta, 4/59.94 s.

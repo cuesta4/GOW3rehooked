@@ -130,10 +130,11 @@ const Renderer::Impl::Target* Renderer::Impl::SampledDepth(size_t from, const Ta
     return nullptr;
 }
 
-void Renderer::Impl::SceneResolved(const Target& scene, const Target* depth) {
+void Renderer::Impl::SceneResolved(const Target& scene, const Target* depth, const Target* resolved_depth, u64 db_base, bool gl_clip) {
     if (!scene_resolve_logged.exchange(true, std::memory_order_relaxed))
         Gow3::Log(std::format("Renderer: scene resolve into {:#x} ({}x{}, format {}), depth {}", scene.base, scene.w, scene.h, int(scene.fmt),
                               depth ? std::format("{:#x} ({} samples)", depth->base, depth->samples) : "not found"));
+    if (dlaa.on) return DlaaResolved(scene, resolved_depth, db_base, gl_clip);
     // The scene: 8-bit RGBA written through an sRGB view (its image UNORM or SRGB).
     if (!smaa.on || !depth || (scene.fmt != VK_FORMAT_R8G8B8A8_UNORM && scene.fmt != VK_FORMAT_R8G8B8A8_SRGB)) return;
     if (const u32 size = scene.w | scene.h << 16; size != smaa.size) return smaa.want.store(size, std::memory_order_relaxed);

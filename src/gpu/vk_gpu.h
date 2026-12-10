@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+namespace Gow3::DlaaCapture { struct Snapshot; }
+
 namespace Gpu {
 using Gow3::DebugAuto, Gow3::DebugDeep, Gow3::DebugEnabled, Gow3::DebugFlag, Gow3::DebugLevel, Gow3::DebugOption, Gow3::DiagNow;
 // Debug: images made (MakeImage) and guest texture checks (Check) by every recording thread, time and count; outside a debug
@@ -148,6 +150,7 @@ public:
     void SetAnisotropy(unsigned level);
     void SetMotionBlurFrameTime(float seconds);
     void SetSmaa(bool on);  // SMAA on the scene right after its resolve (smaa.cpp)
+    void SetDlaa(bool on);  // DLAA (NGX) on the scene right after its resolve (dlaa.cpp); falls back off when unavailable
 
     // ---- Guest memory, occlusion queries and display surfaces ----
     // Guest memory the GPU may read; staged and copied to the mirror at the next Submit. True when any of it changed.
@@ -178,6 +181,7 @@ public:
     // Their queries run on the GPU; counts are written into each frame's own query blocks upon GPU completion, as
     // {1, count + 1}: a block the CPU zeroed when it began the query reads nonzero once written.
     void SetQueries(std::uint64_t lo, std::uint64_t hi);
+    void SetDlaaCamera(const Gow3::DlaaCapture::Snapshot& camera);
     // The single-sampled color target at `base`; callable from any thread.
     bool FindTarget(std::uint64_t base, Surface& out);
     // Each of its queues idle, one at a time under that queue's own lock; callable from any thread. The worst result.

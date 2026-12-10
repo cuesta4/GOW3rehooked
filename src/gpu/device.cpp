@@ -52,7 +52,7 @@ void Check(VkResult result, const char* what) {
 const Device& Get() { return context; }
 std::mutex& QueueMutex() { return queue_mutex; }
 
-void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
+void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool dlaa) {
     u32 extension_count{};
     const auto* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!extensions) throw std::runtime_error(std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError());
@@ -226,13 +226,18 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
 
     bool unified_layouts = false;
     std::vector<const char*> device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-#ifdef _WIN32
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> device_available(count);
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, device_available.data());
+#ifdef _WIN32
     context.full_screen_exclusive = caps2 && has(device_available, "VK_EXT_full_screen_exclusive");
     if (context.full_screen_exclusive) device_extensions.push_back("VK_EXT_full_screen_exclusive");
 #endif
+    context.ngx = dlaa && has(device_available, "VK_NVX_binary_import") && has(device_available, "VK_NVX_image_view_handle");
+    if (context.ngx) {
+        device_extensions.push_back("VK_NVX_binary_import");
+        device_extensions.push_back("VK_NVX_image_view_handle");
+    }
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
     vkGetPhysicalDeviceProperties2(context.physical, &properties);
@@ -244,8 +249,18 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x) {
 #else
     (void)msaa_2x;
 #endif
-    const VkResult created = Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
-                                               &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x);
+    const auto create = [&] {
+        return Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
+                                 &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x);
+    };
+    VkResult created = create();
+    if (created != VK_SUCCESS && context.ngx) {
+        Log(std::format("DLAA unavailable: Vulkan device creation with NGX failed ({})", int(created)));
+        device_extensions.resize(device_extensions.size() - 2);
+        context.ngx = false;
+        requested.clear();
+        created = create();
+    }
     Log(std::format("Vulkan device: {} ({} {}); extensions:{}", properties.properties.deviceName, driver.driverName, driver.driverInfo, requested));
     {  // VRAM: the largest device-local heap (AMD's 256 MB BAR window is another one over the same VRAM)
         VkPhysicalDeviceMemoryProperties mp;

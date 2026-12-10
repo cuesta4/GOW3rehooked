@@ -386,6 +386,7 @@ Renderer::~Renderer() {
         if (p) vkDestroyPipeline(d->dev, p, nullptr);
     if (d->q_stat) vkDestroyQueryPool(d->dev, d->q_stat, nullptr), vkDestroyQueryPool(d->dev, d->q_occ, nullptr);
     d->DestroySmaa();
+    d->DestroyDlaa();
     d->DestroyTextures();
     for (int k = 0; k < 2; ++k, d->SwapFrame()) {
         for (auto* v : {&d->stage, &d->stage_dev, &d->frame_temp})
@@ -822,6 +823,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     // The scene's resolve and the depth it samples, for the pass that follows it (SceneResolved).
     const bool scene_resolve = ps && prep.scene_resolve && !blend_mode && color[0] && color[0]->samples == 1;
+    const u64 resolve_db_base = (u64)ctx[0x014] << 8;  // the resolve draw's DB target (DLAA's depth when bound_depth is not it)
     const Target* const resolve_depth = scene_resolve ? SampledDepth(vs_rts, *color[0]) : nullptr;
     if (blend_mode) {
         ps_table.push_back(blend_element);
@@ -1253,7 +1255,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false, si});
     if (!draw_stored.empty()) EndRendering(false), Barrier(cmd);
     else if (blend_mode) EndRendering();
-    if (scene_resolve) SceneResolved(*color[0], resolve_depth);
+    if (scene_resolve) SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
     for (u32 k = 0; k < color_count; ++k)  // the blend memo holds this draw's masks up to color_count only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
     WriteBack();
@@ -1695,6 +1697,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     }
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
     if (r.smaa.want.load(std::memory_order_relaxed) != r.smaa.size) r.ResizeSmaa();
+    if (r.dlaa.on) r.BeginDlaaFrame();
     if (r.stats.trace) r.BeginTraceProbes();
     // Guest ranges the CPU wrote since the last frame, and the last frame's GPU writes: textures over them are uploaded again.
     r.dirty.clear();
@@ -1868,7 +1871,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             if (op == 0x46 && r.MeshDump(b)) return r.MeshQuery(b, !r.blocks.empty() && r.blocks.back().serial);
             if (!draw && op != 0x15 && !query) return;
             const auto copy = draw ? r.CopyRange() : std::pair<u32, u32>{};  // a predicated draw's queries, before it
-            if (op == 0x15 || query || r.query_open || linear() || storage_draw()) {
+            if (op == 0x15 || query || r.query_open || linear() || storage_draw() || (draw && r.DlaaResolveDraw(cpu))) {
                 if (r.blocks.empty() || !r.blocks.back().serial) open({si, i}, true);
                 if (copy.second) r.CopyQueries(copy);
                 r.walk_seg = si, r.walk_pos = i;

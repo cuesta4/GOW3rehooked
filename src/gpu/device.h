@@ -85,11 +85,12 @@ struct Device {
     u32 family;
     bool present_wait;
     bool reflex;
+    bool ngx;
     bool full_screen_exclusive;  // VK_EXT_full_screen_exclusive: the presenter decides when the window is exclusive
     Gpu::AmdDepth2x amd_depth_2x;
 };
 // Creates the instance, the window surface and the renderer's Vulkan 1.3 device (Gpu::CreateDevice) with the swapchain.
-void Initialize(SDL_Window* window, bool hdr, bool msaa_2x);
+void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool dlaa);
 const Device& Get();
 std::mutex& QueueMutex();  // every use of the shared queue (renderer and presentation threads)
 void Check(VkResult result, const char* what);

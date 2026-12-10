@@ -148,7 +148,7 @@ constexpr Help help[]{
     {"Display", "NVIDIA Reflex", "Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex."},
     {"Graphics", "MSAA", "Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory."},
     {"Graphics", "Texture Filtering", "Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost."},
-    {"Graphics", "Post Effects", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages."},
+    {"Graphics", "Post Effects", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages. DLAA (NVIDIA RTX) temporally anti-aliases the 3D scene at native resolution and replaces MSAA; without a supported NVIDIA GPU and the DLSS runtime files next to the game it falls back to no anti-aliasing."},
     {"Graphics", "Scaler", "How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail."},
     {"Graphics", "Motion Blur", "The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU."},
     {"Graphics", "Depth of Field", "Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU."},

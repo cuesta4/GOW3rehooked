@@ -292,7 +292,7 @@ void Open(const Config& config, bool splash) {
     if (!window) throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
     if (sets_mode) SetDisplayMode(config), SDL_ShowWindow(window);
     SetGameIcon();
-    Vulkan::Initialize(window, config.hdr, config.msaa == 2);
+    Vulkan::Initialize(window, config.hdr, EffectiveMsaa(config) == 2, config.anti_aliasing == AntiAliasing::Dlaa);
     ImGui::Core::Initialize(window, float(resolution.width) / float(resolution.height));
     if (config.keep_mouse_cursor_hidden && SDL_GetMouseFocus() == window) ImGui::Core::SetMouseCursorHidden(true);
     Presenter::Initialize(window, config);

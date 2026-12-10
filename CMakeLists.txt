@@ -147,6 +147,11 @@ foreach(pass 0 1 2 3)  # SMAA: edges, blending weights, neighborhood blending; e
         DEPENDS ${SRC}/gpu/smaa/smaa.comp ${SRC}/gpu/smaa/SMAA.hlsl VERBATIM)
     target_sources(gow3 PRIVATE ${spv})
 endforeach()
+set(dlaa_spv ${CMAKE_CURRENT_BINARY_DIR}/dlaa_motion_spv.inc)  # DLAA: camera motion from depth (gpu/dlaa/motion.comp)
+add_custom_command(OUTPUT ${dlaa_spv}
+    COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num ${SRC}/gpu/dlaa/motion.comp -o ${dlaa_spv}
+    DEPENDS ${SRC}/gpu/dlaa/motion.comp VERBATIM)
+target_sources(gow3 PRIVATE ${dlaa_spv})
 foreach(lut area_tex search_tex)
     set(lut_file ${SRC}/gpu/smaa/${lut}.bin)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${lut_file})

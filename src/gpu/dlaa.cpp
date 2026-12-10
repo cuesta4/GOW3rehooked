@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// DLAA (NVIDIA DLSS Super Resolution at native resolution) on the scene right after its resolve
+// (SceneResolved in smaa.cpp, before transparents, particles, post and HUD, so no HUD enters the
+// temporal history). The evaluated output is copied back into the scene target, so the draws and
+// the present that follow consume it.
+//
+// NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
+// feature library the core finds through the search paths given at initialization (the executable's
+// directory and $GOW3_DLSS_DIR; nvngx_dlss.dll must be present there, as with any NGX application).
+// The Vulkan NGX ABI used here (entry points, parameter names and the parameter vtable slots) is the
+// documented SDK surface; it follows LanternEngine's vk_dlss.cpp (GPL-2.0-or-later). Any failure --
+// a non-NVIDIA device, a missing core or DLSS library, a refused feature -- logs once and leaves the
+// mode off: the scene passes through untouched and no jitter is applied.
+//
+// Motion vectors are generated here at render resolution (dlaa/motion.comp) by reprojecting the
+// resolved depth with the guest camera's current and previous view-projections (published per pass
+// by the hook in patches/frame_hooks.cpp; gpu/dlaa_state.h), in pixels, current -> previous,
+// excluding jitter. The main camera applies the jitter and supplies the offset to NGX. The game's own half-resolution
+// velocity target is not used: it is 8-bit, biased and magnitude-clamped (research/dlss-plan.md).
+#include "gpu/renderer_impl.h"
+#include "gpu/dlaa_state.h"
+#include "main/host.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <mutex>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#pragma comment(lib, "advapi32.lib")
+#else
+#include <dlfcn.h>
+#endif
+
+namespace Gpu {
+namespace {
+// ---- NGX Vulkan ABI (NVIDIA DLSS SDK, NGX API 1.5; values from the public SDK headers) ----
+using NgxResult = unsigned int;
+constexpr bool NgxFailed(NgxResult r) { return (r & 0xFFF00000u) == 0xBAD00000u; }
+constexpr unsigned kNgxApiVersion = 0x15;
+constexpr int kFeatureSuperSampling = 1;
+constexpr unsigned long long kUnregisteredAppId = 231313132;  // NVIDIA's id for apps without a project id
+constexpr int kPerfQualityDlaa = 5;
+constexpr int kFlagMvLowRes = 1 << 1;  // motion vectors at render (input) resolution; LDR input (no HDR/exposure flags)
+
+struct NgxParameter;
+struct NgxHandle;
+struct NgxPathList {
+    const wchar_t* const* path;
+    unsigned int length;
+};
+using NgxLogCallback = void (*)(const char* message, int level, int feature);
+struct NgxLogging {
+    NgxLogCallback callback;
+    int minimum_level;  // 0 off, 1 on, 2 verbose
+    bool disable_other_sinks;
+};
+struct NgxFeatureCommon {
+    NgxPathList path_list;
+    void* internal_data;
+    NgxLogging logging;
+};
+struct NgxImageViewInfo {
+    VkImageView image_view;
+    VkImage image;
+    VkImageSubresourceRange subresource_range;
+    VkFormat format;
+    unsigned int width;
+    unsigned int height;
+};
+struct NgxResource {
+    union {
+        NgxImageViewInfo image_view_info;
+        struct {
+            VkBuffer buffer;
+            unsigned int size_in_bytes;
+        } buffer_info;
+    } resource;
+    int type;  // 0 image view, 1 buffer
+    bool read_write;
+};
+using NgxInitFn = NgxResult (*)(unsigned long long app_id, const wchar_t* data_path, VkInstance, VkPhysicalDevice, VkDevice,
+                                PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, unsigned version, const NgxFeatureCommon*);
+using NgxGetParamsFn = NgxResult (*)(NgxParameter**);
+using NgxDestroyParamsFn = NgxResult (*)(NgxParameter*);
+using NgxCreateFn = NgxResult (*)(VkDevice, VkCommandBuffer, int feature, NgxParameter*, NgxHandle**);
+using NgxEvaluateFn = NgxResult (*)(VkCommandBuffer, const NgxHandle*, const NgxParameter*, void* progress_callback);
+using NgxReleaseFn = NgxResult (*)(NgxHandle*);
+using NgxShutdownFn = NgxResult (*)(VkDevice);
+
+// NVSDK_NGX_Parameter's Set/Get overloads reached through its vtable. The slot order differs between
+// the MSVC-laid-out Windows core and the Itanium-layout Linux core; this build may use either ABI
+// itself, so the slots are fixed per target platform (verified at init by a set/get probe).
+#ifdef _WIN32
+enum NgxSlot { kSetVoid = 0, kSetInt = 3, kSetUint = 4, kSetFloat = 6, kGetVoid = 8, kGetInt = 11, kGetUint = 12, kGetFloat = 14 };
+#else
+enum NgxSlot { kSetFloat = 1, kSetUint = 3, kSetInt = 4, kSetVoid = 7, kGetFloat = 9, kGetUint = 11, kGetInt = 12, kGetVoid = 15 };
+#endif
+template <class Fn> Fn NgxSlotFn(NgxParameter* p, int slot) {
+    return reinterpret_cast<Fn>((*reinterpret_cast<void***>(p))[slot]);
+}
+void NgxSetI(NgxParameter* p, const char* name, int v) { NgxSlotFn<void (*)(NgxParameter*, const char*, int)>(p, kSetInt)(p, name, v); }
+void NgxSetUI(NgxParameter* p, const char* name, unsigned v) { NgxSlotFn<void (*)(NgxParameter*, const char*, unsigned)>(p, kSetUint)(p, name, v); }
+void NgxSetF(NgxParameter* p, const char* name, float v) { NgxSlotFn<void (*)(NgxParameter*, const char*, float)>(p, kSetFloat)(p, name, v); }
+void NgxSetP(NgxParameter* p, const char* name, void* v) { NgxSlotFn<void (*)(NgxParameter*, const char*, void*)>(p, kSetVoid)(p, name, v); }
+NgxResult NgxGetI(NgxParameter* p, const char* name, int* v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, int*)>(p, kGetInt)(p, name, v); }
+NgxResult NgxGetUI(NgxParameter* p, const char* name, unsigned* v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, unsigned*)>(p, kGetUint)(p, name, v); }
+NgxResult NgxGetF(NgxParameter* p, const char* name, float* v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, float*)>(p, kGetFloat)(p, name, v); }
+
+void NgxLog(const char* message, int level, int) {
+    Gow3::Log(std::format("DLAA NGX (level {}): {}", level, message ? message : ""));
+}
+
+struct NgxState {
+#ifdef _WIN32
+    HMODULE core = nullptr;
+#else
+    void* core = nullptr;
+#endif
+    NgxInitFn init = nullptr;
+    NgxGetParamsFn get_capability_parameters = nullptr, allocate_parameters = nullptr;
+    NgxDestroyParamsFn destroy_parameters = nullptr;
+    NgxCreateFn create_feature = nullptr;
+    NgxEvaluateFn evaluate_feature = nullptr;
+    NgxReleaseFn release_feature = nullptr;
+    NgxShutdownFn shutdown = nullptr;
+    bool initialized = false;
+    NgxParameter* capabilities = nullptr;
+    NgxParameter* params = nullptr;
+    NgxHandle* feature = nullptr;
+    std::string problem;  // last failure, logged once per distinct text
+
+    void Fail(std::string why) {
+        if (problem != why) Gow3::Log("DLAA: " + why);
+        problem = std::move(why);
+    }
+    template <class Fn> bool Load(Fn& fn, const char* name) {
+#ifdef _WIN32
+        fn = reinterpret_cast<Fn>(GetProcAddress(core, name));
+#else
+        fn = reinterpret_cast<Fn>(dlsym(core, name));
+#endif
+        return fn != nullptr;
+    }
+    bool LoadCore() {
+#ifdef _WIN32
+        // The driver records its NGX core under this key (the SDK's loader does the same).
+        wchar_t dir[MAX_PATH];
+        DWORD size = sizeof(dir);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath", RRF_RT_REG_SZ, nullptr, dir, &size) == ERROR_SUCCESS)
+            core = LoadLibraryW((std::wstring(dir) + L"\\_nvngx.dll").c_str());
+        if (!core) {  // some laptop installs leave the key out: the newest DriverStore copy in use
+            wchar_t windows[MAX_PATH];
+            const UINT length = GetSystemDirectoryW(windows, MAX_PATH);
+            if (length > 0 && length < MAX_PATH) {
+                const std::wstring repo = std::wstring(windows) + L"\\DriverStore\\FileRepository\\";
+                WIN32_FIND_DATAW found;
+                std::wstring newest;
+                FILETIME newest_time{};
+                if (HANDLE h = FindFirstFileW((repo + L"nv*").c_str(), &found); h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                        const std::wstring file = repo + found.cFileName + L"\\_nvngx.dll";
+                        WIN32_FILE_ATTRIBUTE_DATA info;
+                        if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info) && CompareFileTime(&info.ftLastWriteTime, &newest_time) > 0)
+                            newest = file, newest_time = info.ftLastWriteTime;
+                    } while (FindNextFileW(h, &found));
+                    FindClose(h);
+                }
+                if (!newest.empty()) core = LoadLibraryW(newest.c_str());
+            }
+        }
+#else
+        core = dlopen("libnvidia-ngx.so.1", RTLD_NOW);
+        if (!core) core = dlopen("libnvidia-ngx.so", RTLD_NOW);
+#endif
+        if (!core) {
+            Fail("the NVIDIA NGX core was not found (an NVIDIA driver with DLSS support is needed); DLAA is off");
+            return false;
+        }
+        if (!Load(init, "NVSDK_NGX_VULKAN_Init_Ext2") || !Load(get_capability_parameters, "NVSDK_NGX_VULKAN_GetCapabilityParameters") ||
+            !Load(allocate_parameters, "NVSDK_NGX_VULKAN_AllocateParameters") || !Load(destroy_parameters, "NVSDK_NGX_VULKAN_DestroyParameters") ||
+            !Load(create_feature, "NVSDK_NGX_VULKAN_CreateFeature1") || !Load(evaluate_feature, "NVSDK_NGX_VULKAN_EvaluateFeature") ||
+            !Load(release_feature, "NVSDK_NGX_VULKAN_ReleaseFeature") || !Load(shutdown, "NVSDK_NGX_VULKAN_Shutdown1")) {
+            Fail("the NVIDIA NGX core lacks the Vulkan entry points; DLAA is off");
+            return false;
+        }
+        return true;
+    }
+    // Values set through the vtable must read back unchanged, or the slot layout is not the expected one.
+    bool ParameterAbiOk() {
+        NgxSetI(capabilities, "gow3.Probe.I", 0x5A5A);
+        NgxSetUI(capabilities, "gow3.Probe.UI", 77u);
+        NgxSetF(capabilities, "gow3.Probe.F", 1.25f);
+        int i = 0;
+        unsigned ui = 0;
+        float f = 0.0f;
+        return !NgxFailed(NgxGetI(capabilities, "gow3.Probe.I", &i)) && i == 0x5A5A && !NgxFailed(NgxGetUI(capabilities, "gow3.Probe.UI", &ui)) && ui == 77u &&
+               !NgxFailed(NgxGetF(capabilities, "gow3.Probe.F", &f)) && f == 1.25f;
+    }
+    void Close(VkDevice dev) {
+        if (feature && release_feature) release_feature(feature);
+        feature = nullptr;
+        if (params && destroy_parameters) destroy_parameters(params);
+        params = nullptr;
+        if (capabilities && destroy_parameters) destroy_parameters(capabilities);
+        capabilities = nullptr;
+        if (initialized && shutdown && dev) shutdown(dev);
+        initialized = false;
+#ifdef _WIN32
+        if (core) FreeLibrary(core);
+#else
+        if (core) dlclose(core);
+#endif
+        core = nullptr;
+    }
+};
+
+NgxResource NgxImageResource(VkImageView view, VkImage image, VkImageAspectFlags aspect, VkFormat format, u32 w, u32 h, bool rw) {
+    NgxResource r{};
+    r.resource.image_view_info = {view, image, {aspect, 0, 1, 0, 1}, format, w, h};
+    r.type = 0;
+    r.read_write = rw;
+    return r;
+}
+
+// The inverse of a column-major 4x4 (element (row, col) at [col * 4 + row]), or false when singular.
+bool Invert4(const float m[16], float inv[16]) {
+    double a[4][8]{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) a[r][c] = m[c * 4 + r];
+        a[r][4 + r] = 1.0;
+    }
+    for (int c = 0; c < 4; ++c) {
+        int pivot = c;
+        for (int r = c + 1; r < 4; ++r)
+            if (std::fabs(a[r][c]) > std::fabs(a[pivot][c])) pivot = r;
+        if (std::fabs(a[pivot][c]) < 1e-12) return false;
+        if (pivot != c)
+            for (int k = 0; k < 8; ++k) std::swap(a[c][k], a[pivot][k]);
+        for (int r = 0; r < 4; ++r) {
+            if (r == c) continue;
+            const double f = a[r][c] / a[c][c];
+            for (int k = c; k < 8; ++k) a[r][k] -= f * a[c][k];
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        const double d = a[r][4 + r];
+        if (!std::isfinite(d) || d == 0.0) return false;
+        for (int c = 0; c < 4; ++c) inv[c * 4 + r] = float(a[r][4 + c] / d);
+    }
+    return true;
+}
+
+bool MatricesNear(const float* a, const float* b) {
+    for (int k = 0; k < 16; ++k)
+        if (std::fabs(a[k] - b[k]) > 1e-5f) return false;
+    return true;
+}
+
+struct DlaaPush {
+    float inv_cur[16];
+    float prev_vp[16];
+    float size[2];
+    float jit_ndc[2];
+    float z_remap;
+    float pad;
+};
+static_assert(sizeof(DlaaPush) == 152);  // two mat4, two vec2, two floats (the shader's std430 push layout)
+} // namespace
+
+void Renderer::SetDlaa(bool on) {
+    d->dlaa.on = on && d->SetupDlaa();
+    if (on && !d->dlaa.on) Gow3::Log("DLAA unavailable: its setup failed; the scene renders without DLAA");
+}
+
+void Renderer::SetDlaaCamera(const Gow3::DlaaCapture::Snapshot& camera) {
+    if (!d->stats.replay) d->dlaa.camera = camera;
+}
+
+bool Renderer::Impl::SetupDlaa() {
+    if (dlaa.ngx) return dlaa.on;  // already attempted (success keeps `on`; failure stays off)
+    auto* const ngx = new NgxState{};
+    const auto fail = [&](const std::string& why) {
+        ngx->Fail(why);
+        ngx->Close(dev);
+        if (dlaa.ngx == ngx) dlaa.ngx = nullptr;
+        delete ngx;
+        return false;
+    };
+    if (!ngx->LoadCore()) return fail(ngx->problem.empty() ? "the NVIDIA NGX core could not be loaded; DLAA is off" : ngx->problem);
+    // Search paths for the DLSS feature library: $GOW3_DLSS_DIR, then the executable's directory.
+    std::error_code ec;
+    std::vector<std::wstring> paths;
+#ifdef _WIN32
+    if (const char* env = std::getenv("GOW3_DLSS_DIR"); env && *env) paths.push_back(std::filesystem::path(env).wstring());
+    wchar_t exe[MAX_PATH];
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) paths.push_back(std::filesystem::path(exe).parent_path().wstring());
+    const std::wstring data_path = (std::filesystem::temp_directory_path(ec) / "gow3-ngx").wstring();
+#else
+    const auto wide = [](const std::string& utf8) {
+        std::wstring out;
+        for (size_t i = 0; i < utf8.size();) {
+            const auto c = static_cast<unsigned char>(utf8[i]);
+            char32_t cp = c;
+            size_t n = 1;
+            if (c >= 0xC0 && i + 1 < utf8.size()) cp = c & 0x1F, n = 2;
+            else if (c >= 0xE0 && i + 2 < utf8.size()) cp = c & 0x0F, n = 3;
+            else if (c >= 0xF0 && i + 3 < utf8.size()) cp = c & 0x07, n = 4;
+            for (size_t k = 1; k < n; ++k) cp = cp << 6 | (static_cast<unsigned char>(utf8[i + k]) & 0x3F);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += n;
+        }
+        return out;
+    };
+    if (const char* env = std::getenv("GOW3_DLSS_DIR"); env && *env) paths.push_back(wide(env));
+    if (const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec); !ec) paths.push_back(wide(exe.parent_path().string()));
+    const std::wstring data_path = wide((std::filesystem::temp_directory_path(ec) / "gow3-ngx").string());
+#endif
+    std::filesystem::create_directories(std::filesystem::path(data_path), ec);
+    std::vector<const wchar_t*> path_ptrs;
+    for (const auto& p : paths) path_ptrs.push_back(p.c_str());
+    const NgxFeatureCommon info{{path_ptrs.data(), static_cast<unsigned>(path_ptrs.size())}, nullptr,
+                                {&NgxLog, std::getenv("GOW3_DLSS_LOG") ? 2 : 1, false}};
+    const NgxResult r = ngx->init(kUnregisteredAppId, data_path.c_str(), inst, pd, dev, vkGetInstanceProcAddr, vkGetDeviceProcAddr, kNgxApiVersion, &info);
+    if (NgxFailed(r)) return fail(std::format("NGX initialization failed (0x{:08x}); DLAA is off", r));
+    ngx->initialized = true;
+    if (NgxFailed(ngx->get_capability_parameters(&ngx->capabilities)) || !ngx->capabilities)
+        return fail("the NGX capability query failed; DLAA is off");
+    if (!ngx->ParameterAbiOk())
+        return fail("the NGX parameter interface does not match this build's ABI; DLAA is off");
+    int needs_driver = 0, dlss_available = 0;
+    NgxGetI(ngx->capabilities, "SuperSampling.NeedsUpdatedDriver", &needs_driver);
+    if (NgxFailed(NgxGetI(ngx->capabilities, "SuperSampling.Available", &dlss_available)) || !dlss_available) {
+        int init_result = 0;
+        NgxGetI(ngx->capabilities, "SuperSampling.FeatureInitResult", &init_result);
+        return fail(needs_driver ? "DLSS needs a newer NVIDIA driver; DLAA is off"
+                                 : std::format("DLSS is unavailable (nvngx_dlss not found next to the executable or in GOW3_DLSS_DIR; init result {:#x}); DLAA is off",
+                                               init_result));
+    }
+    if (NgxFailed(ngx->allocate_parameters(&ngx->params)) || !ngx->params)
+        return fail("NGX parameter allocation failed; DLAA is off");
+    dlaa.ngx = ngx;
+    // The motion pipeline (dlaa/motion.comp): sampled depth in, storage motion out, matrices by push constant.
+    constexpr VkDescriptorType kSampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kStorage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const VkDescriptorSetLayoutBinding bindings[]{{0, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {1, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    const VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2, bindings};
+    if (vkCreateDescriptorSetLayout(dev, &sci, nullptr, &dlaa.set) != VK_SUCCESS) return fail("DLAA motion descriptor layout failed; DLAA is off");
+    const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DlaaPush)};
+    const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlaa.set, 1, &pc};
+    if (vkCreatePipelineLayout(dev, &lci, nullptr, &dlaa.layout) != VK_SUCCESS) return fail("DLAA motion pipeline layout failed; DLAA is off");
+    constexpr u32 kMotionSpv[]{
+#include "dlaa_motion_spv.inc"
+    };
+    const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kMotionSpv), kMotionSpv};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &mi, nullptr, &mod) != VK_SUCCESS) return fail("DLAA motion shader failed; DLAA is off");
+    VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
+    pci.layout = dlaa.layout;
+    const VkResult created = vkCreateComputePipelines(dev, pipeline_cache, 1, &pci, nullptr, &dlaa.motion);
+    vkDestroyShaderModule(dev, mod, nullptr);
+    if (created != VK_SUCCESS) return fail("DLAA motion pipeline failed; DLAA is off");
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    if (vkCreateSampler(dev, &si, nullptr, &dlaa.point) != VK_SUCCESS) return fail("DLAA sampler failed; DLAA is off");
+    Gow3::Log("DLAA: NVIDIA NGX Super Resolution available; the DLAA feature engages at the first scene resolve");
+    return true;
+}
+
+void Renderer::Impl::DestroyDlaa() {
+    Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
+    if (dlaa.mv.img) FreeImage(dlaa.mv);
+    if (dlaa.output.img) FreeImage(dlaa.output);
+    vkDestroyImageView(dev, dlaa.depth_view, nullptr);
+    vkDestroyPipeline(dev, dlaa.motion, nullptr);
+    vkDestroySampler(dev, dlaa.point, nullptr);
+    vkDestroyPipelineLayout(dev, dlaa.layout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, dlaa.set, nullptr);
+    if (auto* ngx = static_cast<NgxState*>(dlaa.ngx)) {
+        ngx->Close(dev);
+        delete ngx;
+        dlaa.ngx = nullptr;
+    }
+    dlaa.on = false, dlaa.feature = false;
+}
+
+void Renderer::Impl::BeginDlaaFrame() {
+    if (stats.replay) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (dlaa.last_begin.time_since_epoch().count()) {
+        const double ms = std::chrono::duration<double, std::milli>(now - dlaa.last_begin).count();
+        dlaa.frame_ms = float(std::clamp(ms, 1.0, 100.0));
+    }
+    dlaa.last_begin = now;
+    if (!dlaa.camera.seq) dlaa.have_last = false;
+}
+
+bool Renderer::Impl::DlaaResolveDraw(const CpuRead& cpu) {
+    if (!dlaa.on || stats.trace) return false;
+    if ((ctx[0x202] >> 4 & 7) != 1) return false;
+    const u64 ps_addr = (u64)(sh[0x08] | (u64)sh[0x09] << 32) << 8;
+    if (!ps_addr) return false;
+    auto [it, fresh] = orb_hash_cache.try_emplace(ps_addr, 0);
+    if (fresh) it->second = OrbShaderHash(ps_addr, cpu);
+    return it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash;
+}
+
+void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip) {
+    if (stats.trace || stats.replay) return;  // diagnostics replay a frame as recorded; DLAA stays out of it
+    auto* const ngx = static_cast<NgxState*>(dlaa.ngx);
+    if (!ngx || !ngx->params) return;
+    if (scene.fmt != VK_FORMAT_R8G8B8A8_UNORM && scene.fmt != VK_FORMAT_R8G8B8A8_SRGB) return;
+    const auto& camera = dlaa.camera;
+    if (dlaa.have_last && dlaa.last_seq == camera.seq) return;
+    if (!camera.seq) {
+        if (!dlaa.logged_no_snap) {
+            dlaa.logged_no_snap = true;
+            Gow3::Log("DLAA: no camera snapshot for this frame; the scene renders without DLAA");
+        }
+        return;
+    }
+    // The resolved depth buffer: the resolve draw's own depth attachment when it is single-sampled
+    // at the scene size, else the single-sampled depth target its DB registers name.
+    const Target* z = bound && bound->depth && bound->samples == 1 && bound->w == scene.w && bound->h == scene.h ? bound : nullptr;
+    if (!z && db_base) {
+        std::scoped_lock lock(targets_lock);
+        for (const auto& [key, t] : targets)
+            if (t.base == db_base && t.depth && t.samples == 1 && t.w == scene.w && t.h == scene.h) z = &t;
+    }
+    if (!z) {
+        if (!dlaa.logged_no_depth) {
+            dlaa.logged_no_depth = true;
+            Gow3::Log(std::format("DLAA: no resolved single-sampled depth at the scene resolve (db {:#x}); DLAA skipped", db_base));
+        }
+        return;
+    }
+    static bool logged_depth = false;
+    if (!logged_depth) {
+        logged_depth = true;
+        Gow3::Log(std::format("DLAA: depth for NGX is {:#x} ({}x{}, format {}, {} samples, via {})", z->base, z->w, z->h, int(z->fmt), z->samples,
+                              bound == z ? "the resolve draw's depth" : "its DB target"));
+    }
+    float inv_cur[16];
+    if (!Invert4(camera.cur, inv_cur)) {
+        ngx->Fail("the current view-projection is not invertible; DLAA skipped this frame");
+        return;
+    }
+    const u32 want_size = scene.w | scene.h << 16;
+    bool fresh_images = false;
+    if (dlaa.size != want_size || !dlaa.mv.img || !dlaa.output.img || dlaa.feat_fmt != scene.fmt) {
+        for (Tex* t : {&dlaa.mv, &dlaa.output})
+            if (t->img) graves.own.push_back(*t), *t = {};
+        constexpr VkImageUsageFlags kOut = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        dlaa.mv = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        dlaa.output = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, 1, 1,
+                                VK_SAMPLE_COUNT_1_BIT, kOut, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        if (!dlaa.mv.img || !dlaa.output.img) {
+            ngx->Fail("DLAA image allocation failed; DLAA is off");
+            dlaa.on = false;
+            Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
+            return;
+        }
+        dlaa.size = want_size, dlaa.feat_fmt = scene.fmt, fresh_images = true;
+    }
+    if (!dlaa.depth_view || dlaa.depth_view_img != z->t.img || dlaa.depth_view_base != z->base) {
+        if (dlaa.depth_view) graves.views.push_back(std::exchange(dlaa.depth_view, VK_NULL_HANDLE));
+        dlaa.depth_view = View(z->t.img, VK_IMAGE_VIEW_TYPE_2D, z->fmt, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, {}, z->t.usage);
+        dlaa.depth_view_base = z->base, dlaa.depth_view_img = z->t.img;
+        if (!dlaa.depth_view) {
+            ngx->Fail("DLAA sampled depth view creation failed; DLAA is off");
+            dlaa.on = false;
+            Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
+            return;
+        }
+    }
+    EndRendering(true);  // the resolve's writes before the reads below, and out of its pass
+    if (fresh_images) ToGeneral(cmd, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT), ToGeneral(cmd, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT);
+    bool created = false;
+    if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h) {
+        if (ngx->feature) {
+            { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
+            ngx->release_feature(ngx->feature);
+            ngx->feature = nullptr, dlaa.feature = false;
+        }
+        NgxSetUI(ngx->params, "CreationNodeMask", 1);
+        NgxSetUI(ngx->params, "VisibilityNodeMask", 1);
+        NgxSetUI(ngx->params, "Width", scene.w);
+        NgxSetUI(ngx->params, "Height", scene.h);
+        NgxSetUI(ngx->params, "OutWidth", scene.w);
+        NgxSetUI(ngx->params, "OutHeight", scene.h);
+        NgxSetI(ngx->params, "PerfQualityValue", kPerfQualityDlaa);
+        NgxSetI(ngx->params, "DLSS.Feature.Create.Flags", kFlagMvLowRes);
+        NgxSetI(ngx->params, "DLSS.Enable.Output.Subrects", 0);
+        for (const char* name : {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
+                                 "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"})
+            NgxSetUI(ngx->params, name, 0);  // 0: the DLSS library's default model
+        const NgxResult r = ngx->create_feature(dev, cmd, kFeatureSuperSampling, ngx->params, &ngx->feature);
+        if (NgxFailed(r) || !ngx->feature) {
+            ngx->feature = nullptr;
+            ngx->Fail(std::format("DLSS feature creation failed (0x{:08x}); DLAA is off", r));
+            dlaa.on = false;
+            Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
+            Barrier(cmd, true);
+            return;
+        }
+        dlaa.feature = true, dlaa.feat_w = scene.w, dlaa.feat_h = scene.h, created = true;
+        Gow3::Log(std::format("DLAA: NGX DLAA feature created at {}x{} (native resolution, LDR)", scene.w, scene.h));
+    }
+    // Motion vectors from the depth reprojection.
+    {
+        DlaaPush push{};
+        std::memcpy(push.inv_cur, inv_cur, sizeof(push.inv_cur));
+        std::memcpy(push.prev_vp, camera.prev, sizeof(push.prev_vp));
+        push.size[0] = float(scene.w), push.size[1] = float(scene.h);
+        push.jit_ndc[0] = -camera.jitter_x, push.jit_ndc[1] = -camera.jitter_y;
+        push.z_remap = gl_clip ? 1.0f : 0.0f;
+        vkCmdPushConstants(cmd, dlaa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push), dyn.pushed = false;
+        constexpr VkImageLayout g = VK_IMAGE_LAYOUT_GENERAL;
+        const VkDescriptorImageInfo in[2]{{dlaa.point, dlaa.depth_view, g}, {VK_NULL_HANDLE, dlaa.mv.view, g}};
+        VkWriteDescriptorSet w[2];
+        for (u32 b = 0; b < 2; ++b)
+            w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
+                    b == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
+        TempLabel(cmd, "DLAA motion");
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.motion);
+        PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, 2, w);
+        vkCmdDispatch(cmd, (scene.w + 7) / 8, (scene.h + 7) / 8, 1);
+        TempLabelEnd(cmd);
+    }
+    Barrier(cmd);  // the motion writes before NGX reads them
+    // NGX evaluation: native resolution in and out, the applied jitter, history kept unless reset.
+    const bool reset = created || !dlaa.have_last || camera.seq != dlaa.last_seq + 1 || !MatricesNear(camera.prev, dlaa.last_cur);
+    {
+        const VkImageView color_view = scene.fmt == VK_FORMAT_R8G8B8A8_SRGB ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : scene.t.view;
+        if (!color_view) {
+            Barrier(cmd, true);
+            return;
+        }
+        NgxResource color = NgxImageResource(color_view, scene.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, false);
+        NgxResource depth = NgxImageResource(dlaa.depth_view, z->t.img, VK_IMAGE_ASPECT_DEPTH_BIT, z->fmt, z->w, z->h, false);
+        NgxResource motion = NgxImageResource(dlaa.mv.view, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, false);
+        NgxResource output = NgxImageResource(dlaa.output.view, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, true);
+        NgxSetP(ngx->params, "Color", &color);
+        NgxSetP(ngx->params, "Depth", &depth);
+        NgxSetP(ngx->params, "MotionVectors", &motion);
+        NgxSetP(ngx->params, "Output", &output);
+        NgxSetF(ngx->params, "Jitter.Offset.X", camera.jitter_x * float(scene.w) * 0.5f);
+        NgxSetF(ngx->params, "Jitter.Offset.Y", -camera.jitter_y * float(scene.h) * 0.5f);
+        NgxSetF(ngx->params, "Sharpness", 0.0f);
+        NgxSetI(ngx->params, "Reset", reset ? 1 : 0);
+        NgxSetF(ngx->params, "MV.Scale.X", 1.0f);
+        NgxSetF(ngx->params, "MV.Scale.Y", 1.0f);
+        NgxSetUI(ngx->params, "DLSS.Render.Subrect.Dimensions.Width", scene.w);
+        NgxSetUI(ngx->params, "DLSS.Render.Subrect.Dimensions.Height", scene.h);
+        NgxSetF(ngx->params, "FrameTimeDeltaInMsec", dlaa.frame_ms);
+        TempLabel(cmd, "DLAA (NGX)");
+        const NgxResult r = ngx->evaluate_feature(cmd, ngx->feature, ngx->params, nullptr);
+        if (NgxFailed(r)) {
+            TempLabelEnd(cmd);
+            ngx->Fail(std::format("DLSS evaluation failed (0x{:08x})", r));
+            if (++dlaa.eval_fails >= 3) {
+                Gow3::Log("DLAA: NGX evaluation failed repeatedly; DLAA is off, the scene renders without DLAA");
+                dlaa.on = false;
+                Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
+            }
+            Barrier(cmd, true);
+            return;
+        }
+        dlaa.eval_fails = 0, ngx->problem.clear();
+        Barrier(cmd);  // the NGX writes before the copy back
+        const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
+        vkCmdCopyImage(cmd, dlaa.output.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        TempLabelEnd(cmd);
+    }
+    Add(hz.w, scene.t.img), Barrier(cmd, true);  // before what follows draws over the scene or samples it
+    dlaa.last_seq = camera.seq, dlaa.have_last = true;
+    std::memcpy(dlaa.last_cur, camera.cur, sizeof(dlaa.last_cur));
+    Gow3::DlaaCapture::jitter_ready.store(true, std::memory_order_relaxed);
+}
+} // namespace Gpu
