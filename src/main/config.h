@@ -132,19 +132,8 @@ struct Config {
 // selected (the saved MSAA choice is kept and applies again with any other mode).
 inline constexpr bool UsesNgx(const Config& c) { return c.anti_aliasing == AntiAliasing::Dlaa || c.anti_aliasing == AntiAliasing::Dlss; }
 inline constexpr unsigned EffectiveMsaa(const Config& c) { return UsesNgx(c) ? 1 : c.msaa; }
-// DLSS renders the scene below the output (configured) resolution and reconstructs it up to it; DLAA renders at it.
-inline float DlssRenderScale(const Config& c) {
-    if (c.anti_aliasing != AntiAliasing::Dlss) return 1.f;
-    switch (c.dlss_quality) {
-        case DlssQuality::Balanced: return 0.58f;
-        case DlssQuality::Performance: return 0.5f;
-        case DlssQuality::UltraPerformance: return 1.f / 3.f;
-        case DlssQuality::Quality: return 2.f / 3.f;
-    }
-    return 1.f;
-}
-// The size the guest renders at: the output resolution scaled for DLSS, each side rounded down to an even number.
-// Integer form of DlssRenderScale so VideoArenaHighByte stays constexpr.
+// The size the guest renders at: the output (configured) resolution scaled down for DLSS (DLAA renders at it),
+// each side rounded to an even number. Integer ratios so VideoArenaHighByte stays constexpr.
 inline constexpr std::pair<unsigned, unsigned> RenderSize(const Config& c) {
     unsigned num = 1, den = 1;
     if (c.anti_aliasing == AntiAliasing::Dlss) {

@@ -813,8 +813,8 @@ void Renderer::Impl::DlaaEvaluate() {
         NgxSetP(ngx->params, "Depth", &depth);
         NgxSetP(ngx->params, "MotionVectors", &motion);
         NgxSetP(ngx->params, "Output", &output);
-        if (sr) {  // reseated every SR evaluation: a zeroed resource where no mask was computed this frame
-            NgxSetP(ngx->params, "DLSS.Input.Bias.Current.Color.Mask", &bias_mask);
+        if (sr) {  // reseated every SR evaluation: null where no mask was computed this frame
+            NgxSetP(ngx->params, "DLSS.Input.Bias.Current.Color.Mask", bias_ok ? &bias_mask : nullptr);
             NgxSetUI(ngx->params, "DLSS.Input.Bias.Current.Color.Mask.Subrect.Base.X", 0);
             NgxSetUI(ngx->params, "DLSS.Input.Bias.Current.Color.Mask.Subrect.Base.Y", 0);
         }

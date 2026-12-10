@@ -632,6 +632,17 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const Target* scale_eff = nullptr;  // the display target this draw rasterizes against (color[0] first)
     for (const Target* t : color)
         if (t && t->display) { scale_eff = t; break; }
+    // A display target is at output size and a guest depth at render size: no common render area, so the draw goes
+    // without depth (a depth clear in its own pass), else the render area would cut it to the render size.
+    const auto fit_depth = [&](const Target* disp) {
+        if (!depth || (depth->w >= disp->w && depth->h >= disp->h)) return;
+        if (z_effect) Note("SR: a draw into the display target loses its render-size depth test");
+        if (db_clear) clear_apart = depth;
+        depth = nullptr, rw = rh = ~0u;
+        for (const Target* t : color)
+            if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
+    };
+    if (scale_eff) fit_depth(scale_eff);
     sr_stamp = draw_seq, sr_suppress = color_count == 0;  // SR: depth-only draws (shadow/depth passes) take no scene bias (SrBiasNow)
 
     // Restrict early tests to shaders without guest side effects, depth exports or dynamic discard.
@@ -900,6 +911,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             for (const Target* t : color)
                 if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
             if (depth) rw = std::min(rw, depth->w), rh = std::min(rh, depth->h);
+            fit_depth(disp);
             apply_scale(disp);
             for (auto& u : draw_rts)
                 if (u.first == eval_scene->t.img) u.first = disp->t.img;

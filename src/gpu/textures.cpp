@@ -2382,6 +2382,8 @@ const Renderer::Impl::Target* Renderer::Impl::DisplayLocked(u64 base) const {
 }
 
 const Renderer::Impl::Target* Renderer::Impl::Redirected(u64 base) const {
+    // No display target was ever made (DLAA, native, no SR yet): skip the lock on these per-draw/per-texture paths.
+    if (!std::atomic_ref(const_cast<u64&>(redirect_gen)).load(std::memory_order_relaxed)) return nullptr;
     std::scoped_lock lock(targets_lock);
     return DisplayLocked(base);
 }
