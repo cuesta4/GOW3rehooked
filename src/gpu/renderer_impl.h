@@ -548,6 +548,11 @@ struct Renderer::Impl {
     const Target* GetTarget(u64 base, u32 pitch, u32 height, VkFormat fmt, bool depth, bool stencil, u32 extent, u32 samples, u32 tile);
     void RegisterStencil();
     VkImageView TargetAttachment(const Target& t, VkFormat fmt);
+    // Display-target redirection for DLSS SR (defined with the display target): the host image at output size
+    // standing for a guest flip buffer, and the redirect begun once NGX has written it (dlaa.cpp's evaluation).
+    Target* DisplayTarget(const Target& scene);
+    void BeginDisplayRedirect(const Target& scene);
+    const Target* Redirected(u64 base) const;
     u32 TargetBlendElement(const Target& t);
     u32 TargetView(Target& rt, u64 key, u32 binding, VkImage img, VkImageViewType vtype, VkFormat fmt, VkImageAspectFlags aspect,
                    VkComponentMapping map, VkImageUsageFlags usage, const char* fail_note = nullptr);
@@ -1399,15 +1404,27 @@ struct Renderer::Impl {
     bool SetupSmaa();
     void ResizeSmaa();  // a frame's start
     void DestroySmaa();
-    // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS at native resolution ----
+    // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS, native (DLAA) or upscaling from a lower render size (SR) ----
     struct Dlaa {
         bool on = false;             // requested and the NGX core initialized (feature made lazily at the first resolve)
         void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
+        u32 out_w = 0, out_h = 0;    // SetNgxOutput: the DLSS output size (0: same as the render size, DLAA)
+        int perf_quality = 5;        // SetNgxOutput: NGX PerfQualityValue (DLAA keeps 5)
+        // SR for a scene: an output size is set and differs from the scene's (render) size.
+        bool SrActive(u32 w, u32 h) const { return out_w && out_h && (out_w != w || out_h != h); }
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
+        VkPipelineLayout bias_layout = VK_NULL_HANDLE;  // dlaa/bias.comp's, over the same set layout (no push constants)
+        VkPipeline bias = VK_NULL_HANDLE;            // dlaa/bias.comp: transparency bias mask (SR only)
         VkSampler point = VK_NULL_HANDLE;
         Tex mv, output;                              // RG16F motion, RGBA8 UNORM DLAA output (both of the scene's size)
+        Tex opaque, mask;                            // SR transparency mask inputs: the resolved scene before transparents,
+                                                     // and the R8 mask computed from it at the evaluation (both render size)
+        VkImageView opaque_view = VK_NULL_HANDLE;    // UNORM view of `opaque` (its image follows the scene's format)
+        u32 opaque_size = 0;                         // width | height << 16 of opaque/mask
+        VkFormat opaque_fmt = VK_FORMAT_UNDEFINED;   // the scene format `opaque` was made in (flip buffers alternate it)
+        VkImage display_img = VK_NULL_HANDLE;        // the display image last handed to NGX in SR (brought to GENERAL once)
         Target objects{};                           // private second attachment of the game's VelocityPass
         u64 velocity_base = 0;                      // guest velocity target initialized in this submission (until the resolve)
         struct Pending {                            // the scene resolve awaiting its evaluation (scene null: none)
@@ -1420,7 +1437,9 @@ struct Renderer::Impl {
         u64 depth_view_base = 0;
         VkImage depth_view_img = VK_NULL_HANDLE;
         u32 size = 0;                                // width | height << 16 of mv/output
-        u64 feat_w = 0, feat_h = 0;                  // the feature's size (recreated when it changes)
+        u64 feat_w = 0, feat_h = 0;                  // the feature's render size (recreated when it changes)
+        u64 feat_out_w = 0, feat_out_h = 0;          // the feature's output size
+        int feat_quality = 0;                        // the feature's PerfQualityValue
         bool feature = false;
         u32 eval_fails = 0;
         Gow3::DlaaCapture::Snapshot camera;
@@ -1440,7 +1459,8 @@ struct Renderer::Impl {
     u16 DlaaMotionExport(Gcn::Stage stage, u64 shader) const;
     void DlaaUnknownVelocityDraw(u64 vs, u64 ps);  // logs once per pair: a VelocityPass draw whose object motion is lost
     void DlaaEvaluate();  // the pending resolve, at the first draw that samples the scene (before the post chain)
-    // Right after the resolve draw (from SceneResolved): the inputs for DlaaEvaluate (motion, NGX into `output`, copy back).
+    // Right after the resolve draw (from SceneResolved): DlaaEvaluate's inputs (the resolved opaque scene in SR, then
+    // motion; NGX into `output`, copied back, or into the display target in SR).
     void DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip);
     bool DlaaResolveDraw(const CpuRead& cpu);  // the walk: is this draw the scene resolve (record it serially)?
     // The resolve's depth: not the depth buffer but an R32F target of the scene's size among draw_rts[from..] (the

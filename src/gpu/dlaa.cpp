@@ -3,7 +3,9 @@
 // smaa.cpp) records the inputs, and the evaluation runs at the first later draw that samples the scene
 // -- the post chain -- so the transparents and particles drawn in between are in the input and neither
 // post nor HUD enters the temporal history. The output is copied back into the scene target, so the
-// draws and the present that follow consume it.
+// draws and the present that follow consume it. With an output size above the render size (SetNgxOutput,
+// DLSS SR) NGX instead writes the host display target at output size and the scene's flip buffer is
+// redirected to it for the rest of the frame (BeginDisplayRedirect); the copy back is DLAA-only.
 //
 // NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
 // feature library the core finds through the search paths given at initialization (the executable's
@@ -112,6 +114,17 @@ void NgxSetP(NgxParameter* p, const char* name, void* v) { NgxSlotFn<void (*)(Ng
 NgxResult NgxGetI(NgxParameter* p, const char* name, int* v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, int*)>(p, kGetInt)(p, name, v); }
 NgxResult NgxGetUI(NgxParameter* p, const char* name, unsigned* v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, unsigned*)>(p, kGetUint)(p, name, v); }
 NgxResult NgxGetF(NgxParameter* p, const char* name, float* v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, float*)>(p, kGetFloat)(p, name, v); }
+NgxResult NgxGetP(NgxParameter* p, const char* name, void** v) { return NgxSlotFn<NgxResult (*)(NgxParameter*, const char*, void**)>(p, kGetVoid)(p, name, v); }
+const char* PerfQualityName(int q) {  // NVSDK_NGX_PerfQuality_Value, for logs
+    switch (q) {
+        case 0: return "Performance";
+        case 1: return "Balanced";
+        case 2: return "Quality";
+        case 3: return "UltraPerformance";
+        case 4: return "UltraQuality";
+        default: return "DLAA";
+    }
+}
 
 void NgxLog(const char* message, int level, int) {
     Gow3::Log(std::format("DLAA NGX (level {}): {}", level, message ? message : ""));
@@ -198,11 +211,15 @@ struct NgxState {
         NgxSetI(capabilities, "gow3.Probe.I", 0x5A5A);
         NgxSetUI(capabilities, "gow3.Probe.UI", 77u);
         NgxSetF(capabilities, "gow3.Probe.F", 1.25f);
+        void* probe_p = reinterpret_cast<void*>(static_cast<size_t>(0x5A5A));
+        NgxSetP(capabilities, "gow3.Probe.P", probe_p);
         int i = 0;
         unsigned ui = 0;
         float f = 0.0f;
+        void* p = nullptr;
         return !NgxFailed(NgxGetI(capabilities, "gow3.Probe.I", &i)) && i == 0x5A5A && !NgxFailed(NgxGetUI(capabilities, "gow3.Probe.UI", &ui)) && ui == 77u &&
-               !NgxFailed(NgxGetF(capabilities, "gow3.Probe.F", &f)) && f == 1.25f;
+               !NgxFailed(NgxGetF(capabilities, "gow3.Probe.F", &f)) && f == 1.25f &&
+               !NgxFailed(NgxGetP(capabilities, "gow3.Probe.P", &p)) && p == probe_p;
     }
     void Close(VkDevice dev) {
         if (feature && release_feature) release_feature(feature);
@@ -285,6 +302,10 @@ static_assert(sizeof(DlaaPush) == 96);
 void Renderer::SetDlaa(bool on) {
     d->dlaa.on = on && d->SetupDlaa();
     if (on && !d->dlaa.on) Gow3::Log("DLAA unavailable: its setup failed; the scene renders without DLAA");
+}
+
+void Renderer::SetNgxOutput(std::uint32_t out_w, std::uint32_t out_h, int perf_quality) {
+    d->dlaa.out_w = out_w, d->dlaa.out_h = out_h, d->dlaa.perf_quality = perf_quality;
 }
 
 void Renderer::SetDlaaCamera(const Gow3::DlaaCapture::Snapshot& camera) {
@@ -380,6 +401,24 @@ bool Renderer::Impl::SetupDlaa() {
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
     if (vkCreateSampler(dev, &si, nullptr, &dlaa.point) != VK_SUCCESS) return fail("DLAA sampler failed; DLAA is off");
+    // The SR transparency bias mask (dlaa/bias.comp) over the motion set layout (sampled, storage, sampled), without
+    // push constants. Not fatal: without it SR evaluates with no mask (DlaaEvaluate checks `bias`).
+    const VkPipelineLayoutCreateInfo bli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlaa.set, 0, nullptr};
+    if (vkCreatePipelineLayout(dev, &bli, nullptr, &dlaa.bias_layout) == VK_SUCCESS) {
+        constexpr u32 kBiasSpv[]{
+#include "dlaa_bias_spv.inc"
+        };
+        const VkShaderModuleCreateInfo bmi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kBiasSpv), kBiasSpv};
+        VkShaderModule bmod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(dev, &bmi, nullptr, &bmod) == VK_SUCCESS) {
+            VkComputePipelineCreateInfo bci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            bci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, bmod, "main"};
+            bci.layout = dlaa.bias_layout;
+            vkCreateComputePipelines(dev, pipeline_cache, 1, &bci, nullptr, &dlaa.bias);
+            vkDestroyShaderModule(dev, bmod, nullptr);
+        }
+    }
+    if (!dlaa.bias) ngx->Fail("the DLSS SR transparency bias shader failed to build; SR runs without a bias mask");
     Gow3::Log("DLAA: NVIDIA NGX Super Resolution available; the DLAA feature engages at the first scene resolve");
     return true;
 }
@@ -388,9 +427,14 @@ void Renderer::Impl::DestroyDlaa() {
     Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     if (dlaa.mv.img) FreeImage(dlaa.mv);
     if (dlaa.output.img) FreeImage(dlaa.output);
+    if (dlaa.opaque.img) FreeImage(dlaa.opaque);
+    if (dlaa.mask.img) FreeImage(dlaa.mask);
     if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
     vkDestroyImageView(dev, dlaa.depth_view, nullptr);
+    vkDestroyImageView(dev, dlaa.opaque_view, nullptr);
     vkDestroyPipeline(dev, dlaa.motion, nullptr);
+    vkDestroyPipeline(dev, dlaa.bias, nullptr);
+    vkDestroyPipelineLayout(dev, dlaa.bias_layout, nullptr);
     vkDestroySampler(dev, dlaa.point, nullptr);
     vkDestroyPipelineLayout(dev, dlaa.layout, nullptr);
     vkDestroyDescriptorSetLayout(dev, dlaa.set, nullptr);
@@ -531,6 +575,42 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
         Gow3::Log(std::format("DLAA: depth for NGX is {:#x} ({}x{}, format {}, {} samples, via {})", z->base, z->w, z->h, int(z->fmt), z->samples,
                               bound == z ? "the resolve draw's depth" : "its DB target"));
     }
+    // In SR the resolved opaque scene is copied aside now, before the transparents: DlaaEvaluate differences the
+    // input against it into the bias mask (transparents have no motion vectors and ghost in the enlarged history).
+    // SR only -- DLAA's path is unchanged. No copy if the images cannot be made: SR then runs without a mask.
+    if (dlaa.SrActive(scene.w, scene.h)) {
+        const u32 want = scene.w | scene.h << 16;
+        bool fresh = false;
+        if (!dlaa.opaque.img || !dlaa.mask.img || dlaa.opaque_size != want || dlaa.opaque_fmt != scene.fmt) {
+            if (dlaa.opaque.img) graves.own.push_back(dlaa.opaque), dlaa.opaque = {};
+            if (dlaa.mask.img) graves.own.push_back(dlaa.mask), dlaa.mask = {};
+            if (dlaa.opaque_view) graves.views.push_back(std::exchange(dlaa.opaque_view, VK_NULL_HANDLE));
+            dlaa.opaque_size = 0, dlaa.opaque_fmt = VK_FORMAT_UNDEFINED;
+            // The copy source is the scene image itself, so `opaque` takes its format (flip buffers alternate UNORM/SRGB).
+            dlaa.opaque = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, scene.fmt, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+            dlaa.mask = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8_UNORM, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+            if (dlaa.opaque.img)
+                dlaa.opaque_view = View(dlaa.opaque.img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, {}, dlaa.opaque.usage);
+            if (!dlaa.opaque.img || !dlaa.mask.img || !dlaa.opaque_view) {
+                if (dlaa.opaque.img) graves.own.push_back(dlaa.opaque), dlaa.opaque = {};
+                if (dlaa.mask.img) graves.own.push_back(dlaa.mask), dlaa.mask = {};
+                if (dlaa.opaque_view) graves.views.push_back(std::exchange(dlaa.opaque_view, VK_NULL_HANDLE));
+                ngx->Fail("DLSS SR transparency-bias image allocation failed; SR runs without a bias mask");
+            } else
+                dlaa.opaque_size = want, dlaa.opaque_fmt = scene.fmt, fresh = true;
+        }
+        if (dlaa.opaque.img && dlaa.mask.img) {
+            EndRendering(true);  // the resolve's writes before the copy (as in SceneResolved's SMAA path)
+            if (fresh) ToGeneral(cmd, dlaa.opaque.img, VK_IMAGE_ASPECT_COLOR_BIT), ToGeneral(cmd, dlaa.mask.img, VK_IMAGE_ASPECT_COLOR_BIT);
+            const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
+            TempLabel(cmd, "DLSS opaque scene copy");
+            vkCmdCopyImage(cmd, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, dlaa.opaque.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+            TempLabelEnd(cmd);
+            Add(hz.w, dlaa.opaque.img), Barrier(cmd, true);  // before the transparents draw over the scene
+        }
+    }
     // Evaluated at the first draw that samples the scene (DlaaEvaluate, from Draw): the transparents and particles drawn
     // over it until then belong to the input, and no jittered pixel reaches the post chain or the HUD unresolved.
     dlaa.pending = {&scene, z, gl_clip};
@@ -549,6 +629,13 @@ void Renderer::Impl::DlaaEvaluate() {
         ngx->Fail("the current view-projection is not invertible; DLAA skipped this frame");
         return;
     }
+    // SR when an output size is set and differs from the render size: NGX writes the display target at output
+    // size (no copy back, BeginDisplayRedirect below), DLAA writes `output` here. The feature is made for
+    // render -> output and recreated when the render size, output size or quality changes.
+    const bool sr = dlaa.SrActive(scene.w, scene.h);
+    const u32 out_w = sr ? dlaa.out_w : scene.w, out_h = sr ? dlaa.out_h : scene.h;
+    const int perf = sr ? dlaa.perf_quality : kPerfQualityDlaa;
+    Target* display = nullptr;  // SR only, resolved after EndRendering below
     const u32 want_size = scene.w | scene.h << 16;
     bool fresh_images = false;
     // The flip buffers differ in format (UNORM and SRGB images); the output is UNORM for both, so only the size matters.
@@ -580,20 +667,67 @@ void Renderer::Impl::DlaaEvaluate() {
     }
     EndRendering(true);  // the scene's writes before the reads below, and out of the open pass
     if (fresh_images) ToGeneral(cmd, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT), ToGeneral(cmd, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (sr) {
+        display = DisplayTarget(scene);
+        if (!display || !display->t.img) {
+            ngx->Fail("the DLSS SR display target is unavailable; DLSS is off");
+            dlaa.on = false;
+            Barrier(cmd, true);
+            return;
+        }
+        // Display targets live in GENERAL like every target; one seen for the first time (made mid-frame, ahead
+        // of the prologue's fresh transitions) is brought there now. NGX rewrites it whole, so nothing is lost.
+        if (dlaa.display_img != display->t.img) ToGeneral(cmd, display->t.img, VK_IMAGE_ASPECT_COLOR_BIT), dlaa.display_img = display->t.img;
+    }
     bool created = false;
-    if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h) {
+    if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h || dlaa.feat_out_w != out_w || dlaa.feat_out_h != out_h || dlaa.feat_quality != perf) {
         if (ngx->feature) {
             { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
             ngx->release_feature(ngx->feature);
             ngx->feature = nullptr, dlaa.feature = false;
         }
+        if (sr) {
+            // The SDK's NGX_DLSS_GET_OPTIMAL_SETTINGS: the callback fills OutWidth/OutHeight (NGX's recommended
+            // render size for this output and quality) and the dynamic render range. Informational -- the guest
+            // render size is fixed at startup from fixed ratios -- except that a render size outside the dynamic
+            // range would make NGX refuse the feature, so that one case falls back here with a clear log.
+            unsigned opt_w = 0, opt_h = 0, min_w = 0, min_h = 0, max_w = 0, max_h = 0;
+            void* optimal = nullptr;
+            NgxGetP(ngx->params, "DLSSOptimalSettingsCallback", &optimal);
+            if (optimal) {
+                NgxSetUI(ngx->params, "Width", out_w);
+                NgxSetUI(ngx->params, "Height", out_h);
+                NgxSetI(ngx->params, "PerfQualityValue", perf);
+                NgxSetI(ngx->params, "RTXValue", 0);
+                reinterpret_cast<void (*)(NgxParameter*)>(optimal)(ngx->params);
+                NgxGetUI(ngx->params, "OutWidth", &opt_w);
+                NgxGetUI(ngx->params, "OutHeight", &opt_h);
+                NgxGetUI(ngx->params, "DLSS.Get.Dynamic.Min.Render.Width", &min_w);
+                NgxGetUI(ngx->params, "DLSS.Get.Dynamic.Min.Render.Height", &min_h);
+                NgxGetUI(ngx->params, "DLSS.Get.Dynamic.Max.Render.Width", &max_w);
+                NgxGetUI(ngx->params, "DLSS.Get.Dynamic.Max.Render.Height", &max_h);
+            }
+            if (opt_w && opt_h)
+                Gow3::Log(std::format("DLSS: optimal render size for {}x{} output at {} quality is {}x{} (dynamic range {}x{}..{}x{}); the guest renders at {}x{}",
+                                      out_w, out_h, PerfQualityName(perf), opt_w, opt_h, min_w, min_h, max_w, max_h, scene.w, scene.h));
+            else
+                Gow3::Log(std::format("DLSS: no optimal render size reported for {}x{} output at {} quality; the guest renders at {}x{}",
+                                      out_w, out_h, PerfQualityName(perf), scene.w, scene.h));
+            if ((min_w && scene.w < min_w) || (min_h && scene.h < min_h) || (max_w && scene.w > max_w) || (max_h && scene.h > max_h)) {
+                Gow3::Log(std::format("DLSS: the guest render size {}x{} is outside NGX's dynamic range {}x{}..{}x{} for {}x{} output at {} quality; DLSS is off, the scene renders without it",
+                                      scene.w, scene.h, min_w, min_h, max_w, max_h, out_w, out_h, PerfQualityName(perf)));
+                dlaa.on = false;
+                Barrier(cmd, true);
+                return;
+            }
+        }
         NgxSetUI(ngx->params, "CreationNodeMask", 1);
         NgxSetUI(ngx->params, "VisibilityNodeMask", 1);
         NgxSetUI(ngx->params, "Width", scene.w);
         NgxSetUI(ngx->params, "Height", scene.h);
-        NgxSetUI(ngx->params, "OutWidth", scene.w);
-        NgxSetUI(ngx->params, "OutHeight", scene.h);
-        NgxSetI(ngx->params, "PerfQualityValue", kPerfQualityDlaa);
+        NgxSetUI(ngx->params, "OutWidth", out_w);
+        NgxSetUI(ngx->params, "OutHeight", out_h);
+        NgxSetI(ngx->params, "PerfQualityValue", perf);
         NgxSetI(ngx->params, "DLSS.Feature.Create.Flags", kFlagMvLowRes);
         NgxSetI(ngx->params, "DLSS.Enable.Output.Subrects", 0);
         for (const char* name : {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
@@ -607,8 +741,11 @@ void Renderer::Impl::DlaaEvaluate() {
             Barrier(cmd, true);
             return;
         }
-        dlaa.feature = true, dlaa.feat_w = scene.w, dlaa.feat_h = scene.h, created = true;
-        Gow3::Log(std::format("DLAA: NGX DLAA feature created at {}x{} (native resolution, LDR)", scene.w, scene.h));
+        dlaa.feature = true, dlaa.feat_w = scene.w, dlaa.feat_h = scene.h, dlaa.feat_out_w = out_w, dlaa.feat_out_h = out_h, dlaa.feat_quality = perf, created = true;
+        if (sr)
+            Gow3::Log(std::format("DLSS: NGX Super Resolution feature created: render {}x{}, output {}x{}, quality {} (LDR)", scene.w, scene.h, out_w, out_h, PerfQualityName(perf)));
+        else
+            Gow3::Log(std::format("DLAA: NGX DLAA feature created at {}x{} (native resolution, quality DLAA, LDR)", scene.w, scene.h));
     }
     // Motion vectors from the depth reprojection.
     {
@@ -633,22 +770,54 @@ void Renderer::Impl::DlaaEvaluate() {
         TempLabelEnd(cmd);
     }
     Barrier(cmd);  // the motion writes before NGX reads them
-    // NGX evaluation: native resolution in and out, the applied jitter, history kept unless reset.
+    const VkImageView color_view = scene.fmt == VK_FORMAT_R8G8B8A8_SRGB ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : scene.t.view;
+    // SR transparency bias mask: the input against the opaque scene copied at the resolve (dlaa/bias.comp).
+    // SR only -- upscaling enlarges the ghost trails of the MV-less transparents; DLAA keeps its validated path.
+    const bool bias_ok = sr && dlaa.bias && dlaa.mask.img && dlaa.opaque_view && color_view;
+    if (bias_ok) {
+        constexpr VkImageLayout g = VK_IMAGE_LAYOUT_GENERAL;
+        const VkDescriptorImageInfo in[]{{dlaa.point, color_view, g}, {VK_NULL_HANDLE, dlaa.mask.view, g}, {dlaa.point, dlaa.opaque_view, g}};
+        VkWriteDescriptorSet w[std::size(in)];
+        for (u32 b = 0; b < std::size(in); ++b)
+            w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
+                    b == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
+        TempLabel(cmd, "DLSS transparency bias");
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.bias);
+        PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.bias_layout, 0, (u32)std::size(w), w);
+        vkCmdDispatch(cmd, (scene.w + 7) / 8, (scene.h + 7) / 8, 1);
+        TempLabelEnd(cmd);
+        Barrier(cmd);  // the mask writes before NGX reads it
+    }
+    // NGX evaluation: render resolution in, output resolution out in SR (native in DLAA), the applied jitter in
+    // render pixels, history kept unless reset (feature creation -- an output-size change recreates it -- or a cut).
     const bool reset = created || !dlaa.have_last || camera.seq != dlaa.last_seq + 1 || !MatricesNear(camera.prev, dlaa.last_cur);
     {
-        const VkImageView color_view = scene.fmt == VK_FORMAT_R8G8B8A8_SRGB ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : scene.t.view;
         if (!color_view) {
+            Barrier(cmd, true);
+            return;
+        }
+        const VkImageView output_view = sr ? TargetAttachment(*display, VK_FORMAT_R8G8B8A8_UNORM) : dlaa.output.view;
+        if (!output_view) {
             Barrier(cmd, true);
             return;
         }
         NgxResource color = NgxImageResource(color_view, scene.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, false);
         NgxResource depth = NgxImageResource(dlaa.depth_view, z->t.img, VK_IMAGE_ASPECT_DEPTH_BIT, z->fmt, z->w, z->h, false);
         NgxResource motion = NgxImageResource(dlaa.mv.view, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, false);
-        NgxResource output = NgxImageResource(dlaa.output.view, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, true);
+        // SR: the display target at output size (no copy back; BeginDisplayRedirect below). DLAA: `output`, copied back.
+        NgxResource output = NgxImageResource(output_view, sr ? display->t.img : dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+                                             sr ? display->w : scene.w, sr ? display->h : scene.h, true);
+        NgxResource bias_mask = bias_ok ? NgxImageResource(dlaa.mask.view, dlaa.mask.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8_UNORM, scene.w, scene.h, false)
+                                        : NgxResource{};
         NgxSetP(ngx->params, "Color", &color);
         NgxSetP(ngx->params, "Depth", &depth);
         NgxSetP(ngx->params, "MotionVectors", &motion);
         NgxSetP(ngx->params, "Output", &output);
+        if (sr) {  // reseated every SR evaluation: a zeroed resource where no mask was computed this frame
+            NgxSetP(ngx->params, "DLSS.Input.Bias.Current.Color.Mask", &bias_mask);
+            NgxSetUI(ngx->params, "DLSS.Input.Bias.Current.Color.Mask.Subrect.Base.X", 0);
+            NgxSetUI(ngx->params, "DLSS.Input.Bias.Current.Color.Mask.Subrect.Base.Y", 0);
+        }
         NgxSetF(ngx->params, "Jitter.Offset.X", camera.jitter_x * float(scene.w) * 0.5f);
         NgxSetF(ngx->params, "Jitter.Offset.Y", -camera.jitter_y * float(scene.h) * 0.5f);
         NgxSetF(ngx->params, "Sharpness", 0.0f);
@@ -658,7 +827,7 @@ void Renderer::Impl::DlaaEvaluate() {
         NgxSetUI(ngx->params, "DLSS.Render.Subrect.Dimensions.Width", scene.w);
         NgxSetUI(ngx->params, "DLSS.Render.Subrect.Dimensions.Height", scene.h);
         NgxSetF(ngx->params, "FrameTimeDeltaInMsec", dlaa.frame_ms);
-        TempLabel(cmd, "DLAA (NGX)");
+        TempLabel(cmd, sr ? "DLSS SR (NGX)" : "DLAA (NGX)");
         const NgxResult r = ngx->evaluate_feature(cmd, ngx->feature, ngx->params, nullptr);
         if (NgxFailed(r)) {
             TempLabelEnd(cmd);
@@ -671,12 +840,18 @@ void Renderer::Impl::DlaaEvaluate() {
             return;
         }
         dlaa.eval_fails = 0, ngx->problem.clear();
-        Barrier(cmd);  // the NGX writes before the copy back
-        const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
-        vkCmdCopyImage(cmd, dlaa.output.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        if (!sr) {  // DLAA: the NGX output goes back into the scene; SR already wrote the display target
+            Barrier(cmd);  // the NGX writes before the copy back
+            const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
+            vkCmdCopyImage(cmd, dlaa.output.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        }
         TempLabelEnd(cmd);
     }
-    Add(hz.w, scene.t.img), Barrier(cmd, true);  // before what follows draws over the scene or samples it
+    if (sr) {
+        Add(hz.w, display->t.img), Barrier(cmd, true);  // before what follows draws over or samples the display target
+        BeginDisplayRedirect(scene);  // from here the scene's flip buffer stands redirected to the display target
+    } else
+        Add(hz.w, scene.t.img), Barrier(cmd, true);  // before what follows draws over the scene or samples it
     dlaa.last_seq = camera.seq, dlaa.have_last = true;
     std::memcpy(dlaa.last_cur, camera.cur, sizeof(dlaa.last_cur));
     Gow3::DlaaCapture::jitter_ready.store(true, std::memory_order_relaxed);

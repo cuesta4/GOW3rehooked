@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// DLSS SR transparency bias mask (gpu/dlaa.cpp): transparents and particles are drawn over the resolved scene
+// without motion vectors, so under SR their un-vectored motion ghosts through the enlarged history. The guest
+// blends them over the opaque scene (out = a*T + (1-a)*O), so max|current - opaque| <= a (coverage) and the
+// mask saturate(4 * that) flags pixels any real coverage touched: at 25% coverage, or full coverage against a
+// moderately different surface, the mask saturates and DLSS drops its history there, while a few-percent blend
+// stays below a quarter and leaves history intact instead of punching holes wherever a faint particle passed.
+// Bindings share the motion pipeline's set layout (0 sampled, 1 storage, 2 sampled) with the roles remapped.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D currentTex;
+layout(set = 0, binding = 1, r8) uniform image2D maskOut;
+layout(set = 0, binding = 2) uniform sampler2D opaqueTex;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(currentTex, 0);
+    if (px.x >= size.x || px.y >= size.y) return;
+    vec3 cur = texelFetch(currentTex, px, 0).rgb;
+    vec3 opaque = texelFetch(opaqueTex, px, 0).rgb;
+    vec3 diff = abs(cur - opaque);
+    float mask = clamp(4.0 * max(diff.r, max(diff.g, diff.b)), 0.0, 1.0);
+    imageStore(maskOut, px, vec4(mask, 0.0, 0.0, 1.0));
+}
