@@ -560,7 +560,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     // DLSS SR: the scene resolve draw itself never redirects (its guest image is the DLSS input). On this thread
     // only: workers rely on the walk's resolve state.
     bool resolve_ps = false;
-    if (!block_now && draw_ps_addr && dlaa.on) {
+    if (sr_possible && !block_now && draw_ps_addr) {
         auto [it, fresh] = orb_hash_cache.try_emplace(draw_ps_addr, 0);
         if (fresh) it->second = OrbShaderHash(draw_ps_addr, cpu);
         resolve_ps = it->second == kSceneResolveOrbHash || it->second == kSceneResolve1xOrbHash;
@@ -577,16 +577,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             std::atomic_ref(color[k]->bgra).load(std::memory_order_relaxed) != bgra)
             std::atomic_ref(color[k]->bgra).store(bgra, std::memory_order_relaxed);
         // DLSS SR: a redirected flip buffer's draw renders into its display target.
-        if (!color[k]->depth && color[k]->samples == 1 && SrActive(color[k]->w, color[k]->h) && !resolve_ps) {
-            const Target* disp = Redirected(color[k]->base);
-            if (!disp && !stats.replay && !stats.trace && !dlaa.pending.scene && !dlaa.walk_resolved) {  // a menu submission's first draw to this flip buffer
-                bool flip = false;
-                {
-                    std::scoped_lock lock(targets_lock);
-                    flip = flip_bases.contains(color[k]->base);
-                }
-                if (flip) disp = DisplayTarget(*color[k]);
-            }
+        if (sr_possible && !color[k]->depth && color[k]->samples == 1 && !resolve_ps && SrActive(color[k]->w, color[k]->h)) {
+            bool make = false;  // a menu's first draw to a presented flip buffer without its display target yet
+            const Target* disp = Redirected(color[k]->base, &make);
+            if (make) disp = DisplayTarget(*color[k]);
             if (disp) {
                 std::atomic_ref(disp->rendered).store(frame, std::memory_order_relaxed);
                 color[k] = disp;
@@ -630,8 +624,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     if (rw == ~0u) return Count(stats.skipped), Note("draw without attachments skipped");
     const Target* scale_eff = nullptr;  // the display target this draw rasterizes against (color[0] first)
-    for (const Target* t : color)
-        if (t && t->display) { scale_eff = t; break; }
+    if (sr_possible)
+        for (const Target* t : color)
+            if (t && t->display) { scale_eff = t; break; }
     // A display target is at output size and a guest depth at render size: no common render area, so the draw goes
     // without depth (a depth clear in its own pass), else the render area would cut it to the render size.
     const auto fit_depth = [&](const Target* disp) {
@@ -643,7 +638,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
     };
     if (scale_eff) fit_depth(scale_eff);
-    sr_stamp = draw_seq, sr_suppress = color_count == 0;  // SR: depth-only draws (shadow/depth passes) take no scene bias (SrBiasNow)
+    if (sr_possible) sr_stamp = draw_seq, sr_suppress = color_count == 0;  // depth-only draws (shadow/depth passes) take no scene bias (SrBiasNow)
 
     // Restrict early tests to shaders without guest side effects, depth exports or dynamic discard.
     const u64 ps_addr = draw_ps_addr;
@@ -842,6 +837,23 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             if (lo < hi && hi <= mirror_size) draw_stored.push_back({lo, hi});
         }
     };
+    // DLAA/DLSS: the anchor draw (the first past the resolve that samples the scene) evaluates before its programs
+    // resolve their slots, so in SR both already bind the display target (Shader identifies them again after).
+    const Target* eval_scene = nullptr;
+    if (dlaa.pending.scene && !block_now) {
+        const auto samples_scene = [&] {
+            for (size_t k = 0; k < prep.desc.size(); ++k)
+                if (const u32* t = prep.desc[k]; t && (*prep.slots)[k].kind != Gcn::SlotKind::Sampler &&
+                                                 (((u64)t[0] | (u64)(t[1] & 0x3F) << 32) << 8) == dlaa.pending.scene->base)
+                    return true;
+            return false;
+        };
+        const u64 vs_addr = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
+        if ((ps_addr && (mode == 1 || ctx[0x203] & 0x41) && Identify(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, prep) &&
+             samples_scene()) ||
+            (vs_addr && Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], rect_vs, prep) && samples_scene()))
+            eval_scene = dlaa.pending.scene, DlaaEvaluate();
+    }
     u64 vs_mask = 0, unused = 0;
     waiting = false;
     read_prog = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
@@ -861,17 +873,6 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     // Depth-only passes still run the PS when it exports Z or kills (DB_SHADER_CONTROL Z_EXPORT / KILL_ENABLE).
     ps_const_patches.clear();
     const_patches = &ps_const_patches;
-    // In SR the anchor draw's own slots must already bind the display target: identify the PS first and evaluate
-    // before its slots resolve (Shader identifies again). A VS-only sample falls through to the check after.
-    const Target* eval_scene = nullptr;
-    if (dlaa.pending.scene && !block_now && ps_addr && (mode == 1 || ctx[0x203] & 0x41) &&
-        Identify(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, prep))
-        for (size_t k = 0; k < prep.desc.size() && !eval_scene; ++k) {
-            if (!prep.desc[k] || (*prep.slots)[k].kind == Gcn::SlotKind::Sampler) continue;
-            const u32* t = prep.desc[k];
-            if ((((u64)t[0] | (u64)(t[1] & 0x3F) << 32) << 8) == dlaa.pending.scene->base) eval_scene = dlaa.pending.scene;
-        }
-    if (eval_scene) DlaaEvaluate();
     ShaderRef ps = ps_addr && (mode == 1 || ctx[0x203] & 0x41)
                        ? Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, blend_mode)
                        : ShaderRef{};
@@ -1390,7 +1391,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         // SR: publish this submission's scene bias for its parallel blocks (recorded after this walk) and cache the
         // render size for the next submission's pre-resolve draws. Only when a resolve was recorded (pending set):
         // without an evaluation there is no upscale to compensate.
-        if (dlaa.on && dlaa.out_w && dlaa.out_h && !stats.trace && !stats.replay) {
+        if (sr_possible && dlaa.on && !stats.trace && !stats.replay) {
             dlaa.sr_render_size.store(color[0]->w | color[0]->h << 16, std::memory_order_relaxed);
             if (dlaa.pending.scene && (color[0]->w != dlaa.out_w || color[0]->h != dlaa.out_h))
                 dlaa.sr_pub_bias_bits.store(std::bit_cast<u32>(std::log2(float(color[0]->w) / float(dlaa.out_w))), std::memory_order_relaxed);
@@ -1413,7 +1414,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
 #ifdef GOW3_OFFLINE  // framecap A/B: GOW3_SKIP_CS=<cs address hex> drops that compute shader's dispatches
     if (static const u64 skip_cs = std::getenv("GOW3_SKIP_CS") ? std::strtoull(std::getenv("GOW3_SKIP_CS"), nullptr, 16) : 0; skip_cs && addr == skip_cs) return;
 #endif
-    draw_rts.clear(), reads.clear(), twins.clear();
+    draw_rts.clear(), reads.clear(), twins.clear(), sr_cs.clear();
     if (!Identify(Gcn::Stage::Compute, addr, &sh[0x240], cpu, sh[0x212], sh[0x213], false, prep))
         return stores.clear(), Count(stats.skipped), Note("dispatch without CS skipped");
     if (!stats.trace && prep.linear_copy && TryLinearCopyDispatch(b, cpu)) return;
@@ -1452,17 +1453,6 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     auto twin_copies = [&](bool back) {
         if (!back || !stored) Barrier(cmd);
         for (const Target* t : twins) {
-            if (const Target* disp = Redirected(t->base)) {  // SR: the twin trades with the display target, scaled (the guest copy would be stale)
-                if (TexelBytes(t->fmt) == TexelBytes(disp->fmt)) {
-                    const VkImage src = back ? t->storage_copy.img : disp->t.img, dst = back ? disp->t.img : t->storage_copy.img;
-                    const u32 sw = back ? t->w : disp->w, sh = back ? t->h : disp->h, dw = back ? disp->w : t->w, dh = back ? disp->h : t->h;
-                    const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)sw, (int)sh, 1}},
-                                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)dw, (int)dh, 1}}};
-                    vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
-                } else Note("SR storage twin: texel sizes differ, the copy is skipped");
-                if (back) Add(hz.w, disp->t.img);
-                continue;
-            }
             const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {t->w, t->h, 1}};
             vkCmdCopyImage(cmd, back ? t->storage_copy.img : t->t.img, VK_IMAGE_LAYOUT_GENERAL, back ? t->t.img : t->storage_copy.img,
                            VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
@@ -1470,6 +1460,27 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
         }
         if (!back) Barrier(cmd);
     };
+    // SR: compute on a redirected flip buffer works on its guest-size image (integer texel coordinates): the display
+    // target scaled into it before, and back after when the dispatch stores to it.
+    auto sr_sync = [&](bool back) {
+        Barrier(cmd);
+        for (auto [t, st] : sr_cs) {
+            const Target* disp = RedirectedRead(t->base);
+            if ((back && !st) || !disp) continue;
+            if (TexelBytes(t->fmt) != TexelBytes(disp->fmt)) { Note("SR dispatch: display/guest texel sizes differ, no sync"); continue; }
+            const Target& s = back ? *t : *disp;
+            const Target& d = back ? *disp : *t;
+            const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)s.w, (int)s.h, 1}},
+                                   {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)d.w, (int)d.h, 1}}};
+            vkCmdBlitImage(cmd, s.t.img, VK_IMAGE_LAYOUT_GENERAL, d.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+            Add(hz.w, d.t.img);
+        }
+        if (!back) Barrier(cmd);
+    };
+    if (!sr_cs.empty()) {
+        std::sort(sr_cs.begin(), sr_cs.end()), sr_cs.erase(std::unique(sr_cs.begin(), sr_cs.end()), sr_cs.end());
+        sr_sync(false);
+    }
     if (!twins.empty()) twin_copies(false);
     for (auto [img, store] : draw_rts) Add(store ? hz.w : hz.r, img);
     Push push{};
@@ -1490,6 +1501,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     ProfEnd(prof_cs);
     if (stored) Barrier(cmd);
     if (!twins.empty()) twin_copies(true);
+    if (!sr_cs.empty()) sr_sync(true);
     if (stats.trace && stats.probe_rect_enable && probes.size() < kProbes) {
         const Target* rt = !twins.empty() ? twins.front() : nullptr;
         if (!rt) {
@@ -1849,9 +1861,11 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
     if (r.smaa.want.load(std::memory_order_relaxed) != r.smaa.size) r.ResizeSmaa();
     r.sr_serial = r.threads.empty() || r.stats.trace;
-    if (r.dlaa.on) r.dlaa.sr_pub_bias_bits.store(0, std::memory_order_relaxed);  // this submission publishes its SR bias at its resolve, if any
     if (r.dlaa.on) r.BeginDlaaFrame();
-    if (r.dlaa.on) r.ClearDisplayRedirect();
+    if (r.sr_possible) {
+        r.dlaa.sr_pub_bias_bits.store(0, std::memory_order_relaxed);  // this submission publishes its SR bias at its resolve, if any
+        r.ClearDisplayRedirect();
+    }
     if (r.stats.trace) r.BeginTraceProbes();
     // Guest ranges the CPU wrote since the last frame, and the last frame's GPU writes: textures over them are uploaded again.
     r.dirty.clear();
@@ -1923,10 +1937,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         if (r.caps.reset_cmd_after_depth) r.cmd = r.Secondary(0), Impl::split_block = nullptr, Impl::split_rec = 0;
         else vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.set, 0, nullptr);
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
-            if (Impl::Effect(op)) {
-                r.Collect(op, b);
-                if (op == 0x50) r.SrDmaBlit(b);  // SR: a redirected DMA source blits display -> guest image at this position
-            }
+            if (Impl::Effect(op)) r.Collect(op, b);
             switch (op) {
             case 0x27:
             case 0x2D:
@@ -2016,10 +2027,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             return r.storage_draw_progs.contains(ps_a ^ (vs_a * 0x9E3779B97F4A7C15ull));
         };
         r.Walk(chain, {0, 0}, end, [&](u32 op, const u32* b, size_t si, size_t i) {
-            if (Impl::Effect(op)) {
-                if (op == 0x50 && !r.blocks.empty() && r.blocks.back().serial) r.SrDmaBlit(b);  // SR: only a serial segment can follow the evaluation
-                return r.Collect(op, b);
-            }
+            if (Impl::Effect(op)) return r.Collect(op, b);
             const bool draw = op == 0x27 || op == 0x2D || op == 0x35;
             if (draw && r.ShouldSkipMotionBlur(cpu)) {
                 r.skipped_draws.push_back({si, i});
@@ -2227,6 +2235,19 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         const VkClearColorValue c{};
         if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) vkCmdClearDepthStencilImage(r.copy_cmd, img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
         else vkCmdClearColorImage(r.copy_cmd, img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &range);
+    }
+    if (!r.display_seeds.empty()) {  // SR display targets made this submission: the flip buffer's last contents, scaled
+        Impl::StageBarrier(r.copy_cmd, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        for (const auto& s : r.display_seeds) {
+            const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)s.gw, (int)s.gh, 1}},
+                                   {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)s.dw, (int)s.dh, 1}}};
+            vkCmdBlitImage(r.copy_cmd, s.guest, VK_IMAGE_LAYOUT_GENERAL, s.disp, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+        }
+        Impl::StageBarrier(r.copy_cmd, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        r.display_seeds.clear();
     }
     r.Upload(r.copy_cmd, r.uploads, &r.scratch, r.scratch_reserve);
     if (!r.fresh.empty())  // Upload may record nothing (tables full): its closing barrier is no fence for the clears

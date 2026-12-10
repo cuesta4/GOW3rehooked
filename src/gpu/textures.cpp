@@ -2370,22 +2370,45 @@ void Renderer::Impl::WriteBackTarget(const Target& t, u32 pitch, VkRect2D area) 
 
 // ---- DLSS SR display targets ----
 
-const Renderer::Impl::Target* Renderer::Impl::DisplayLocked(u64 base) const {
-    const auto it = display_targets.find(base);
-    if (it == display_targets.end()) return nullptr;
-    const Target& d = it->second;
-    if (!SrActive(d.pitch, d.height)) return nullptr;
-    if (disp_active.contains(base)) return &d;
-    // No scene resolve in this submission (menus, videos, loading screens): a presented flip buffer is the display target.
-    if (!stats.replay && !stats.trace && !dlaa.pending.scene && !dlaa.walk_resolved && flip_bases.contains(base)) return &d;
+// The answers are this thread's: parallel blocks are before the scene resolve by construction (DlaaResolveDraw), so a
+// worker never draws through the evaluation's redirect (`disp_active`), which the walk has already made when they
+// record, and reads every display target (the flip buffers' last output). `walk_resolved`/`resolved_base` are the
+// walk's own while it records and fixed while the workers do.
+const Renderer::Impl::RedirectCache& Renderer::Impl::Redirects() const {
+    RedirectCache& c = redirect_cache;
+    std::atomic_ref gen(const_cast<u64&>(redirect_gen));
+    if (c.owner == this && c.gen == gen.load(std::memory_order_acquire) && c.worker == in_worker) return c;
+    std::scoped_lock lock(targets_lock);
+    c.owner = this, c.gen = gen.load(std::memory_order_relaxed), c.worker = in_worker, c.n_on = c.n_make = c.n_read = 0;
+    // No scene resolve yet (menus, videos, loading screens): a presented flip buffer stands redirected from its first draw.
+    const bool menu = !stats.replay && !stats.trace && !dlaa.walk_resolved;
+    for (const auto& [b, d] : display_targets) {
+        if (!SrActive(d.pitch, d.height) || stats.replay || stats.trace) continue;
+        const bool active = !in_worker && disp_active.contains(b);
+        if (c.n_on < std::size(c.on) && (active || (menu && flip_bases.contains(b)))) c.on[c.n_on++] = {b, &d};
+        if (c.n_read < std::size(c.read) && (active || in_worker || b != dlaa.resolved_base)) c.read[c.n_read++] = {b, &d};
+    }
+    if (menu)
+        for (const u64 b : flip_bases)
+            if (c.n_make < std::size(c.make) && !display_targets.contains(b)) c.make[c.n_make++] = b;
+    return c;
+}
+
+const Renderer::Impl::Target* Renderer::Impl::Redirected(u64 base, bool* make) const {
+    if (!sr_possible || !std::atomic_ref(const_cast<u64&>(redirect_gen)).load(std::memory_order_relaxed)) return nullptr;  // nothing presented or made yet
+    const RedirectCache& c = Redirects();
+    for (u32 i = 0; i < c.n_on; ++i)
+        if (c.on[i].first == base) return c.on[i].second;
+    if (make) *make = std::find(c.make, c.make + c.n_make, base) != c.make + c.n_make;
     return nullptr;
 }
 
-const Renderer::Impl::Target* Renderer::Impl::Redirected(u64 base) const {
-    // No display target was ever made (DLAA, native, no SR yet): skip the lock on these per-draw/per-texture paths.
-    if (!std::atomic_ref(const_cast<u64&>(redirect_gen)).load(std::memory_order_relaxed)) return nullptr;
-    std::scoped_lock lock(targets_lock);
-    return DisplayLocked(base);
+const Renderer::Impl::Target* Renderer::Impl::RedirectedRead(u64 base) const {
+    if (!sr_possible || !std::atomic_ref(const_cast<u64&>(redirect_gen)).load(std::memory_order_relaxed)) return nullptr;
+    const RedirectCache& c = Redirects();
+    for (u32 i = 0; i < c.n_read; ++i)
+        if (c.read[i].first == base) return c.read[i].second;
+    return nullptr;
 }
 
 Renderer::Impl::Target* Renderer::Impl::DisplayTarget(const Target& scene) {
@@ -2445,11 +2468,13 @@ Renderer::Impl::Target* Renderer::Impl::DisplayTarget(const Target& scene) {
             if (old.stencil_copy.img) graves.own.push_back(old.stencil_copy);
             if (old.storage_copy.img) graves.own.push_back(old.storage_copy);
             display_targets.erase(it);
+            std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);  // memoized views of the old one (by address)
         }
         Target* made = &display_targets.emplace(scene.base, std::move(t)).first->second;
+        display_seeds.push_back({made->t.img, scene.t.img, made->w, made->h, scene.w, scene.h});
         if (auto a = disp_active.find(scene.base); a != disp_active.end()) a->second = made;
         flip_bases.insert(scene.base);
-        std::atomic_ref(redirect_gen).fetch_add(1, std::memory_order_release);
+        RedirectChanged();
         return made;
     }
 }
@@ -2458,18 +2483,17 @@ void Renderer::Impl::BeginDisplayRedirect(const Target& scene) {
     if (!SrActive(scene.w, scene.h)) return;
     Target* d = DisplayTarget(scene);
     if (!d) return;
-    {
-        std::scoped_lock lock(targets_lock);
-        disp_active[scene.base] = d;
-        flip_bases.insert(scene.base);
-    }
     std::atomic_ref(d->rendered).store(frame, std::memory_order_relaxed);
-    std::atomic_ref(redirect_gen).fetch_add(1, std::memory_order_release);  // the memos' target elements change with it
+    std::scoped_lock lock(targets_lock);
+    disp_active[scene.base] = d;
+    flip_bases.insert(scene.base);
+    RedirectChanged();
 }
 
-void Renderer::Impl::ClearDisplayRedirect() {
+void Renderer::Impl::ClearDisplayRedirect() {  // after BeginDlaaFrame reset walk_resolved: the menu answers change too
     std::scoped_lock lock(targets_lock);
     disp_active.clear();
+    RedirectChanged();
 }
 
 void Renderer::Impl::DestroyDisplayTargets() {
@@ -2485,57 +2509,25 @@ void Renderer::Impl::DestroyDisplayTargets() {
     display_targets.clear(), disp_active.clear(), flip_bases.clear();
 }
 
-// A DMA_DATA packet (the luminance copy) at its walk position, on the walking thread with the serial command
-// buffer current: when its source is a redirected flip base, the guest image takes the display target downscaled
-// (linear) and its range is written back, so the CPU memmove (gpu_thread Execute, after this Submit) reads the
-// guest-sized copy at retire like any linear target. Before the evaluation nothing is redirected, so copies then
-// keep the render-size image. Off-base sources and DMA into a redirected base keep guest memory unchanged.
-void Renderer::Impl::SrDmaBlit(const u32* p) {
-    const u32 dst_sel = p[0] >> 20 & 3, src_sel = p[0] >> 29 & 3;
-    if ((src_sel != 0 && src_sel != 3) || (dst_sel != 0 && dst_sel != 3) || (p[5] >> 26 & 3) || !(p[5] & 0x1fffff)) return;
-    const u64 src = u64(p[1]) | u64(p[2] & 0xFFFF) << 32, dst = u64(p[3]) | u64(p[4]) << 32;
-    const Target* disp = Redirected(src);
-    if (!disp) return;
-    if (Redirected(dst)) return Note("SR DMA into a redirected flip buffer: the display target is not written");
-    VkImage guest_img = VK_NULL_HANDLE;
-    u32 gw = 0, gh = 0, gpitch = 0, gheight = 0;
-    VkFormat gfmt = VK_FORMAT_UNDEFINED;
-    {
-        std::scoped_lock lock(targets_lock);
-        TargetsAt(src, [&](const Target& t) {
-            if (!t.depth && t.samples == 1 && (!guest_img || (u64)t.w * t.h > (u64)gw * gh))
-                guest_img = t.t.img, gw = t.w, gh = t.h, gpitch = t.pitch, gheight = t.height, gfmt = t.fmt;
-        });
-    }
-    if (!guest_img || TexelBytes(gfmt) != TexelBytes(disp->fmt)) return Note("SR DMA source: no matching guest target, the copy goes stale");
-    EndRendering();
-    const VkImageBlit blit{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)disp->w, (int)disp->h, 1}},
-                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int)gw, (int)gh, 1}}};
-    vkCmdBlitImage(cmd, disp->t.img, VK_IMAGE_LAYOUT_GENERAL, guest_img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
-    Add(hz.w, guest_img);
-    Barrier(cmd);
-    const u64 seq = std::atomic_ref(write_seq).fetch_add(1) + 1;
-    PushWrite({src, src + (u64)gpitch * gheight * TexelBytes(gfmt), seq, nullptr});
-    if (temp_copylog) std::fprintf(stderr, "COPY SR-DMA %llx %ux%u -> guest %ux%u\n", (unsigned long long)src, disp->w, disp->h, gw, gh);
-}
-
 bool Renderer::FindTarget(std::uint64_t base, Surface& out) {
     std::scoped_lock lock(d->targets_lock);
     const Impl::Target* shown = nullptr;
-    // The display target stands for the flip buffer once a submission wrote it (this one, or the last the presenter lags).
-    if (const Impl::Target* disp = d->DisplayLocked(base)) {
-        const u32 rendered = std::atomic_ref(disp->rendered).load(std::memory_order_relaxed);
-        const u32 now = std::atomic_ref(d->frame).load(std::memory_order_relaxed);
-        if (rendered != ~0u && now - rendered <= 1) out = {disp->t.img, disp->fmt, disp->w, disp->h}, shown = disp;
-    }
-    if (!shown)
-        d->TargetsAt(base, [&](const Impl::Target& t) {
-            if (!t.depth && t.samples == 1 && t.w * t.h > out.w * out.h) out = {t.t.img, t.fmt, t.w, t.h}, shown = &t;
-        });
+    d->TargetsAt(base, [&](const Impl::Target& t) {
+        if (!t.depth && t.samples == 1 && t.w * t.h > out.w * out.h) out = {t.t.img, t.fmt, t.w, t.h}, shown = &t;
+    });
+    // SR: the display target stands for the flip buffer unless the guest image was drawn later (a submission that
+    // did not redirect it: an evaluation skipped, DLSS turned off). Every redirected draw stamps both.
+    if (d->sr_possible)
+        if (const auto it = d->display_targets.find(base); it != d->display_targets.end()) {
+            const Impl::Target& disp = it->second;
+            const u32 dr = std::atomic_ref(disp.rendered).load(std::memory_order_relaxed);
+            const u32 gr = shown ? std::atomic_ref(shown->rendered).load(std::memory_order_relaxed) : ~0u;
+            if (dr != ~0u && (gr == ~0u || int(gr - dr) <= 0)) out = {disp.t.img, disp.fmt, disp.w, disp.h}, shown = &disp;
+        }
     // On display: used, so EvictTextures keeps it while the game flips it without drawing it.
     if (shown) {
         std::atomic_ref(shown->used).store(std::atomic_ref(d->frame).load(std::memory_order_relaxed), std::memory_order_relaxed);
-        d->flip_bases.insert(base);
+        if (d->sr_possible && d->flip_bases.insert(base).second) d->RedirectChanged();
     }
     return out.image != VK_NULL_HANDLE;
 }
@@ -2839,15 +2831,7 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
             return tex_keep = false, StencilTexture(*it->second.first, t, binding);
     const u64 hash = ::Gpu::PieceHash::TextureKey(t, 32), key = hash + binding * 0x9E3779B97F4A7C15ull;
     auto& memo = Memos().tex;
-    if (const MemoTex* m = stats.trace ? nullptr : memo.Find(key)) {
-        // A redirected base changed its standing target since the memo: resolve it again below.
-        bool stale = false;
-        if (m->target) {
-            const Target* eff = Redirected(m->target->base);
-            stale = m->target->display ? eff != m->target : eff && eff != m->target;
-        }
-        if (!stale) return tex_used = *m, Reuse(*m, t, storage);
-    }
+    if (const MemoTex* m = stats.trace ? nullptr : memo.Find(key); m && !SrStale(*m)) return tex_used = *m, Reuse(*m, t, storage);
     std::scoped_lock res(res_lock);
     if (stats.trace && !stats.trace_lines.empty())
         stats.trace_lines.back() += std::format(" | T {:x} {}x{} fmt {}/{} tile {} type {} kind {}{}", base, (t[2] & 0x3FFF) + 1, (t[2] >> 14 & 0x3FFF) + 1,
@@ -2878,7 +2862,9 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
         if (rt) {
             if (std::atomic_ref(rt->used).load(std::memory_order_relaxed) != frame) std::atomic_ref(rt->used).store(frame, std::memory_order_relaxed);
             // Redirected since the evaluation (or a menu submission): the display target is the texture, at full size.
-            const Target* eff = !rt->depth && rt->samples == 1 && kind < 4 ? Redirected(rt->base) : nullptr;
+            // A dispatch addresses texels by integer coordinates: it keeps the guest-size image, synced around it.
+            const Target* eff = sr_possible && !rt->depth && rt->samples == 1 && kind < 4 ? RedirectedRead(rt->base) : nullptr;
+            if (eff && dispatching) sr_cs.push_back({rt, storage}), eff = nullptr;
             Target& use_rt = eff ? *const_cast<Target*>(eff) : *rt;
             u64 sub = 0;
             const u32 e = TargetTexture(use_rt, t, kind, binding, sub);
@@ -2944,7 +2930,7 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
 // (shadow/depth passes sample only for cuts; the shadow maps lit draws sample are render targets, excluded by the
 // caller per sampler in shader_runtime.cpp).
 float Renderer::Impl::SrBiasNow() {
-    if (!dlaa.on || !dlaa.out_w || !dlaa.out_h || stats.trace || stats.replay) return 0;
+    if (!sr_possible || !dlaa.on || stats.trace || stats.replay) return 0;
     if (sr_stamp == draw_seq && sr_suppress) return 0;
     const auto bias_for = [&](u32 w, u32 h) {
         return w && h && (w != dlaa.out_w || h != dlaa.out_h) ? std::log2(float(w) / float(dlaa.out_w)) : 0.0f;
@@ -3497,9 +3483,9 @@ bool Renderer::Impl::TryLinearCopyDispatch(const u32* b, const CpuRead& cpu) {
     if (src_hi <= src_lo || src_hi > mirror_size || dst_hi <= dst_lo || dst_hi > mirror_size) return false;
     if (src_lo < dst_hi && dst_lo < src_hi) return false;
     // SR: a redirected side lives in the display target, never in the mirror fast paths below; the generic dispatch
-    // samples it through Texture (agent A) and writes the guest-sized destination. Before the evaluation nothing
-    // is redirected, so the refraction copy keeps the render-size image.
-    if (Redirected(src.base) || Redirected(dst.base)) return false;
+    // binds the guest-size image synced with the display target around it (Texture's sr_cs). Before the evaluation
+    // nothing is redirected, so the refraction copy keeps the render-size image.
+    if (RedirectedRead(src.base) || RedirectedRead(dst.base)) return false;
 #ifndef GOW3_OFFLINE
     if (Gow3::GpuThread::VideoFrameVersion(src.base) || Gow3::GpuThread::VideoFrameVersion(dst.base)) return false;
 #endif

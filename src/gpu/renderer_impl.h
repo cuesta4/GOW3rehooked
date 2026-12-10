@@ -558,19 +558,49 @@ struct Renderer::Impl {
     void WriteBackTarget(const Target& t, u32 pitch, VkRect2D area);
     // DLSS Super Resolution display redirection (textures.cpp): host images at the output size standing for a guest
     // flip buffer, by its base and never in `targets` (the guest target stays the DLSS input until the evaluation).
-    // `disp_active`: redirected since this submission's evaluation; `flip_bases`: bases FindTarget presented (or an
-    // evaluation redirected): in a submission with no scene resolve they redirect from the first draw (menus).
+    // `disp_active`: redirected since this submission's evaluation (the walk's own recording only: parallel blocks are
+    // before the resolve); `flip_bases`: bases FindTarget presented (or an evaluation redirected): until the walk passes
+    // a scene resolve they redirect from the first draw (menus). Every change bumps `redirect_gen` under targets_lock.
     std::map<u64, Target> display_targets;                  // targets_lock
     std::unordered_map<u64, const Target*> disp_active;     // targets_lock
     std::unordered_set<u64> flip_bases;                     // targets_lock
-    u64 redirect_gen = 0;                                   // atomic_ref: memo generations (Memos)
+    u64 redirect_gen = 0;                                   // atomic_ref: Redirected's per-thread answers (0: no display target yet)
+    bool sr_possible = false;                               // SetNgxOutput: DLSS SR configured (off: none of this runs)
+    // Redirected's answers for this thread, rebuilt under targets_lock when redirect_gen or the thread's role changes:
+    // the bases drawn redirected (`on`), the presented flip buffers a draw makes a display target for (`make`), and the
+    // bases read redirected (`read`: every display target but the scene resolved and not yet evaluated -- the DLSS
+    // input --, as the flip buffer the guest reads holds its last output).
+    struct RedirectCache {  // no initializers: a thread_local is zeroed (and an in-class static needs none)
+        const void* owner;
+        u64 gen;
+        bool worker;
+        u32 n_on, n_make, n_read;
+        std::pair<u64, const Target*> on[8], read[8];
+        u64 make[8];
+    };
+    static inline thread_local RedirectCache redirect_cache;
+    void RedirectChanged() { if (sr_possible) std::atomic_ref(redirect_gen).fetch_add(1, std::memory_order_release); }
     Target* DisplayTarget(const Target& scene);             // the display target for `scene.base`, made or remade at the output size
     void BeginDisplayRedirect(const Target& scene);         // from the evaluation to the submission's end
-    const Target* Redirected(u64 base) const;               // the display target standing for `base` now, or null
-    const Target* DisplayLocked(u64 base) const;            // Redirected with targets_lock held
+    // The display target standing for `base` on this thread now, or null: drawn (attachments, write-backs; `make`: a
+    // flip buffer a draw redirects by making its display target, menus) or read (textures, copies). Lock-free but
+    // for a rebuild after a change.
+    const RedirectCache& Redirects() const;
+    const Target* Redirected(u64 base, bool* make = nullptr) const;
+    const Target* RedirectedRead(u64 base) const;
     bool SrActive(u32 w, u32 h) const { return dlaa.on && dlaa.SrActive(w, h); }
     void ClearDisplayRedirect();                            // a submission's start
     void DestroyDisplayTargets();
+    // Compute slots on a redirected base bind the guest-size image (integer texel coordinates), synced with the display
+    // target around the dispatch (scaled in, and back when stored): the guest target and whether the slot stores.
+    static inline thread_local std::vector<std::pair<const Target*, bool>> sr_cs;
+    // Display targets made this submission: the prologue seeds each from its guest image after clearing it (menus that
+    // draw over the flip buffer's last contents).
+    struct DisplaySeed {
+        VkImage disp, guest;
+        u32 dw, dh, gw, gh;
+    };
+    std::vector<DisplaySeed> display_seeds;                 // res_lock
 
     // Guest textures by T#: image filled from the mirror (detiled by tiling.comp when tiled) at the start of the frame.
     struct Layout {
@@ -805,7 +835,6 @@ struct Renderer::Impl {
     u32 Texture(const u32* t, const Gcn::SlotSpec& spec, bool storage, bool stencil_resolve);
     u32 Sampler(const u32* s, float lod_bias);
     float SrBiasNow();  // SR mipLodBias for the draw/dispatch on this thread (0: none); see textures.cpp
-    void SrDmaBlit(const u32* p);  // a DMA_DATA packet at its walk position: a redirected source blits display -> guest image
     bool Describe(GuestTex& g, const u32* t);
     void Resync(GuestTex& g);
     void Check(GuestTex& g);
@@ -858,7 +887,7 @@ struct Renderer::Impl {
     };
     struct Memo {
         const Impl* owner = nullptr;
-        u64 epoch = ~0ull, redirect_gen = ~0ull;
+        u64 epoch = ~0ull;
         Flat<MemoTarget> targets;
         Flat<MemoAttach> target_attach;
         Flat<u32> samplers;
@@ -873,13 +902,15 @@ struct Renderer::Impl {
     Memo& Memos() {
         if (memo.owner != this) memo = {}, memo.owner = this;
         const u64 e = std::atomic_ref(epoch).load(std::memory_order_acquire);
-        const u64 rg = std::atomic_ref(redirect_gen).load(std::memory_order_acquire);
-        if (memo.epoch != e || memo.redirect_gen != rg) {
-            memo.tex.clear(), memo.targets.clear(), memo.target_attach.clear();
-            if (memo.redirect_gen != rg) memo.progs.clear();  // slot elements of a redirected base changed with it
-            memo.epoch = e, memo.redirect_gen = rg;
-        }
+        if (memo.epoch != e) memo.tex.clear(), memo.targets.clear(), memo.target_attach.clear(), memo.epoch = e;
         return memo;
+    }
+    // SR: a memoized texture slot whose base changed the target standing for it (Texture's memo, Shader's Recent).
+    bool SrStale(const MemoTex& m) const {
+        if (!sr_possible || !m.target) return false;
+        const Target* eff = RedirectedRead(m.target->base);
+        if (dispatching) return m.target->display || eff;  // compute resolves each time: Texture queues its sync (sr_cs)
+        return m.target->display ? eff != m.target : eff && eff != m.target;
     }
     static inline thread_local bool table_ps = false;  // the table being built is a pixel shader's
     // Set by Texture when the T# is the top-left part of the image it binds: w | h << 16 | image w << 32 | image h << 48.
@@ -1441,16 +1472,8 @@ struct Renderer::Impl {
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
-        VkPipelineLayout bias_layout = VK_NULL_HANDLE;  // dlaa/bias.comp's, over the same set layout (no push constants)
-        VkPipeline bias = VK_NULL_HANDLE;            // dlaa/bias.comp: transparency bias mask (SR only)
         VkSampler point = VK_NULL_HANDLE;
         Tex mv, output;                              // RG16F motion, RGBA8 UNORM DLAA output (both of the scene's size)
-        Tex opaque, mask;                            // SR transparency mask inputs: the resolved scene before transparents,
-                                                     // and the R8 mask computed from it at the evaluation (both render size)
-        VkImageView opaque_view = VK_NULL_HANDLE;    // UNORM view of `opaque` (its image follows the scene's format)
-        u32 opaque_size = 0;                         // width | height << 16 of opaque/mask
-        VkFormat opaque_fmt = VK_FORMAT_UNDEFINED;   // the scene format `opaque` was made in (flip buffers alternate it)
-        VkImage display_img = VK_NULL_HANDLE;        // the display image last handed to NGX in SR (brought to GENERAL once)
         Target objects{};                           // private second attachment of the game's VelocityPass
         u64 velocity_base = 0;                      // guest velocity target initialized in this submission (until the resolve)
         struct Pending {                            // the scene resolve awaiting its evaluation (scene null: none)
@@ -1459,6 +1482,7 @@ struct Renderer::Impl {
             bool gl_clip = false;
         } pending;
         bool walk_resolved = false;                 // the walk passed the scene resolve: later draws record serially
+        u64 resolved_base = 0;                      // the flip buffer this submission resolved the scene into (0: none yet)
         VkImageView depth_view = VK_NULL_HANDLE;     // sampled view of the resolved depth target (by base and image)
         u64 depth_view_base = 0;
         VkImage depth_view_img = VK_NULL_HANDLE;

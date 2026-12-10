@@ -341,9 +341,9 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
         if (n + k <= kInputs) std::memcpy(inputs + n, w, k * 4);
         n += k;
     };
-    const float sr_bias = SrBiasNow();  // SR scene bias: in the inputs, so Recent reuses only same-bias sampler elements
+    const float sr_bias = sr_possible ? SrBiasNow() : 0.0f;  // SR scene bias: in the inputs, so Recent reuses only same-bias sampler elements
     const u32 head[8]{u32(p.pkey), u32(p.pkey >> 32), rsrc1, u32(rect), u32(ep), u32(ep >> 32), blend, std::bit_cast<u32>(sr_bias)};
-    put(head, 8);
+    put(head, sr_possible ? 8 : 7);
     if (stage == Gcn::Stage::Pixel) {  // input enables, COL_FORMAT, the 8 CB_COLOR*_INFO (15 registers apart), input controls
         const u32 ps[11]{ctx[0x1B3], ctx[0x1B4], ctx[0x1C5], ctx[0x31C], ctx[0x32B], ctx[0x33A], ctx[0x349], ctx[0x358], ctx[0x367], ctx[0x376], ctx[0x385]};
         put(ps, 11), put(&ctx[0x191], 32);
@@ -360,7 +360,9 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
     }
     if (!p.stencil_resolve && !stats.trace && n <= kInputs)
         for (u32 i = 0; i < 4; ++i)
-            if (const Recent& r = p.use->recent[p.use->order[i]]; r.in.size() == n && !std::memcmp(r.in.data(), inputs, n * 4)) {
+            if (const Recent& r = p.use->recent[p.use->order[i]];
+                r.in.size() == n && !std::memcmp(r.in.data(), inputs, n * 4) &&
+                (!sr_possible || std::none_of(r.slots.begin(), r.slots.end(), [&](const MemoTex& m) { return SrStale(m); }))) {
                 if (RenderProbe::current) ++RenderProbe::current->recent_hits;
                 std::rotate(p.use->order, p.use->order + i, p.use->order + i + 1);
                 for (size_t k = 0; k < p.slots->size(); ++k)
@@ -374,13 +376,14 @@ ShaderRef Renderer::Impl::Shader(Gcn::Stage stage, u64 prog, const u32* user, co
     bool subs = false, keep = !stats.trace && n <= kInputs;
     slot_used.assign(p.slots->size(), {});
     slot_elems.assign(p.slots->size(), 0);
-    // Texture/storage slots first (pass 0), samplers after (pass 1): a sampler then knows whether the textures it
-    // samples are render targets, which the SR scene bias must not touch (shadow/depth/post inputs).
-    for (int pass = 0; pass < 2; ++pass)
+    // With an SR scene bias, texture/storage slots first (pass 0) and samplers after (pass 1): a sampler then knows
+    // whether the textures it samples are render targets, which the bias must not touch (shadow/depth/post inputs).
+    const int passes = sr_bias ? 2 : 1;
+    for (int pass = 0; pass < passes; ++pass)
         for (size_t k = 0; k < p.slots->size(); ++k) {
             const auto& slot = (*p.slots)[k];
             const bool smp = slot.kind == Gcn::SlotKind::Sampler;
-            if ((pass == 1) != smp) continue;
+            if (passes == 2 && (pass == 1) != smp) continue;
             tex_sub = 0;
             u32 e = 0;
             if (p.desc[k] && !smp) {
