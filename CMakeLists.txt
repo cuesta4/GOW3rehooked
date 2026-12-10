@@ -152,6 +152,11 @@ add_custom_command(OUTPUT ${dlaa_spv}
     COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num ${SRC}/gpu/dlaa/motion.comp -o ${dlaa_spv}
     DEPENDS ${SRC}/gpu/dlaa/motion.comp VERBATIM)
 target_sources(gow3 PRIVATE ${dlaa_spv})
+set(dlaa_bias_spv ${CMAKE_CURRENT_BINARY_DIR}/dlaa_bias_spv.inc)  # DLSS SR: transparency bias mask (gpu/dlaa/bias.comp)
+add_custom_command(OUTPUT ${dlaa_bias_spv}
+    COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num ${SRC}/gpu/dlaa/bias.comp -o ${dlaa_bias_spv}
+    DEPENDS ${SRC}/gpu/dlaa/bias.comp VERBATIM)
+target_sources(gow3 PRIVATE ${dlaa_bias_spv})
 foreach(lut area_tex search_tex)
     set(lut_file ${SRC}/gpu/smaa/${lut}.bin)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${lut_file})
