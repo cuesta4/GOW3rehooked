@@ -90,7 +90,8 @@ public:
     GameController();
     virtual ~GameController() = default;
     void ConnectController(SDL_Gamepad* pad);
-    void DisconnectController();
+    // keyboard: the slot stays connected for the keyboard and mouse.
+    void DisconnectController(bool keyboard);
 
     State ReadState();
     int ReadStates(State* states, int states_num);

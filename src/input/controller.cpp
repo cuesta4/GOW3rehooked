@@ -212,7 +212,7 @@ void GameController::ConnectController(SDL_Gamepad* pad) {
     PushStateLocked();
 }
 
-void GameController::DisconnectController() {
+void GameController::DisconnectController(bool keyboard) {
     std::lock_guard lock{m_state_mutex};
     m_states_queue.Clear();
     m_sdl_gamepad = nullptr;
@@ -226,7 +226,7 @@ void GameController::DisconnectController() {
     accel_buf[1] = 9.81f;
     m_next_touch_id = 1;
     m_touch_down_timestamp = 0;
-    m_state.connected = false;
+    m_state.connected = keyboard;
     m_last_orientation_update = 0;
     PushStateLocked();
 }
@@ -346,8 +346,9 @@ void GameControllers::TryOpenSDLControllers() {
             }
             if (!still_connected) {
                 SDL_CloseGamepad(pad);
-                controllers[i]->DisconnectController();
-                controllers[i]->user_id = -1;
+                // Slot 0 also takes the keyboard and mouse, so it stays connected without its gamepad.
+                controllers[i]->DisconnectController(i == 0);
+                if (i) controllers[i]->user_id = -1;
                 slot_taken[i] = false;
             }
         }
