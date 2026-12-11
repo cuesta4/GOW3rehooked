@@ -1507,6 +1507,7 @@ struct Renderer::Impl {
         u64 feat_w = 0, feat_h = 0;                  // the feature's render size (recreated when it changes)
         u64 feat_out_w = 0, feat_out_h = 0;          // the feature's output size
         int feat_quality = 0;                        // the feature's PerfQualityValue
+        int feat_preset = 0;                         // the feature's render preset hint (Extras::Preset, live)
         bool feature = false;
         u32 eval_fails = 0;
         Gow3::DlaaCapture::Snapshot camera;

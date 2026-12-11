@@ -35,6 +35,7 @@ constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless",
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
 constexpr std::array<std::string_view, 7> AntiAliasingModes{"none", "cmaa2", "faaa", "smaa", "smaa_faaa", "dlaa", "dlss"};
 constexpr std::array<std::string_view, 4> DlssQualityModes{"quality", "balanced", "performance", "ultra_performance"};
+constexpr std::array<std::string_view, 6> DlssPresets{"default", "e", "j", "k", "l", "m"};
 constexpr std::array<std::string_view, 2> ScalingFilters{"bilinear", "fsr1"};
 constexpr std::array<std::string_view, 2> ShaderModes{"sync", "async"};
 constexpr std::array<std::string_view, 2> ShaderMechanisms{"jit", "aot"};
@@ -126,6 +127,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Choice(value, config.anti_aliasing, AntiAliasingModes);
         } else if (key == "dlss_quality") {
             valid = Choice(value, config.dlss_quality, DlssQualityModes);
+        } else if (key == "dlss_preset") {
+            valid = Choice(value, config.dlss_preset, DlssPresets);
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
@@ -234,6 +237,7 @@ auto ExtrasValues(const Config& config) {
         {"keep_mouse_cursor_hidden", flag(config.keep_mouse_cursor_hidden)},
         {"vibration", std::to_string(config.vibration)},
         {"mute_in_background", flag(config.mute_in_background)},
+        {"dlss_preset", std::string(DlssPresets[size_t(config.dlss_preset)])},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
         {"bloom", flag(config.bloom)},
@@ -259,7 +263,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         unsigned(config.dlss_quality) >= DlssQualityModes.size() ||
         unsigned(config.shader_recompilation) >= ShaderModes.size() ||
         unsigned(config.shader_mechanism) >= ShaderMechanisms.size() ||
-        unsigned(config.controller_prompts) >= PromptStyles.size() ||
+        unsigned(config.controller_prompts) >= PromptStyles.size() || unsigned(config.dlss_preset) >= DlssPresets.size() ||
         config.vibration > 100)
         throw std::runtime_error("Invalid menu configuration");
     const auto flag = [](bool value) { return value ? "true" : "false"; };
@@ -283,7 +287,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
 }
 
 void SaveExtrasConfig(const std::filesystem::path& path, const Config& config) {
-    if (config.vibration > 100 || unsigned(config.controller_prompts) >= PromptStyles.size())
+    if (config.vibration > 100 || unsigned(config.controller_prompts) >= PromptStyles.size() || unsigned(config.dlss_preset) >= DlssPresets.size())
         throw std::runtime_error("Invalid extras configuration");
     const auto values = ExtrasValues(config);
     WriteConfigValues(path, values);

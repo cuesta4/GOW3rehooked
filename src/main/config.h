@@ -13,6 +13,9 @@ enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
 enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa, Dlaa, Dlss };  // SMAA and DLAA/DLSS run in the renderer. CMAA2 and FAAA run in the presenter.
 enum class DlssQuality { Quality, Balanced, Performance, UltraPerformance };
+enum class DlssPreset { Default, E, J, K, L, M };  // NGX render presets; Default lets the driver pick per mode
+// NVSDK_NGX_DLSS_Hint_Render_Preset values for DlssPreset.
+inline constexpr int NgxPresets[]{0, 5, 10, 11, 12, 13};
 enum class ScalingFilter { Bilinear, Fsr1 };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
@@ -108,6 +111,7 @@ struct Config {
     unsigned hdr_peak = 1000;                // nits
     AntiAliasing anti_aliasing = AntiAliasing::None;
     DlssQuality dlss_quality = DlssQuality::Quality;
+    DlssPreset dlss_preset = DlssPreset::M;  // live (Extras): Preset K shows a grid in dark areas
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;

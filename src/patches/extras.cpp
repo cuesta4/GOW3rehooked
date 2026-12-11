@@ -27,6 +27,7 @@ constexpr size_t kStubSlotBytes = 128;
 constexpr size_t kSignatureMax = 64;
 
 std::atomic<u32> g_vibration{100};
+std::atomic<DlssPreset> g_preset{Config{}.dlss_preset};
 alignas(64) std::atomic<u8> g_flags[kToggleCount]{};
 std::atomic<bool> g_available[kToggleCount]{};
 
@@ -398,6 +399,7 @@ constexpr ToggleBinding kBindings[]{
 
 void LoadFromConfig(const Config& config) {
     SetVibration(config.vibration);
+    SetPreset(config.dlss_preset);
     Libraries::AudioOut::SetMuteInBackground(config.mute_in_background);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
     ImGui::Core::SetKeepMouseCursorHidden(config.keep_mouse_cursor_hidden);
@@ -408,6 +410,7 @@ void LoadFromConfig(const Config& config) {
 
 void WriteToConfig(Config& config) {
     config.vibration = Vibration();
+    config.dlss_preset = Preset();
     config.mute_in_background = Libraries::AudioOut::MuteInBackground();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
     config.keep_mouse_cursor_hidden = ImGui::Core::KeepMouseCursorHidden();
@@ -422,6 +425,14 @@ u32 Vibration() {
 
 void SetVibration(u32 percent) {
     g_vibration.store(std::min(percent, 100u), std::memory_order_relaxed);
+}
+
+DlssPreset Preset() {
+    return g_preset.load(std::memory_order_relaxed);
+}
+
+void SetPreset(DlssPreset preset) {
+    g_preset.store(preset, std::memory_order_relaxed);
 }
 
 bool Enabled(Toggle toggle) {

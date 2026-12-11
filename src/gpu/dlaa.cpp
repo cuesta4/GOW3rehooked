@@ -23,6 +23,7 @@
 #include "gpu/renderer_impl.h"
 #include "gpu/dlaa_state.h"
 #include "main/host.h"
+#include "patches/extras.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -637,7 +638,9 @@ void Renderer::Impl::DlaaEvaluate() {
         }
     }
     bool created = false;
-    if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h || dlaa.feat_out_w != out_w || dlaa.feat_out_h != out_h || dlaa.feat_quality != perf) {
+    const int preset_value = Gow3::NgxPresets[size_t(Gow3::Extras::Preset())];  // a menu change recreates the feature
+    if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h || dlaa.feat_out_w != out_w || dlaa.feat_out_h != out_h || dlaa.feat_quality != perf ||
+                dlaa.feat_preset != preset_value) {
         if (ngx->feature) {
             { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
             ngx->release_feature(ngx->feature);
@@ -692,7 +695,7 @@ void Renderer::Impl::DlaaEvaluate() {
         NgxSetI(ngx->params, "DLSS.Enable.Output.Subrects", 0);
         for (const char* name : {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
                                  "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"})
-            NgxSetUI(ngx->params, name, 0);  // 0: the DLSS library's default model
+            NgxSetUI(ngx->params, name, preset_value);
         const NgxResult r = ngx->create_feature(dev, cmd, kFeatureSuperSampling, ngx->params, &ngx->feature);
         if (NgxFailed(r) || !ngx->feature) {
             ngx->feature = nullptr;
@@ -701,11 +704,14 @@ void Renderer::Impl::DlaaEvaluate() {
             Barrier(cmd, true);
             return;
         }
-        dlaa.feature = true, dlaa.feat_w = scene.w, dlaa.feat_h = scene.h, dlaa.feat_out_w = out_w, dlaa.feat_out_h = out_h, dlaa.feat_quality = perf, created = true;
+        dlaa.feature = true, dlaa.feat_w = scene.w, dlaa.feat_h = scene.h, dlaa.feat_out_w = out_w, dlaa.feat_out_h = out_h, dlaa.feat_quality = perf,
+        dlaa.feat_preset = preset_value, created = true;
+        const std::string preset_name = preset_value ? std::string(1, char('A' + preset_value - 1)) : "default";  // NGX numbers presets from A = 1
         if (sr)
-            Gow3::Log(std::format("DLSS: NGX Super Resolution feature created: render {}x{}, output {}x{}, quality {} (LDR)", scene.w, scene.h, out_w, out_h, PerfQualityName(perf)));
+            Gow3::Log(std::format("DLSS: NGX Super Resolution feature created: render {}x{}, output {}x{}, quality {}, preset {} (LDR)", scene.w, scene.h, out_w, out_h,
+                                  PerfQualityName(perf), preset_name));
         else
-            Gow3::Log(std::format("DLAA: NGX DLAA feature created at {}x{} (native resolution, quality DLAA, LDR)", scene.w, scene.h));
+            Gow3::Log(std::format("DLAA: NGX DLAA feature created at {}x{} (native resolution, quality DLAA, preset {}, LDR)", scene.w, scene.h, preset_name));
     }
     // Motion vectors from the depth reprojection.
     {
