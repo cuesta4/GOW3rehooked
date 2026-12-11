@@ -25,7 +25,9 @@ void ReleaseGamepadInputCapture();
 bool IsGamepadInputCaptured();
 Gow3::PromptStyle ControllerPrompts();
 void SetControllerPrompts(Gow3::PromptStyle style);
-Gow3::PromptStyle EffectivePromptStyle();
+enum class ControllerImage { DualShock, DualSense, XboxOne, XboxSeries, SwitchPro, Keyboard, Count };
+struct Prompts { Gow3::PromptStyle style; ControllerImage image; };
+Prompts EffectivePrompts();
 bool GamepadPrompts();
 bool PlayStationPrompts();  // gamepad glyph style, including the gamepad bindings column
 std::span<const unsigned char> CinzelBoldFont();  // the TTF bytes of the UI's Cinzel Bold

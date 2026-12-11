@@ -11,7 +11,9 @@
 // R_UI.PROMPTS.WAD from the game's own R_UI.WAD and R_LANG_EN.WAD.
 namespace Gow3::PromptModels {
 // The G3_PROMPTS record's version: raise it whenever the generated meshes or textures change, so older files are made again.
-inline constexpr std::uint32_t kFormat = 8;
+inline constexpr std::uint32_t kFormat = 9;
+inline constexpr char kDpadTexture[] = "TXBF2035D0.1F5248F7.dds";
+inline constexpr std::uint32_t kDpadSize = 128;  // four 64x64 menu keys
 inline constexpr std::uint32_t kUiWadLimit = 40 * 1024 * 1024;
 inline constexpr std::uint32_t kVariantCount = 51;  // 19 3D world prompts + 32 2D menu/tutorial/PUM prompt variants
 inline constexpr std::uint32_t kTextureMenu = 1;    // BC3/DXT5 unlit menu key texture (vs BC1 3D world atlas)
@@ -24,6 +26,7 @@ struct AtlasPatch {
 
 // Writes `output` from the local WADs. Logs unavailable or incompatible prompt assets.
 bool BuildWad(const std::filesystem::path& ui_wad, const std::filesystem::path& output);
+std::uint32_t ExpectedBlockBytes(std::uint32_t w, std::uint32_t h, std::uint32_t mips, bool bc3);
 void EncodeBc1Block(const std::uint8_t (&texels)[16][3], std::uint8_t* out);
 void EncodeBc3Block(const std::uint8_t (&texels)[16][4], std::uint8_t* out);
 std::vector<std::uint8_t> PatchBc1Atlas(std::span<const std::uint8_t> base, std::uint32_t w, std::uint32_t h, std::uint32_t mips,

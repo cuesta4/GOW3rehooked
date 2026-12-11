@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
 #include <vector>
 
@@ -57,6 +58,30 @@ inline Image Resize(const Image& src, int w, int h, double (*filter)(double), do
                 out.at(x, y, k) = float(v);
             }
     return out;
+}
+
+// Filter RGBA with premultiplied alpha, then restore straight alpha for the texture.
+inline std::vector<std::uint8_t> ResizeRgba(const std::uint8_t* pixels, int width, int height, int w, int h, int stride = 0) {
+    Image source(width, height, 4);
+    if (!stride) stride = width * 4;
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            const auto* p = pixels + size_t(y) * stride + x * 4;
+            const float alpha = p[3] / 255.0f;
+            for (int channel = 0; channel < 3; ++channel) source.at(x, y, channel) = p[channel] * alpha;
+            source.at(x, y, 3) = p[3];
+        }
+    const auto resized = Resize(source, w, h, Lanczos, 3);
+    std::vector<std::uint8_t> rgba(resized.px.size());
+    const auto byte = [](float value) { return std::uint8_t(std::nearbyint(std::clamp(value, 0.0f, 255.0f))); };
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        const float alpha = resized.px[i + 3];
+        rgba[i + 3] = byte(alpha);
+        if (rgba[i + 3] == 0) continue;
+        for (int channel = 0; channel < 3; ++channel)
+            rgba[i + channel] = byte(resized.px[i + channel] * (255.0f / alpha));
+    }
+    return rgba;
 }
 
 }

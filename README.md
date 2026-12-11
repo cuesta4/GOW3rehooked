@@ -211,6 +211,18 @@ In **Options → Controls → Remap Controls**, **Controller Prompts** defaults 
 
 Rehooked builds the new prompts from your game files on first launch.
 
+**Controller Display** also follows Controller Prompts. To change the center illustration, put any of these transparent PNGs in `_rehooked_/textures/controllers/` before launching the game. Rehooked fits the visible artwork into the original frame and switches images as you play.
+
+| File | Used for |
+| --- | --- |
+| `keyboard.png` | Keyboard and mouse |
+| `dualsense.png` | DualSense, or forced PlayStation with no PlayStation controller detected |
+| `xbox_one.png` | Xbox One and other Xbox-style controllers |
+| `xbox_series.png` | Xbox Series when the driver exposes its model |
+| `switch_pro.png` | Switch Pro in Auto mode. Button prompts still use the Xbox layout. |
+
+DualShock controllers keep the original illustration. Either Xbox image can cover both models. If no matching image loads, the original stays in place. Restart the game after changing the files.
+
 #### Tools
 
 | Option | What it does |

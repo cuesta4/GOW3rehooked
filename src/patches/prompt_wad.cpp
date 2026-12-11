@@ -964,6 +964,8 @@ u16 To565(const u8* c) {
     return u16(r << 11 | g << 5 | b);
 }
 
+} // namespace
+
 u32 ExpectedBlockBytes(u32 w, u32 h, u32 mips, bool bc3) {
     const u32 block_bytes = bc3 ? 16u : 8u;
     u32 total = 0;
@@ -972,6 +974,7 @@ u32 ExpectedBlockBytes(u32 w, u32 h, u32 mips, bool bc3) {
     return total;
 }
 
+namespace {
 void DecodeBc1Block(const u8* in, u8 (&texels)[16][3], bool bc3_color = false) {
     u16 c0, c1;
     u32 cbits;
@@ -1837,10 +1840,10 @@ Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
         {"e5f679dc", "l2", "LT", "TX6FC83ACE.80BC4E8C.dds", 100. / 130, -1, 0, {}},
         {"d37bed71", "r1", "RB", "TX5CED5AE9.16303354.dds", 100. / 130, -1, 0, {}},
         {"124b163a", "r2", "RT", "TX67E86446.3AAC9982.dds", 100. / 130, -1, 0, {}},
-        {"cab2c28d", "pad_up", "UP", "TXBF2035D0.1F5248F7.dds", 1.0, 0, 0, {}},
-        {"d258c72e", "pad_down", "DOWN", "TXBF2035D0.1F5248F7.dds", 1.0, 1, 0, {}},
-        {"99e737ad", "pad_left", "LEFT", "TXBF2035D0.1F5248F7.dds", 1.0, 2, 0, {}},
-        {"58ff6684", "pad_right", "RIGHT", "TXBF2035D0.1F5248F7.dds", 1.0, 3, 0, {}},
+        {"cab2c28d", "pad_up", "UP", kDpadTexture, 1.0, 0, 0, {}},
+        {"d258c72e", "pad_down", "DOWN", kDpadTexture, 1.0, 1, 0, {}},
+        {"99e737ad", "pad_left", "LEFT", kDpadTexture, 1.0, 2, 0, {}},
+        {"58ff6684", "pad_right", "RIGHT", kDpadTexture, 1.0, 3, 0, {}},
         {"c40a997e", "options", "MENU", "TX192AE9D1.6E1F6D78.dds", 100. / 130, -1, 0, {}},
         {"ecc1409e", "touchpad_right", "VIEW", "TXD43D1443.2B12201C.dds", 100. / 130, -1, 0, {}},
         {"b10f15e1", "l3", "LS", "TX9AE3BA81.58410055.dds", 100. / 120, -1, 0, {}},
@@ -1887,10 +1890,19 @@ Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
         if (dds == std::string_view::npos || payload.size() - dds < 128) Fail(std::format("{}: missing DDS header", b.texture));
         const int w = int(Get<u32>(payload, dds + 16)), h = int(Get<u32>(payload, dds + 12));
         if (b.tile >= 0) {
-            const u16 hw = u16(w / 2), hh = u16(h / 2), fw = u16(w), fh = u16(h);
-            texture(b.texture, MenuDpadImage(glyphs, w, h),
-                    {{"pad_up", 0, 0, hw, hh, 0}, {"pad_down", hw, 0, fw, hh, 0},
-                     {"pad_left", 0, hh, hw, fh, 0}, {"pad_right", hw, hh, fw, fh, 0}}, true);
+            // Only the PlayStation art comes from the small atlas. Render Xbox and keyboard at full key resolution.
+            if (w != 64 || h != 64 || dds != 0x4c || payload.size() != dds + 128 + 4096 ||
+                Get<u32>(payload, dds + 28) > 1 || std::memcmp(payload.data() + dds + 84, "DXT5", 4))
+                Fail("unexpected menu D-pad atlas");
+            const auto rgba = DecodeAtlasCrop(payload.subspan(dds + 128), w, true, 0, 0, w, h);
+            constexpr u16 side = kDpadSize, half = side / 2;
+            const auto enlarged = ImageResize::ResizeRgba(rgba.data(), w, h, side, side);
+            Image pad(side, side, 4);
+            std::copy(enlarged.begin(), enlarged.end(), pad.px.begin());
+            textures.push_back({b.texture, EncodeBlocks(pad, 1, true), EncodeBlocks(MenuDpadImage(glyphs, side, side), 1, true),
+                                side, side, 1, kTextureMenu,
+                                {{"pad_up", 0, 0, half, half, 0}, {"pad_down", half, 0, side, half, 0},
+                                 {"pad_left", 0, half, half, side, 0}, {"pad_right", half, half, side, side, 0}}});
         } else {
             Image xbox = b.face ? MenuFaceImage(b.face, b.ink, w, h) : MenuKeyImage(glyphs, b.xbox_label, w, h, true);
             texture(b.texture, xbox, {{b.binding, 0, 0, u16(w), u16(h), 0}}, true);

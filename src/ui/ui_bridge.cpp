@@ -59,26 +59,6 @@ RefCountedTexture& RefCountedTexture::operator=(RefCountedTexture&& other) noexc
 RefCountedTexture::~RefCountedTexture() { if (inner) --inner->references; }
 RefCountedTexture::operator bool() const { return inner != nullptr; }
 RefCountedTexture::Image RefCountedTexture::GetTexture() const { return inner ? inner->image : Image{}; }
-static std::vector<u8> ResizeRgba(const u8* pixels, int width, int height, int w, int h) {
-    namespace ImageResize = Gow3::ImageResize;
-    ImageResize::Image source(width, height, 4);
-    for (size_t i = 0; i < source.px.size(); i += 4) {
-        const float alpha = pixels[i + 3] / 255.0f;
-        for (int channel = 0; channel < 3; ++channel) source.px[i + channel] = pixels[i + channel] * alpha;
-        source.px[i + 3] = pixels[i + 3];
-    }
-    const auto resized = ImageResize::Resize(source, w, h, ImageResize::Lanczos, 3);
-    std::vector<u8> rgba(resized.px.size());
-    const auto byte = [](float value) { return u8(std::nearbyint(std::clamp(value, 0.0f, 255.0f))); };
-    for (size_t i = 0; i < rgba.size(); i += 4) {
-        const float alpha = resized.px[i + 3];
-        rgba[i + 3] = byte(alpha);
-        if (rgba[i + 3] == 0) continue;
-        for (int channel = 0; channel < 3; ++channel)
-            rgba[i + channel] = byte(resized.px[i + channel] * (255.0f / alpha));
-    }
-    return rgba;
-}
 
 RefCountedTexture RefCountedTexture::DecodePngTexture(std::span<const u8> data, int max_side) {
     if (data.empty() || data.size() > INT_MAX) return {};
@@ -91,7 +71,7 @@ RefCountedTexture RefCountedTexture::DecodePngTexture(std::span<const u8> data, 
     if (max_side > 0 && max_side < longest) {
         const double scale = double(max_side) / longest;
         const int w = std::max(1, int(std::round(width * scale))), h = std::max(1, int(std::round(height * scale)));
-        texture->pixels = ResizeRgba(pixels, width, height, w, h);
+        texture->pixels = Gow3::ImageResize::ResizeRgba(pixels, width, height, w, h);
         width = w;
         height = h;
     } else {
@@ -257,7 +237,27 @@ void SetMouseCursorHidden(bool hidden) {
 // The prompts follow the device of the last input (the event thread only writes). Four changes within three seconds pin the
 // gamepad until the game closes: a pad mapped to the mouse, or both used at once, would make every prompt flicker.
 static std::atomic<bool> gamepad_prompts;
-static std::atomic<bool> playstation_prompts;
+static std::atomic<ControllerImage> gamepad_image{ControllerImage::XboxOne};
+static ControllerImage GamepadImage(SDL_JoystickID id) {
+    switch (id ? SDL_GetRealGamepadTypeForID(id) : SDL_GAMEPAD_TYPE_UNKNOWN) {
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4: return ControllerImage::DualShock;
+    case SDL_GAMEPAD_TYPE_PS5: return ControllerImage::DualSense;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return ControllerImage::SwitchPro;
+    case SDL_GAMEPAD_TYPE_XBOXONE:
+        // SDL groups Series with One. Microsoft reports distinct USB and Bluetooth product IDs.
+        if (SDL_GetGamepadVendorForID(id) == 0x045e) {
+            const auto product = SDL_GetGamepadProductForID(id);
+            if (product == 0x0b12 || product == 0x0b13) return ControllerImage::XboxSeries;
+        }
+        break;
+    default: break;
+    }
+    return ControllerImage::XboxOne;
+}
+static bool IsPlayStation(ControllerImage image) {
+    return image == ControllerImage::DualShock || image == ControllerImage::DualSense;
+}
 static std::atomic<Gow3::PromptStyle> controller_prompts{Gow3::PromptStyle::Auto};
 static void TrackPromptDevice(const SDL_Event& e) {
     static bool pinned = false, used = false;
@@ -293,9 +293,7 @@ static void TrackPromptDevice(const SDL_Event& e) {
     }
     if (gamepad != last_gamepad) {
         last_gamepad = gamepad;
-        const SDL_GamepadType type = gamepad ? SDL_GetRealGamepadTypeForID(gamepad) : SDL_GAMEPAD_TYPE_UNKNOWN;
-        playstation_prompts.store(type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5,
-                                  std::memory_order_relaxed);
+        gamepad_image.store(GamepadImage(gamepad), std::memory_order_relaxed);
     }
     if (pad < 0 || pinned) return;
     used |= e.type != SDL_EVENT_GAMEPAD_ADDED && e.type != SDL_EVENT_GAMEPAD_REMOVED;
@@ -307,20 +305,23 @@ static void TrackPromptDevice(const SDL_Event& e) {
 }
 Gow3::PromptStyle ControllerPrompts() { return controller_prompts.load(std::memory_order_relaxed); }
 void SetControllerPrompts(Gow3::PromptStyle style) { controller_prompts.store(style, std::memory_order_relaxed); }
-Gow3::PromptStyle EffectivePromptStyle() {
+Prompts EffectivePrompts() {
     using Gow3::PromptStyle;
     const auto style = ControllerPrompts();
-    if (style != PromptStyle::Auto) return style;
-    if (!gamepad_prompts.load(std::memory_order_relaxed)) return PromptStyle::PC;
-    return playstation_prompts.load(std::memory_order_relaxed) ? PromptStyle::PlayStation : PromptStyle::Xbox;
+    if (style == PromptStyle::PC || (style == PromptStyle::Auto && !gamepad_prompts.load(std::memory_order_relaxed)))
+        return {PromptStyle::PC, ControllerImage::Keyboard};
+    const auto image = gamepad_image.load(std::memory_order_relaxed);
+    if (style == PromptStyle::PlayStation) return {style, IsPlayStation(image) ? image : ControllerImage::DualSense};
+    if (style == PromptStyle::Xbox) return {style, image == ControllerImage::XboxSeries ? image : ControllerImage::XboxOne};
+    return {IsPlayStation(image) ? PromptStyle::PlayStation : PromptStyle::Xbox, image};
 }
-bool GamepadPrompts() { return EffectivePromptStyle() != Gow3::PromptStyle::PC; }
+bool GamepadPrompts() { return EffectivePrompts().style != Gow3::PromptStyle::PC; }
 std::span<const unsigned char> CinzelBoldFont() { return {Cinzel_Bold_data, Cinzel_Bold_size}; }
 bool PlayStationPrompts() {
     using Gow3::PromptStyle;
     const auto style = ControllerPrompts();
     if (style == PromptStyle::PlayStation || style == PromptStyle::Xbox) return style == PromptStyle::PlayStation;
-    return playstation_prompts.load(std::memory_order_relaxed);
+    return IsPlayStation(gamepad_image.load(std::memory_order_relaxed));
 }
 bool ProcessEvent(const SDL_Event& event) {
     TrackPromptDevice(event);

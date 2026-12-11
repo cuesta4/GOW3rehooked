@@ -3,6 +3,7 @@
 #include "input/input_handler.h"
 #include "main/config.h"
 #include "main/host.h"
+#include "main/image_resize.h"
 #include "orbis/core/memory.h"
 #include "patches/hooks_internal.h"
 #include "patches/prompt_wad.h"
@@ -13,7 +14,9 @@
 #include <bit>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <stb_image.h>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +28,9 @@
 namespace Gow3::PromptModels {
 namespace {
 enum Mode : int { PlayStation, Xbox, Keyboard };
+using ImGui::Core::ControllerImage;
+constexpr std::string_view kControllerTexture = "TXCE352DC5.E93C485F.dds";
+std::array<std::vector<u8>, size_t(ControllerImage::Count)> controller_images;
 
 struct Region { std::string binding; u16 x0, y0, x1, y1; bool flipped; };
 struct Texture {
@@ -159,11 +165,7 @@ bool Load(const std::filesystem::path& path, u64 ui_size) {
         if (!t.width || !t.height || t.width > 1024 || t.height > 1024 ||
             !t.mips || t.mips > u32(std::bit_width(std::max(t.width, t.height))))
             return false;
-        const u32 block_bytes = (t.flags & kTextureMenu) ? 16u : 8u;
-        u32 block_size = 0;
-        for (u32 level = 0; level < t.mips; ++level)
-            block_size += block_bytes * std::max(1u, ((t.width >> level) + 3) / 4) * std::max(1u, ((t.height >> level) + 3) / 4);
-        if (size != block_size) return false;
+        if (size != ExpectedBlockBytes(t.width, t.height, t.mips, (t.flags & kTextureMenu) != 0)) return false;
         t.native = blob(Read<u32>(p + 48), size), t.xbox = blob(Read<u32>(p + 52), size);
         const u32 regions = Read<u32>(p + 56);
         p += 64;
@@ -313,6 +315,8 @@ std::string ShortLabel(std::string_view label) {
     return out;
 }
 
+std::vector<u8> EncodePixels(const Texture& t, std::vector<u8> px);
+
 std::vector<u8> KeyboardPixels(const Texture& t) {
     if (t.flags & kTexturePartial) {
         std::vector<std::array<int, 4>> cells;
@@ -369,10 +373,16 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
                 for (int k = 0; k < 3; ++k) texel[k] = u8((face[k] * (255 - a) + ink[k] * a + 127) / 255);
             }
     }
+    return EncodePixels(t, std::move(px));
+}
+
+std::vector<u8> EncodePixels(const Texture& t, std::vector<u8> px) {
+    const bool menu = (t.flags & kTextureMenu) != 0;
+    const int ch = menu ? 4 : 3;
     std::vector<u8> out;
-    out.reserve(t.native.size());
+    out.reserve(ExpectedBlockBytes(t.width, t.height, t.mips, menu));
     const size_t block_bytes = menu ? 16 : 8;
-    for (u32 level = 0, lw = w, lh = h; level < t.mips; ++level) {
+    for (u32 level = 0, lw = t.width, lh = t.height; level < t.mips; ++level) {
         for (u32 by = 0; by < std::max(1u, (lh + 3) / 4); ++by)
             for (u32 bx = 0; bx < std::max(1u, (lw + 3) / 4); ++bx) {
                 out.resize(out.size() + block_bytes);
@@ -393,7 +403,13 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
                     EncodeBc1Block(texels, dst);
                 }
             }
+        if (level + 1 == t.mips) break;
         const u32 nw = std::max(1u, lw / 2), nh = std::max(1u, lh / 2);
+        if (t.name == kControllerTexture) {
+            px = ImageResize::ResizeRgba(px.data(), lw, lh, nw, nh);
+            lw = nw, lh = nh;
+            continue;
+        }
         std::vector<u8> next(size_t(nw) * nh * ch);
         for (u32 y = 0; y < nh; ++y)
             for (u32 x = 0; x < nw; ++x)
@@ -404,6 +420,56 @@ std::vector<u8> KeyboardPixels(const Texture& t) {
         px = std::move(next), lw = nw, lh = nh;
     }
     return out;
+}
+
+std::vector<u8> ControllerPixels(const Texture& t, std::span<const u8> png) {
+    int w, h, channels;
+    if (png.empty() || !stbi_info_from_memory(png.data(), int(png.size()), &w, &h, &channels) ||
+        w <= 0 || h <= 0 || w > 4096 || h > 4096 || (channels != 2 && channels != 4)) return {};
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(png.data(), int(png.size()), &w, &h, &channels, 4), stbi_image_free);
+    if (!pixels) return {};
+    int left = w, top = h, right = 0, bottom = 0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (pixels.get()[(y * w + x) * 4 + 3] >= 128) {
+                left = std::min(left, x), top = std::min(top, y);
+                right = std::max(right, x + 1), bottom = std::max(bottom, y + 1);
+            }
+    if (right <= left || bottom <= top) return {};
+    // MAT_pausecontroller maps a 2:1 texture onto a 16:9 quad. Fit the original visible bounds in display space.
+    constexpr double aspect = (16. / 9.) / 2.;
+    const int sw = right - left, sh = bottom - top;
+    const double scale = std::min(914 * aspect / sw, 490. / sh);
+    const int dw = std::max(1, int(std::round(sw * scale / aspect))), dh = std::max(1, int(std::round(sh * scale)));
+    const auto fit = ImageResize::ResizeRgba(pixels.get() + (top * w + left) * 4, sw, sh, dw, dh, w * 4);
+    std::vector<u8> canvas(size_t(t.width) * t.height * 4);
+    const int x0 = 53 + (914 - dw) / 2, y0 = 11 + (490 - dh) / 2;
+    for (int y = 0; y < dh; ++y)
+        std::memcpy(canvas.data() + ((y0 + y) * t.width + x0) * 4, fit.data() + y * dw * 4, dw * 4);
+    return EncodePixels(t, std::move(canvas));
+}
+
+void LoadControllerImages(const std::filesystem::path& dir) {
+    Texture t{std::string(kControllerTexture), 1024, 512, 10, kTextureMenu};
+    constexpr std::pair<ControllerImage, const char*> files[]{
+        {ControllerImage::DualSense, "dualsense.png"}, {ControllerImage::XboxOne, "xbox_one.png"},
+        {ControllerImage::XboxSeries, "xbox_series.png"}, {ControllerImage::SwitchPro, "switch_pro.png"},
+        {ControllerImage::Keyboard, "keyboard.png"}};
+    bool any = false;
+    for (auto [image, file] : files) {
+        std::ifstream in(dir / file, std::ios::binary | std::ios::ate);
+        if (!in) continue;
+        const auto size = in.tellg();
+        auto& variant = controller_images[size_t(image)];
+        if (size > 0 && size <= 32 * 1024 * 1024) {
+            std::vector<u8> png(static_cast<size_t>(size));
+            if (in.seekg(0).read(reinterpret_cast<char*>(png.data()), size)) variant = ControllerPixels(t, png);
+        }
+        if (variant.empty()) Log(std::format("Controller Display: cannot load {} (expected a transparent PNG)", file));
+        else any = true;
+    }
+    if (any) textures.push_back(std::move(t));
 }
 
 void UploadTexture(u32 width, u32 height, u32 mips, const std::vector<u64>& objects, const std::vector<u8>& pixels) {
@@ -421,8 +487,21 @@ void UploadTexture(u32 width, u32 height, u32 mips, const std::vector<u64>& obje
 }
 
 // 011C7540 (texture object, linear pixels) tiles every mip into the texture's resident block, as when it loaded.
-void Publish(Texture& t, int mode, u32 generation) {
+void Publish(Texture& t, int mode, u32 generation, ControllerImage image) {
     if (t.objects.empty()) return;
+    if (t.name == kControllerTexture) {
+        if (t.native.empty()) return;
+        if (controller_images[size_t(image)].empty()) {
+            if (image == ControllerImage::XboxSeries) image = ControllerImage::XboxOne;
+            else if (image == ControllerImage::XboxOne) image = ControllerImage::XboxSeries;
+        }
+        const auto& variant = controller_images[size_t(image)];
+        const bool available = variant.size() == t.native.size();
+        const int target = available ? int(image) : PlayStation;
+        if (t.shown != target) UploadTexture(t.width, t.height, t.mips, t.objects, available ? variant : t.native);
+        t.shown = target;
+        return;
+    }
     std::vector<u8> legends;
     const std::vector<u8>* pixels = &t.native;
     if (mode == Xbox && !t.xbox.empty()) pixels = &t.xbox;
@@ -500,6 +579,7 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
             const bool built = BuildWad(ui_wad, wad_path);
             if (!Load(wad_path, ui_size) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
         }
+        if (loaded) LoadControllerImages(wad_path.parent_path() / "controllers");
         early = {};
     }
     return loaded ? wad_path : std::filesystem::path{};
@@ -538,6 +618,37 @@ std::pair<const u8*, const u8*> Substitute(std::string_view name, const u8* head
             Read<u32>(payload + kDds + 28) == inst->mips && std::memcmp(payload + kDds + 84, fourcc, 4) == 0)
             inst->native.assign(payload + kPixels, payload + kPixels + expected);
         return {header, payload};
+    }
+    if (name == kControllerTexture) {
+        std::scoped_lock guard(lock);
+        constexpr size_t dds = 0x4c, pixels = dds + 128;
+        const auto t = std::ranges::find(textures, name, &Texture::name);
+        if (t != textures.end() && t->native.empty() && size == pixels + ExpectedBlockBytes(t->width, t->height, t->mips, true) &&
+            !std::memcmp(payload + dds, "DDS ", 4) && !std::memcmp(payload + dds + 84, "DXT5", 4) && Read<u32>(payload + dds + 12) == t->height &&
+            Read<u32>(payload + dds + 16) == t->width && Read<u32>(payload + dds + 28) == t->mips)
+            t->native.assign(payload + pixels, payload + size);
+        return {header, payload};
+    }
+    if (name == kDpadTexture) {
+        // Enlarge the resident texture without moving the WAD records addressed by the widescreen patches.
+        std::scoped_lock guard(lock);
+        constexpr size_t dds = 0x4c, pixels = dds + 128;
+        const auto t = std::ranges::find(textures, name, &Texture::name);
+        if (t == textures.end() || t->width != kDpadSize || t->height != kDpadSize || t->mips != 1 ||
+            size != pixels + 4096 || std::memcmp(payload + dds, "DDS ", 4) || std::memcmp(payload + dds + 84, "DXT5", 4) ||
+            Read<u32>(payload + dds + 12) != 64 || Read<u32>(payload + dds + 16) != 64)
+            return {header, payload};
+        static std::vector<u8> record;
+        if (record.empty()) {
+            record.assign(header, header + 64);
+            record.insert(record.end(), payload, payload + pixels);
+            record.insert(record.end(), t->native.begin(), t->native.end());
+            const u32 bytes = u32(pixels + t->native.size());
+            std::memcpy(record.data() + 4, &bytes, 4);
+            std::memcpy(record.data() + 64 + dds + 12, &t->height, 4);
+            std::memcpy(record.data() + 64 + dds + 16, &t->width, 4);
+        }
+        return {record.data(), record.data() + 64};
     }
     if (name != kCircleTexture) return {header, payload};
     std::scoped_lock guard(lock);
@@ -653,10 +764,11 @@ void Destroyed(u64 resource) {
 void Update() {
     static int shown = -1;
     static u32 seen_captures = ~0u, seen_generation = ~0u;
-    const auto style = ImGui::Core::EffectivePromptStyle();
+    static auto shown_image = ControllerImage::DualShock;
+    const auto [style, image] = ImGui::Core::EffectivePrompts();
     const int mode = style == PromptStyle::PC ? Keyboard : style == PromptStyle::PlayStation ? PlayStation : Xbox;
     const u32 capture = captures.load(std::memory_order_acquire), generation = mode == Keyboard ? Input::ConfigGeneration() : 0;
-    if (mode == shown && capture == seen_captures && generation == seen_generation) return;
+    if (mode == shown && image == shown_image && capture == seen_captures && generation == seen_generation) return;
     std::scoped_lock guard(lock);
     current_mode.store(mode, std::memory_order_release);
     if (loaded && start_token_ready) {
@@ -666,7 +778,7 @@ void Update() {
     }
     for (auto& [_, site] : sites)
         for (auto& part : site.parts) Show(part, mode);
-    for (auto& t : textures) Publish(t, mode, generation);
+    for (auto& t : textures) Publish(t, mode, generation, image);
     std::array<std::string, 4> key_storage;
     std::array<std::string_view, 4> key_labels{};
     if (mode == Keyboard) {
@@ -681,7 +793,7 @@ void Update() {
     for (const auto& t : texts)
         if (t.object) Retext(t, mode);
     if (loaded) pending_text_rebuild.store(true, std::memory_order_release);
-    shown = mode, seen_captures = capture, seen_generation = generation;
+    shown = mode, shown_image = image, seen_captures = capture, seen_generation = generation;
 }
 
 void OnTextTick() {
