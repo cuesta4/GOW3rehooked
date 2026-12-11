@@ -49,6 +49,8 @@ VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
 VkSwapchainKHR swapchain{};
 VkFence fifo_available{};
 VkExtent2D extent{};
+std::atomic<VkExtent2D> window_size{};
+VkExtent2D swapchain_window_size{};
 std::vector<VkImage> images;
 std::vector<VkImageView> views;
 std::vector<VkSemaphore> rendered; // per swapchain image: reused only after that image is acquired again
@@ -448,11 +450,12 @@ bool CreateSwapchain(std::string_view why) {
     const auto& vk = Vulkan::Get();
     VkSurfaceCapabilitiesKHR caps{};
     Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.physical, vk.surface, &caps), "Query surface");
-    int width{}, height{};
-    SDL_GetWindowSizeInPixels(window, &width, &height);
-    const VkExtent2D next_extent = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{
-        std::clamp(u32(width), caps.minImageExtent.width, caps.maxImageExtent.width),
-        std::clamp(u32(height), caps.minImageExtent.height, caps.maxImageExtent.height)};
+    const auto [width, height] = window_size.load(std::memory_order_relaxed);
+    const bool variable = caps.currentExtent.width == UINT32_MAX;
+    if (variable && (!width || !height)) return false;
+    const VkExtent2D next_extent = !variable ? caps.currentExtent : VkExtent2D{
+        std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width),
+        std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height)};
     static u32 attempts = 0;
     const auto note = [&, n = ++attempts](const std::string& outcome) {
         if (n <= 200)
@@ -536,6 +539,7 @@ bool CreateSwapchain(std::string_view why) {
     if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = created;
     extent = next_extent;
+    swapchain_window_size = variable ? VkExtent2D{width, height} : VkExtent2D{};
     format = next_format;
     if (hdr && format.colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) {
         hdr.reset();
@@ -669,8 +673,13 @@ VkRect2D CinematicPicture(VkRect2D area, VkExtent2D input) {
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, std::function<void()> on_submitted) {
     CompleteGuard complete{std::move(on_submitted)};
     const bool want_screen = LiveFrame::Wanted(LiveFrame::kScreen);
+    // Wayland can keep presenting the old buffers after a resize without reporting OUT_OF_DATE.
+    const auto size = window_size.load(std::memory_order_relaxed);
+    const bool resized = swapchain_window_size.width &&
+        (size.width != swapchain_window_size.width || size.height != swapchain_window_size.height);
     bool offscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0 ||
-                     ((!swapchain || (hdr && !display_allows_hdr.load(std::memory_order_relaxed))) && !CreateSwapchain(swapchain ? "HDR display off" : "none yet"));
+                     ((!swapchain || resized || (hdr && !display_allows_hdr.load(std::memory_order_relaxed))) &&
+                      !CreateSwapchain(!swapchain ? "none yet" : resized ? "window resized" : "HDR display off"));
 #ifdef _WIN32
     offscreen |= exclusive_lost;
 #endif
@@ -1180,6 +1189,10 @@ s64 TakeVblankCorrection() {
 void UpdateDisplay() {
     display_allows_hdr.store(Hdr::DisplayAllowsHdr(window), std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->UpdateDisplay(window);
+}
+
+void SetWindowSize(int width, int height) {
+    window_size.store({u32(width), u32(height)}, std::memory_order_relaxed);
 }
 
 void Redraw() {

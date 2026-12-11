@@ -210,7 +210,10 @@ void OnGamepad(Input::GameControllers& controllers, const SDL_Event& event) {
     }
 }
 
-void UpdateWindowSize() { SDL_GetWindowSizeInPixels(window, &input_window.width, &input_window.height); }
+void UpdateWindowSize() {
+    if (SDL_GetWindowSizeInPixels(window, &input_window.width, &input_window.height))
+        Presenter::SetWindowSize(input_window.width, input_window.height);
+}
 
 // The window and its taskbar button take the game's own icon, read from its folder (nothing of it ships with the port).
 void SetGameIcon() {
@@ -295,6 +298,7 @@ void Open(const Config& config, bool splash) {
     Vulkan::Initialize(window, config.hdr, EffectiveMsaa(config) == 2, UsesNgx(config), config.anti_aliasing == AntiAliasing::Fsr);
     ImGui::Core::Initialize(window, float(resolution.width) / float(resolution.height));
     if (config.keep_mouse_cursor_hidden && SDL_GetMouseFocus() == window) ImGui::Core::SetMouseCursorHidden(true);
+    UpdateWindowSize();
     Presenter::Initialize(window, config);
     Splash::Show(!config.skip_intro, splash);
     Libraries::AudioOut::SetWindowFocused(SDL_GetKeyboardFocus() == window);
@@ -316,6 +320,7 @@ Prompt::Answer Ask(const Prompt::Content& content) {
                 ExitImmediately(0);
 #endif
             }
+            if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) UpdateWindowSize();
             ImGui::Core::ProcessEvent(event);
         }
         ImGui::Core::NewFrame();
@@ -348,6 +353,7 @@ void OfferUpdate(const std::string& tag) {
         SDL_Event event;
         if (SDL_WaitEventTimeout(&event, 16)) {
             if (device_lost_event && event.type == device_lost_event) ExitImmediately(1);
+            if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) UpdateWindowSize();
             ImGui::Core::ProcessEvent(event);
         }
         ImGui::Core::NewFrame();
