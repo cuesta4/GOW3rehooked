@@ -96,6 +96,8 @@ The game stores its settings, saves and diagnostics in `_rehooked_`:
 | `saves/` | Your saves and trophies |
 | `shader_cache/` | Translated shaders, and the shader recipes from the ZIP, which grow as you play |
 | `textures/R_UI.PROMPTS.WAD` | Cache for the [3D interaction prompts](#3d-interaction-prompts) |
+| `textures/*.png` | The [Controller Display](#3d-interaction-prompts) illustrations |
+| `dlls/` | The DLSS and FSR libraries, see [Image quality](#image-quality) |
 | `gow3.log` | A log, which grows with every launch |
 | `GOW3-F9-<date>_<time>.zip` | One F9 press in a debug launcher run, see [Reporting bugs](#reporting-bugs) |
 | `GOW3-glitch-<date>_<time>.zip` | A glitch the debug launcher collected by itself |
@@ -213,15 +215,15 @@ In **Options → Controls → Remap Controls**, **Controller Prompts** defaults 
 
 Rehooked builds the new prompts from your game files on first launch.
 
-**Controller Display** follows the same saved setting. In **AUTO**, using a different device switches the buttons and center illustration together, even while the screen is open. The ZIP includes the keyboard and Xbox illustrations in `_rehooked_/textures/`. Rehooked fits each transparent PNG into the original frame.
+**Controller Display** follows the same saved setting. In **AUTO**, using a different device switches the buttons and center illustration together, even while the screen is open. The ZIP includes these illustrations in `_rehooked_/textures/`, and you can replace any of them with your own transparent PNG. Rehooked fits each one into the original frame.
 
 | File | Used for |
 | --- | --- |
 | `keyboard.png` | Keyboard and mouse, or forced PC |
 | `xbox_one.png` | Xbox One |
 | `xbox_series.png` | Xbox 360, Xbox Series, generic gamepads, or forced Xbox |
-| `dualsense.png` (optional) | DualSense, or forced PlayStation |
-| `switch_pro.png` (optional) | Switch Pro in Auto mode. Button prompts still use the Xbox layout. |
+| `dualsense.png` | DualSense, or forced PlayStation |
+| `switch_pro.png` | Switch Pro in Auto mode. Button prompts still use the Xbox layout. |
 
 In Auto, DualShock controllers keep the original illustration. Either Xbox image can cover both variants. If no matching image loads, the game uses the original. PNG files are read at launch.
 
@@ -278,7 +280,7 @@ Defaults are in bold.
 | VSync | **FIFO**, Mailbox, Off | FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless. |
 | NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex. |
 
-On Windows, HDR10 uses the display's reported peak brightness when available. On Linux, or with `hdr_auto=false`
+On Windows, HDR10 takes the peak brightness from the profile of the Windows HDR Calibration app when the display has one, and otherwise the peak the display reports. On Linux, or with `hdr_auto=false`
 in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr_peak` (400–10,000 nits, default 1000).
 A Paper White value other than Auto keeps the reported peak and sets `hdr_auto_paper_white=false`.
 
@@ -385,7 +387,7 @@ If you are asked for a more detailed capture, add `--debug=2` to the debug launc
 
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4) team, for the PS4 kernel, system library and loader work the system layer is built on.
 - kvicken, for the original resolution patches, extended here.
-- [StunnaStream](https://github.com/StunnaStream), for the logo, minimum requirements graphics and [Xbox and keyboard illustrations](https://github.com/cuesta4/GOW3rehooked/issues/182#issuecomment-7573662091).
+- [StunnaStream](https://github.com/StunnaStream), for the logo, minimum requirements graphics and [Controller Display illustrations](https://github.com/cuesta4/GOW3rehooked/issues/182).
 - Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [NVIDIA DLSS](https://github.com/NVIDIA/DLSS), [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0), [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4) (FSR 3.1 on Linux), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
 
 ## License
