@@ -29,6 +29,10 @@ Camera	0xc0	proj	f32	projection 4x4; +0xE0/+0xE4 = row-2 x/y offset (jitter slot
 Camera	0x180	world	f32	camera world matrix
 Camera	0x1c0	invProj	f32	inverse projection (FUN_011440b0 inside BuildCameraProjection)
 Camera	0x200	prevViewProj	f32	previous frame viewProj (PrepareMotionVectorResolve)
+DropShadowPass	0x1d0	origin	vec4	World-space projection origin
+DropShadowPass	0x1e0	direction	vec4	Direction of the contact shadow
+DropShadowPass	0x1f0	depth	f32	Orthographic projection range
+DropShadowPass	0x1f4	width	f32	Width and height of the square projector
 MoveController	0xd8	active	MoveState*	active physical move
 MoveRecord	0xc	nameHash	u32	move name hash (names from R_HERO00.WAD)
 MoveState	0xa8	record	MoveRecord*	move definition

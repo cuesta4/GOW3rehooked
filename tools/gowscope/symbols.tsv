@@ -56,8 +56,10 @@
 011a52a0	GpuFrameDone	label [024B92F0] - n >= 0
 011b34a0	PassSetupFastStencil	WBCascade.fx SetupFastStencil: depth bounds + stencil
 011b4ce0	PassReceiveRender0	Shadow receiver pass, depth bounds
-011b8290	PassDepthBuffer	Depth-buffer pass, depth bounds
+011b7620	BuildDropShadowProjection	WBCascade DropShadow projector matrix, screen rectangle and depth bounds for 011b8290
+011b8290	PassDepthBuffer	WBCascade DropShadow pass, draws the projected contact shadow into DynamicShadow0 alpha
 011c99b0	TextureHeapStreamerUpdate	Non-blocking check on label slot 0x16 (DAT_024f18a4), then defrags/streams texture heap and emits next slot 0x16 EOP
+011cb710	BuildOrthographicProjection	Orthographic matrix from width, height and near/far planes, used by BuildDropShadowProjection
 011cbf10	BuildCameraProjection	Orthographic width comes from the camera resource at +0xD8; height is width / render aspect.
 011cc470	FinalizeCamera	Camera world matrix (cam+0x180, eye +0x1B0) from its scene node
 011d5980	ExecuteScriptBytecode	Script VM interpreter; PandoraMenu DumpOrbs tick at code offset 0x44ce in R_UI.WAD

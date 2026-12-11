@@ -35,6 +35,7 @@ struct Gen : Ops {
     const u32 res = a.const_dwords;  // the slots' place in the draw table
     const u64 code_hash = ::Gpu::PieceHash::ShaderCode(in.code.data(), in.code.size_bytes());
     const bool motion_blur = ps && code_hash == MotionBlurCodeHash();
+    const bool drop_shadow = ps && code_hash == DropShadowCodeHash();
     const bool split_mul_hi = in.stage == Stage::Compute && code_hash == SplitMulHiCodeHash();
     const bool particle_distortion = ps && code_hash == ParticleDistortionCodeHash();
     const bool particle_soft1 = ps && code_hash == ParticleSoft1CodeHash();
@@ -1818,7 +1819,12 @@ void Gen::OneInst(const Inst& i, bool last, bool loop) {
     if (!lane_masks.empty() && (p.labels.count(i.pc) || WritesExec(i) || IsBranch(i))) lane_masks.clear();
     touched.clear(), lane_set.clear();
     Op(i, last, loop);
-    if (particle_distortion && i.pc == 50) {
+    if (drop_shadow && i.pc == 53) {
+        // v1 = mask + (1 - mask) * 2.5 * v3. Negative projector depth darkens surfaces
+        // behind the caster up to the quad edge. Fade in over the first 0.5% of its depth.
+        const Id weight = E(tF32, GLSLstd450SmoothStep, CF(0.f), CF(0.005f), Fu(LdU(Vr(3))));
+        St(Vr(1), Uf(E(tF32, GLSLstd450FMix, CF(1.f), Fu(LdU(Vr(1))), weight)));
+    } else if (particle_distortion && i.pc == 50) {
         const IfCtx c = IfBegin(FLt(Fu(LdU(Vr(0))), CF(0.5f / 255.f)));
         b.Kill();
         IfEnd(c);

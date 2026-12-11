@@ -634,6 +634,7 @@ void Renderer::Impl::SpecifySlots(Prepared& p) {
 u64 ProgramKey(Gcn::Stage stage, u64 code_hash, u64 fetch_hash, u32 rsrc2, bool probe, bool boom) {
     if (stage == Gcn::Stage::Pixel) {
         if (code_hash == Gcn::MotionBlurCodeHash()) code_hash ^= 0x6d6f74696f6e3031ull;
+        else if (code_hash == Gcn::DropShadowCodeHash()) code_hash ^= 0x64726f7073683031ull;
         else if (code_hash == Gcn::ParticleDistortionCodeHash()) code_hash ^= 0x7064697374303031ull;
         else if (code_hash == Gcn::ParticleSoft1CodeHash()) code_hash ^= 0x70736f6674303031ull;
         else if (code_hash == Gcn::ParticleDiffuse1CodeHash()) code_hash ^= 0x7064696666303031ull;

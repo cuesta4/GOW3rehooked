@@ -91,7 +91,8 @@ bool LoadKept(const std::filesystem::path& path, u64 stamp, std::vector<Kept>& o
         // Refresh the translation key in existing contracts after lowering changes.
         if ((v.recipe.h.stage == u8(Gcn::Stage::Compute) && v.recipe.h.code_hash == Gcn::SplitMulHiCodeHash()) ||
             (v.recipe.h.stage == u8(Gcn::Stage::Pixel) &&
-             (v.recipe.h.code_hash == Gcn::ParticleDistortionCodeHash() ||
+             (v.recipe.h.code_hash == Gcn::DropShadowCodeHash() ||
+              v.recipe.h.code_hash == Gcn::ParticleDistortionCodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleSoft1CodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleDiffuse1CodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleMotionBlurCodeHash() ||
