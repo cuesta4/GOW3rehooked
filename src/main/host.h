@@ -34,8 +34,14 @@ inline constexpr const char *Root = "_rehooked_", *Settings = "settings", *Shade
                             *Screenshots = "screenshots", *Dumps = "dumps", *Home = "guest_home";
 }
 std::filesystem::path ExecutableDirectory();
-// The DLSS and FSR libraries a release ships, in _rehooked_/dlls beside the executable (where the updater installs them).
-inline std::filesystem::path DllDirectory() { return ExecutableDirectory() / PortDir::Root / "dlls"; }
+// The upscaler libraries a release ships, in _rehooked_/dlls beside the executable or the AppImage (where the updater
+// installs them; an AppImage runs from a temporary mount).
+inline std::filesystem::path DllDirectory() {
+#ifndef _WIN32
+    if (const char* image = std::getenv("APPIMAGE"); image && *image) return std::filesystem::path(image).parent_path() / PortDir::Root / "dlls";
+#endif
+    return ExecutableDirectory() / PortDir::Root / "dlls";
+}
 // Port directory of the game, with its settings and logs folders.
 std::filesystem::path PreparePortDirectory(const std::filesystem::path& game);
 const std::filesystem::path& PortDirectory();

@@ -110,11 +110,7 @@ constexpr auto resolution_names = [] {
 constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
     msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, post_aa[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA"},
-    upscalers[]{"Off", "DLSS",
-#ifdef _WIN32
-        "FSR",
-#endif
-    },
+    upscalers[]{"Off", "DLSS", "FSR"},
     // The first entry is native resolution; the rest follow UpscaleQuality.
     dlss_quality[]{"DLAA", "Quality", "Balanced", "Performance", "Ultra Performance"},
     fsr_quality[]{"Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"},

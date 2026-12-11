@@ -213,6 +213,6 @@ else()
     find_package(SPIRV-Tools-opt CONFIG REQUIRED)
     target_include_directories(gow3 SYSTEM PRIVATE ${UNWIND_INCLUDE_DIRS})
     target_link_libraries(gow3 PRIVATE PkgConfig::SHADERC glslang::SPIRV glslang::glslang SPIRV-Tools-opt
-        SPIRV-Tools-static Threads::Threads ${CMAKE_DL_LIBS})
+        SPIRV-Tools-static Threads::Threads ${CMAKE_DL_LIBS} ffx_fsr3)
     target_link_options(gow3 PRIVATE -pie -Wl,--export-dynamic)
 endif()

@@ -674,7 +674,11 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
             feature.pNext = dcc.pNext, dcc.pNext = &feature;
         };
         enable(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, derivatives);
+#ifdef _WIN32
         *fsr = derivatives.computeDerivativeGroupLinear && f12.separateDepthStencilLayouts;
+#else
+        *fsr = f12.separateDepthStencilLayouts;  // FSR 3.1.4 (externals/fidelityfx-fsr3) uses no derivatives
+#endif
         enable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, matrix);
 #ifdef VK_EXT_shader_float8
         enable(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, fp8);

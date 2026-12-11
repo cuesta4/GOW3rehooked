@@ -147,12 +147,10 @@ constexpr Help help[]{
     {"Display", "NVIDIA Reflex", "Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex."},
     {"Rendering", "Aspect Ratio", "The shape of the picture."},
     {"Rendering", "Resolution", "The output resolution. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. With an upscaler, the 3D scene renders below it and is reconstructed up to it."},
-    {"Rendering", "Upscaler", "Replaces MSAA and Anti-Aliasing with temporal reconstruction of the 3D scene. DLSS needs an NVIDIA RTX GPU. FSR is Windows only. The Windows release includes both libraries in _rehooked_/dlls; without its DLL, an upscaler turns off."},
+    {"Rendering", "Upscaler", "Replaces MSAA and Anti-Aliasing with temporal reconstruction of the 3D scene. DLSS needs an NVIDIA RTX GPU; its library ships in _rehooked_/dlls and without it DLSS turns off. FSR works on most GPUs: on Windows it uses the AMD library in _rehooked_/dlls, on Linux the FSR 3.1 built into the game."},
     {"Rendering", "Quality Mode", "How far below the selected resolution the upscaler renders the 3D scene. DLAA and Native AA keep the selected resolution and only anti-alias. Quality renders at two thirds, Balanced at about 58%, Performance at half and Ultra Performance at one third, so each step costs sharpness for frame rate."},
     {"Rendering", "Preset", "With DLSS: the NVIDIA model, applied immediately. M and L are the newest and the most stable, and cost much more GPU time on RTX 20 and 30 series cards. K is lighter and sharp, but can show a faint grid in dark areas. J is like K with a little less ghosting and more shimmer. E (CNN) is the older model: the lightest and the softest. Default lets nvngx_dlss.dll choose per quality mode."},
-#ifdef _WIN32
     {"Rendering", "Version", "With FSR: the AMD upscaler version, applied immediately. Auto lets the SDK pick the best your GPU supports. The list shows the versions the SDK offers your GPU."},
-#endif
     {"Rendering", "MSAA", "Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory."},
     {"Rendering", "Anti-Aliasing", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages."},
     {"Rendering", "Texture Filtering", "Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost."},

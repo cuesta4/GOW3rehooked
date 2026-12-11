@@ -11,10 +11,20 @@ work=$(mktemp -d -- "$(dirname -- "$output")/.appimage.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 package="$work/package"
-mkdir -p "$package/licenses" "$package/_rehooked_/shader_cache"
+mkdir -p "$package/licenses" "$package/_rehooked_/shader_cache" "$package/_rehooked_/dlls"
 cp "$root"/licenses/* "$package/licenses/"
 cp "$root/assets/shader_cache/recipes-hash2-aes.bin" "$package/_rehooked_/shader_cache/"
 cp -R "$root/assets/textures" "$package/_rehooked_/"
+
+# NVIDIA DLSS Super Resolution, pinned to the SDK release tag and checked by hash.
+dlss=https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16
+while read -r hash url file; do
+    curl --fail --silent --show-error --location --retry 3 "$url" --output "$package/$file"
+    echo "$hash  $package/$file" | sha256sum --check --quiet
+done <<EOF
+30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6 $dlss/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16 _rehooked_/dlls/libnvidia-ngx-dlss.so.310.9.16
+d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0 $dlss/LICENSE.txt licenses/NVIDIA-DLSS-SDK.txt
+EOF
 
 for exe in gow3 gow3_debug; do
     name=GOW3rehooked
@@ -49,7 +59,7 @@ done
     for notice in \
         src/externals/{ffmpeg/LICENSE.md,sdl3/LICENSE.txt,sdl3/src/hidapi/LICENSE-orig.txt,imgui/LICENSE.txt,stb/LICENSE,zydis/LICENSE} \
         src/externals/{zydis/dependencies/zycore/LICENSE,xbyak/COPYRIGHT,xxhash/LICENSE,zstd/LICENSE,fmt/LICENSE} \
-        src/externals/{magic_enum/LICENSE,LibAtrac9/LICENSE,fidelityfx/LICENSE.txt} src/ui/fonts/OFL.txt licenses/OFL-Noto-CJK.txt src/present/fsr/LICENSE.txt; do
+        src/externals/{magic_enum/LICENSE,LibAtrac9/LICENSE,fidelityfx/LICENSE.txt,fidelityfx-fsr3/LICENSE.txt} src/ui/fonts/OFL.txt licenses/OFL-Noto-CJK.txt src/present/fsr/LICENSE.txt; do
         printf '\n=== %s ===\n\n' "$notice"
         cat "$notice"
     done
@@ -57,6 +67,9 @@ done
     cat licenses/Apache-2.0.txt
     printf '\n=== Fast Adaptive AA (based on NVIDIA FXAA 3.11) ===\n\n'
     cat licenses/Fast-Adaptive-AA.txt
+    printf '\n=== Upscaler library in _rehooked_/dlls ===\n\n%s\n\n%s\n' \
+        'gow3 loads this unmodified NVIDIA binary at run time when DLSS is selected. It is not part of GOW3rehooked and the GPL does not cover it.' \
+        'NVIDIA DLSS Super Resolution 310.9.16 (libnvidia-ngx-dlss.so.310.9.16), from https://github.com/NVIDIA/DLSS: NVIDIA RTX SDKs license (NVIDIA-DLSS-SDK.txt).'
     printf '\n=== AppImage Type 2 runtime ===\n%s\n' 'https://github.com/AppImage/type2-runtime#license'
     if [[ -n "$tag" ]]; then
         printf '\n=== Go standard library ===\n'

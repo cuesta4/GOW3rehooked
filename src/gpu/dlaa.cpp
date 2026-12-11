@@ -9,7 +9,8 @@
 //
 // NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
 // feature library the core finds through the search paths given at initialization ($GOW3_DLSS_DIR,
-// _rehooked_/dlls where releases ship nvngx_dlss.dll, then the executable's directory).
+// _rehooked_/dlls where releases ship nvngx_dlss.dll or libnvidia-ngx-dlss.so, then the executable's
+// or AppImage's directory).
 // The Vulkan NGX ABI used here (entry points, parameter names and the parameter vtable slots) is the
 // documented SDK surface; it follows LanternEngine's vk_dlss.cpp (GPL-2.0-or-later). Any failure --
 // a non-NVIDIA device, a missing core or DLSS library, a refused feature -- logs once and leaves the
@@ -354,7 +355,9 @@ bool Renderer::Impl::SetupNgx() {
         return out;
     };
     if (const char* env = std::getenv("GOW3_DLSS_DIR"); env && *env) paths.push_back(wide(env));
-    if (const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec); !ec) paths.push_back(wide(exe.parent_path().string()));
+    paths.push_back(wide(Gow3::DllDirectory().string()));
+    if (const char* image = std::getenv("APPIMAGE"); image && *image) paths.push_back(wide(std::filesystem::path(image).parent_path().string()));
+    paths.push_back(wide(Gow3::ExecutableDirectory().string()));
     const std::wstring data_path = wide((std::filesystem::temp_directory_path(ec) / "gow3-ngx").string());
 #endif
     std::filesystem::create_directories(std::filesystem::path(data_path), ec);
@@ -375,8 +378,8 @@ bool Renderer::Impl::SetupNgx() {
         int init_result = 0;
         NgxGetI(ngx->capabilities, "SuperSampling.FeatureInitResult", &init_result);
         return fail(needs_driver ? "DLSS needs a newer NVIDIA driver; DLAA is off"
-                                 : std::format("DLSS is unavailable: nvngx_dlss.dll was not found in _rehooked_/dlls, next to gow3.exe "
-                                             "or in GOW3_DLSS_DIR (init result {:#x}); DLAA/DLSS is off",
+                                 : std::format("DLSS is unavailable: the DLSS library was not found in _rehooked_/dlls, next to the "
+                                               "executable or in GOW3_DLSS_DIR (init result {:#x}); DLAA/DLSS is off",
                                                init_result));
     }
     if (NgxFailed(ngx->allocate_parameters(&ngx->params)) || !ngx->params)

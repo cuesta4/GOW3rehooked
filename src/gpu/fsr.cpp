@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// AMD FSR SDK 2.4. The signed Vulkan upscaler picks the provider for this device.
+// AMD FSR SDK 2.4. The signed Vulkan upscaler picks the provider for this device. Linux has no such library and
+// links FSR 3.1.4 from the FidelityFX SDK source behind the same API (externals/fidelityfx-fsr3).
 #include "gpu/renderer_impl.h"
 #include "gpu/device.h"
 #include "main/host.h"
@@ -66,10 +67,12 @@ bool Renderer::LoadFsr() {
             if (create_context && destroy_context && query && dispatch) return true;
         }
         Gow3::Log("FSR unavailable: amd_fidelityfx_upscaler_vk.dll (AMD FSR SDK 2.4) is missing from _rehooked_/dlls");
-#else
-        Gow3::Log("FSR unavailable: the AMD FSR SDK 2.4 Vulkan DLL requires Windows");
-#endif
         return false;
+#else
+        // FSR 3.1.4 built from the FidelityFX SDK source (externals/fidelityfx-fsr3); AMD ships no Linux library.
+        create_context = ffxCreateContext, destroy_context = ffxDestroyContext, query = ffxQuery, dispatch = ffxDispatch;
+        return true;
+#endif
     }();
     return loaded;
 }
