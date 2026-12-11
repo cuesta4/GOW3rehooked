@@ -8,9 +8,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
-$files = 'gow3.exe', 'gow3_debug.cmd'
-$cache = '_rehooked_/shader_cache/recipes-hash2-aes.bin'
-
 $size = (Get-Item -LiteralPath $Zip).Length
 if ($size -le 0 -or $size -gt 128MB) { throw "$Zip is $size bytes: the updater takes up to 128 MiB." }
 $work = Join-Path ([IO.Path]::GetTempPath()) "gow3-zip-check-$([guid]::NewGuid().ToString('N'))"
@@ -23,15 +20,13 @@ try {
         foreach ($entry in $archive.Entries) {
             $name = $entry.FullName.Replace('\', '/')
             if ($name.EndsWith('/')) { continue }
-            if ($name -cnotin $files -and $name -cne $cache -and $name -cnotmatch '^licenses/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.txt$') {
-                throw "The updater refuses $name."
-            }
+            if ($name -cnotmatch '^([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$') { throw "The updater refuses $name." }
             if (-not $names.Add($name) -or $entry.Length -le 0) { throw "$name is empty or appears twice." }
             $total += $entry.Length
             if ($name -ceq 'gow3.exe') { [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $work $name)) }
         }
         if ($total -gt 256MB) { throw "The files add up to $total bytes: the updater takes up to 256 MiB." }
-        foreach ($file in $files) { if (-not $names.Contains($file)) { throw "The ZIP has no $file." } }
+        if (-not $names.Contains('gow3.exe')) { throw 'The ZIP has no gow3.exe.' }
     } finally {
         $archive.Dispose()
     }

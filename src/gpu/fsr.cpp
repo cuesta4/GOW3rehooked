@@ -56,14 +56,16 @@ FfxApiResource FsrImage(VkImage image, VkFormat format, FfxApiDimensions2D size,
 bool Renderer::LoadFsr() {
     static const bool loaded = [] {
 #ifdef _WIN32
-        if (const HMODULE lib = LoadLibraryW((Gow3::ExecutableDirectory() / L"amd_fidelityfx_upscaler_vk.dll").c_str())) {
+        HMODULE lib = LoadLibraryW((Gow3::DllDirectory() / L"amd_fidelityfx_upscaler_vk.dll").c_str());
+        if (!lib) lib = LoadLibraryW((Gow3::ExecutableDirectory() / L"amd_fidelityfx_upscaler_vk.dll").c_str());  // a copy placed by hand
+        if (lib) {
             create_context = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(lib, "ffxCreateContext"));
             destroy_context = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(lib, "ffxDestroyContext"));
             query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(lib, "ffxQuery"));
             dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(lib, "ffxDispatch"));
             if (create_context && destroy_context && query && dispatch) return true;
         }
-        Gow3::Log("FSR unavailable: place amd_fidelityfx_upscaler_vk.dll from AMD FSR SDK 2.4 next to gow3.exe");
+        Gow3::Log("FSR unavailable: amd_fidelityfx_upscaler_vk.dll (AMD FSR SDK 2.4) is missing from _rehooked_/dlls");
 #else
         Gow3::Log("FSR unavailable: the AMD FSR SDK 2.4 Vulkan DLL requires Windows");
 #endif

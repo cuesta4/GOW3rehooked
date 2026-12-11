@@ -8,8 +8,8 @@
 // redirected to it for the rest of the frame (BeginDisplayRedirect); only native AA copies back.
 //
 // NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
-// feature library the core finds through the search paths given at initialization (the executable's
-// directory and $GOW3_DLSS_DIR; nvngx_dlss.dll must be present there, as with any NGX application).
+// feature library the core finds through the search paths given at initialization ($GOW3_DLSS_DIR,
+// _rehooked_/dlls where releases ship nvngx_dlss.dll, then the executable's directory).
 // The Vulkan NGX ABI used here (entry points, parameter names and the parameter vtable slots) is the
 // documented SDK surface; it follows LanternEngine's vk_dlss.cpp (GPL-2.0-or-later). Any failure --
 // a non-NVIDIA device, a missing core or DLSS library, a refused feature -- logs once and leaves the
@@ -329,13 +329,13 @@ bool Renderer::Impl::SetupNgx() {
         return false;
     };
     if (!ngx->LoadCore()) return fail(ngx->problem.empty() ? "the NVIDIA NGX core could not be loaded; DLAA is off" : ngx->problem);
-    // Search paths for the DLSS feature library: $GOW3_DLSS_DIR, then the executable's directory.
+    // Search paths for the DLSS feature library: $GOW3_DLSS_DIR, _rehooked_/dlls, then the executable's directory.
     std::error_code ec;
     std::vector<std::wstring> paths;
 #ifdef _WIN32
     if (const char* env = std::getenv("GOW3_DLSS_DIR"); env && *env) paths.push_back(std::filesystem::path(env).wstring());
-    wchar_t exe[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) paths.push_back(std::filesystem::path(exe).parent_path().wstring());
+    paths.push_back(Gow3::DllDirectory().wstring());
+    paths.push_back(Gow3::ExecutableDirectory().wstring());
     const std::wstring data_path = (std::filesystem::temp_directory_path(ec) / "gow3-ngx").wstring();
 #else
     const auto wide = [](const std::string& utf8) {
@@ -375,9 +375,8 @@ bool Renderer::Impl::SetupNgx() {
         int init_result = 0;
         NgxGetI(ngx->capabilities, "SuperSampling.FeatureInitResult", &init_result);
         return fail(needs_driver ? "DLSS needs a newer NVIDIA driver; DLAA is off"
-                                 : std::format("DLSS is unavailable: nvngx_dlss.dll is not included with Rehooked; download it from the NVIDIA DLSS SDK "
-                                             "(https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel) and place it next to gow3.exe "
-                                             "(or in GOW3_DLSS_DIR) (init result {:#x}); DLAA/DLSS is off",
+                                 : std::format("DLSS is unavailable: nvngx_dlss.dll was not found in _rehooked_/dlls, next to gow3.exe "
+                                             "or in GOW3_DLSS_DIR (init result {:#x}); DLAA/DLSS is off",
                                                init_result));
     }
     if (NgxFailed(ngx->allocate_parameters(&ngx->params)) || !ngx->params)

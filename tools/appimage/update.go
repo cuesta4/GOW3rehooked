@@ -17,18 +17,19 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
 const repo = "cuesta4/GOW3rehooked"
 const gameImage = "gow3.AppImage"
-const debugImage = "gow3_debug.AppImage"
 const cache = "_rehooked_/shader_cache/recipes-hash2-aes.bin"
 
 var currentTag, assetName string
 var tagPattern = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:-(alpha|beta|rc)(?:\.([0-9]+))?)?$`)
-var license = regexp.MustCompile(`^licenses/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.txt$`)
+// Any release file on a plain relative ASCII path: no root, '.' or '..' segment.
+var releasePath = regexp.MustCompile(`^([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$`)
 var digest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func version(tag string) ([5]int, bool) {
@@ -158,8 +159,7 @@ func install(data []byte, image string, restart func() error) (err error) {
 			continue
 		}
 		name := entry.Name
-		program := name == gameImage || name == debugImage
-		if !entry.Mode().IsRegular() || (!program && name != cache && !license.MatchString(name)) || found[name] || entry.UncompressedSize64 == 0 || entry.UncompressedSize64 > (256<<20)-total {
+		if !entry.Mode().IsRegular() || !releasePath.MatchString(name) || found[name] || entry.UncompressedSize64 == 0 || entry.UncompressedSize64 > (256<<20)-total {
 			return fmt.Errorf("unexpected release entry %q", name)
 		}
 		found[name] = true
@@ -212,7 +212,7 @@ func install(data []byte, image string, restart func() error) (err error) {
 			return e
 		}
 		mode := os.FileMode(0644)
-		if program {
+		if strings.HasSuffix(name, ".AppImage") {
 			mode = 0755
 		}
 		e = writeFile(source, input, mode)
@@ -222,8 +222,8 @@ func install(data []byte, image string, restart func() error) (err error) {
 		}
 		files = append(files, f)
 	}
-	if !found[gameImage] || !found[debugImage] {
-		return errors.New("The release is missing an AppImage.")
+	if !found[gameImage] {
+		return errors.New("The release has no gow3.AppImage.")
 	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].target != image && files[j].target == image })
 	for i := range files {
