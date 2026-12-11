@@ -537,6 +537,9 @@ struct Renderer::Impl {
     template <class F> void TargetsAt(u64 base, F&& f) {  // `targets` is ordered by base
         for (auto it = targets.lower_bound({base, 0u, 0u, VkFormat(0), 0u}); it != targets.end() && it->second.base == base; ++it) f(it->second);
     }
+    template <class F> void TargetsAt(u64 base, F&& f) const {
+        for (auto it = targets.lower_bound({base, 0u, 0u, VkFormat(0), 0u}); it != targets.end() && it->second.base == base; ++it) f(it->second);
+    }
     std::unordered_map<u64, std::pair<Target*, u32>> stencil_at;
     // width | height << 16 from the NOP hint after the CB / DB setup (0: none)
     static inline thread_local u32 cb_extent[8]{}, db_extent = 0;
@@ -589,7 +592,9 @@ struct Renderer::Impl {
         u32 synced = ~0u;
     };
     std::map<u64, DisplayDepth> display_depths;             // targets_lock
+    bool has_display_depths = false;                        // atomic_ref: fast skip when no display depth exists
     DisplayDepth* DisplayDepthFor(const Target& z, const Target& disp);
+    void InvalidateDisplayDepth(u64 base);
     void BeginDisplayRedirect(const Target& scene);         // from the evaluation to the submission's end
     // The display target standing for `base` on this thread now, or null: drawn (attachments, write-backs; `make`: a
     // flip buffer a draw redirects by making its display target) or read (textures, copies). Lock-free but
@@ -1515,8 +1520,12 @@ struct Renderer::Impl {
         bool evaluated = false;  // this submission reached the evaluation (else the next frame's camera is not jittered)
         u32 resets_gap = 0, resets_cut = 0;          // history resets since resets_since (logged at most every 2 s)
         std::chrono::steady_clock::time_point resets_since{};
+        // SR: half-output-res motion blur targets (avoids 3:1/4:1 single-tap undersampling of the display target).
+        Target mb_src{}, mb_out{};
+        u64 mb_src_base = 0, mb_out_base = 0;
     } dlaa;
     bool SetupDlaa();
+    Target* EnsureSrMbTarget(Target& dst, const Target& guest);
     void DestroyDlaa();
     void BeginDlaaFrame();
     void BeginDlaaVelocityPass(const Target& velocity);

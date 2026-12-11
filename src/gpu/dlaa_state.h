@@ -12,6 +12,7 @@ struct Snapshot {
     float prev[16]{};
     float jitter_x{}, jitter_y{};
     float prev_jitter_x{}, prev_jitter_y{};
+    std::uint32_t jittered[8]{};  // the first two rows of `cur` as the game uploads them (jitter applied), bit for bit
 };
 inline std::atomic<bool> jitter_ready{false};
 inline Snapshot pending;

@@ -2385,11 +2385,27 @@ const Renderer::Impl::RedirectCache& Renderer::Impl::Redirects() const {
     // engine copies the post-processed scene into), except the scene resolved into one until its evaluation: the
     // guest image is the DLSS input.
     const auto flip = [&](u64 b) { return flip_bases.contains(b) && b != dlaa.resolved_base; };
+    const auto fresh_disp = [&](u64 b, const Target& d) {
+        const u32 dr = std::atomic_ref(d.rendered).load(std::memory_order_relaxed);
+        if (dr == ~0u) return false;
+        bool stale = false;
+        TargetsAt(b, [&](const Target& g) {
+            if (g.depth || g.samples != 1) return;
+            const u32 gr = std::atomic_ref(g.rendered).load(std::memory_order_relaxed);
+            if (gr != ~0u && int(gr - dr) > 0) stale = true;
+        });
+        return !stale;
+    };
     for (const auto& [b, d] : display_targets) {
         if (!SrActive(d.pitch, d.height)) continue;
         const bool active = !in_worker && disp_active.contains(b);
         if (c.n_on < std::size(c.on) && (active || flip(b))) c.on[c.n_on++] = {b, &d};
-        if (c.n_read < std::size(c.read) && (active || in_worker || b != dlaa.resolved_base)) c.read[c.n_read++] = {b, &d};
+        if (c.n_read < std::size(c.read) && (active || ((in_worker || b != dlaa.resolved_base) && fresh_disp(b, d))))
+            c.read[c.n_read++] = {b, &d};
+    }
+    if (!in_worker) {
+        if (dlaa.mb_src_base && dlaa.mb_src.t.img && c.n_read < std::size(c.read)) c.read[c.n_read++] = {dlaa.mb_src_base, &dlaa.mb_src};
+        if (dlaa.mb_out_base && dlaa.mb_out.t.img && c.n_read < std::size(c.read)) c.read[c.n_read++] = {dlaa.mb_out_base, &dlaa.mb_out};
     }
     for (const u64 b : flip_bases)
         if (c.n_make < std::size(c.make) && flip(b) && !display_targets.contains(b)) c.make[c.n_make++] = b;
@@ -2508,7 +2524,48 @@ Renderer::Impl::DisplayDepth* Renderer::Impl::DisplayDepthFor(const Target& z, c
         graves.own.push_back(it->second.t.t);
         display_depths.erase(it);
     }
+    std::atomic_ref(has_display_depths).store(true, std::memory_order_relaxed);
     return &display_depths.emplace(z.base, std::move(d)).first->second;
+}
+
+void Renderer::Impl::InvalidateDisplayDepth(u64 base) {
+    if (!sr_possible || !std::atomic_ref(has_display_depths).load(std::memory_order_relaxed)) return;
+    std::scoped_lock lock(targets_lock);
+    if (auto it = display_depths.find(base); it != display_depths.end())
+        std::atomic_ref(it->second.synced).store(~0u, std::memory_order_relaxed);
+}
+
+Renderer::Impl::Target* Renderer::Impl::EnsureSrMbTarget(Target& dst, const Target& guest) {
+    const u32 want_w = (dlaa.out_w + 1) / 2, want_h = (dlaa.out_h + 1) / 2;
+    if (want_w <= guest.w || want_h <= guest.h) return nullptr;
+    if (dst.t.img && dst.w == want_w && dst.h == want_h && dst.fmt == guest.fmt) {
+        if (dst.base != guest.base) std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);
+        dst.base = guest.base, dst.pitch = guest.w, dst.height = guest.h;
+        return &dst;
+    }
+    EndRendering();
+    {
+        std::scoped_lock res(res_lock);
+        if (dst.t.img) {
+            graves.views.insert(graves.views.end(), dst.owned_views.begin(), dst.owned_views.end());
+            for (auto& [f, v] : dst.attach)
+                if (v && v != dst.t.view) graves.views.push_back(v);
+            for (auto [key, el] : dst.views)
+                if (el) free_elements[u32(key >> 44)].push_back(el);
+            graves.own.push_back(dst.t);
+            std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);
+        }
+        dst = {};
+        dst.base = guest.base, dst.w = want_w, dst.h = want_h, dst.pitch = guest.w, dst.height = guest.h;
+        dst.samples = 1, dst.fmt = guest.fmt, dst.display = true;
+        dst.t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, dst.fmt, want_w, want_h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, true);
+        if (!dst.t.img) return nullptr;
+    }
+    ToGeneral(cmd, dst.t.img, VK_IMAGE_ASPECT_COLOR_BIT);
+    return &dst;
 }
 
 void Renderer::Impl::BeginDisplayRedirect(const Target& scene) {
@@ -2540,6 +2597,7 @@ void Renderer::Impl::DestroyDisplayTargets() {
     for (auto& [base, d] : display_depths)
         if (d.t.t.img) FreeImage(d.t.t);
     display_targets.clear(), display_depths.clear(), disp_active.clear(), flip_bases.clear();
+    std::atomic_ref(has_display_depths).store(false, std::memory_order_relaxed);
 }
 
 bool Renderer::FindTarget(std::uint64_t base, Surface& out) {

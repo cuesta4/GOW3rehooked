@@ -150,9 +150,48 @@ void TranslateClip(float* matrix, CameraJitter offset) {
     }
 }
 
+void PublishCameraSnapshot(u64 camera, u32 frame) {
+    if (!camera) return;
+    thread_local u32 published_frame = ~0u;
+    thread_local u64 last_camera = 0;
+    thread_local float last_cur[16]{};
+    thread_local CameraJitter last_jitter;
+    if (published_frame == frame) return;
+    published_frame = frame;
+    const auto* cur = reinterpret_cast<const float*>(camera + 0x40);
+    const auto* prev = reinterpret_cast<const float*>(camera + 0x200);
+    const bool jitter_applied = applied_jitter.camera == camera && applied_jitter.frame == frame;
+    const CameraJitter jitter = jitter_applied ? applied_jitter.offset : CameraJitter{};
+    DlaaCapture::Snapshot snapshot;
+    std::memcpy(snapshot.cur, cur, sizeof(snapshot.cur));
+    std::memcpy(snapshot.jittered, cur, sizeof(snapshot.jittered));
+    std::memcpy(snapshot.prev, prev, sizeof(snapshot.prev));
+    TranslateClip(snapshot.cur, {-jitter.x, -jitter.y});
+    if (std::memcmp(prev, last_cur, sizeof(last_cur)) == 0) {
+        TranslateClip(snapshot.prev, {-last_jitter.x, -last_jitter.y});
+        snapshot.prev_jitter_x = last_jitter.x;
+        snapshot.prev_jitter_y = last_jitter.y;
+    } else if (camera == last_camera && *Guest<const u8*>(0x14fa970) != 0) {
+        // When the game freezes camera history rotation (DAT_024fa970 != 0), keep our own previous unjittered matrix
+        // so paused 3D scenes (e.g. Power Up menu) do not reset DLSS/DLAA history every frame.
+        std::memcpy(snapshot.prev, last_cur, sizeof(snapshot.prev));
+        TranslateClip(snapshot.prev, {-last_jitter.x, -last_jitter.y});
+        snapshot.prev_jitter_x = last_jitter.x;
+        snapshot.prev_jitter_y = last_jitter.y;
+    }
+    snapshot.jitter_x = jitter.x;
+    snapshot.jitter_y = jitter.y;
+    last_camera = camera;
+    std::memcpy(last_cur, cur, sizeof(last_cur));
+    last_jitter = jitter;
+    DlaaCapture::Publish(snapshot);
+}
+
 void PS4_SYSV_ABI OnFinalizeCamera(u64 camera) {
-    if (Caller(__builtin_return_address(0)) == 0x0116cc45) dlaa_camera = camera;
+    const u64 caller = Caller(__builtin_return_address(0));
+    if (caller == 0x0116cc45 || caller == 0x0120db59 || caller == 0x0120dc43) dlaa_camera = camera;
     original_finalize_camera(camera);
+    if (camera && camera == dlaa_camera) PublishCameraSnapshot(camera, *Guest<const u32*>(kGuestRenderFrame));
 }
 
 void PS4_SYSV_ABI OnBuildProjection(u64 camera) {
@@ -179,27 +218,7 @@ PrepareMotionFn original_prepare_motion;
 void PS4_SYSV_ABI OnPrepareMotion(u64 resolve, u64 camera) {
     dlaa_camera = camera;
     original_prepare_motion(resolve, camera);
-    if (!camera) return;
-    thread_local float last_cur[16]{};
-    thread_local CameraJitter last_jitter;
-    const auto* cur = reinterpret_cast<const float*>(camera + 0x40);
-    const auto* prev = reinterpret_cast<const float*>(camera + 0x200);
-    const bool jitter_applied = applied_jitter.camera == camera && applied_jitter.frame == *Guest<const u32*>(kGuestRenderFrame);
-    const CameraJitter jitter = jitter_applied ? applied_jitter.offset : CameraJitter{};
-    DlaaCapture::Snapshot snapshot;
-    std::memcpy(snapshot.cur, cur, sizeof(snapshot.cur));
-    std::memcpy(snapshot.prev, prev, sizeof(snapshot.prev));
-    TranslateClip(snapshot.cur, {-jitter.x, -jitter.y});
-    if (std::memcmp(prev, last_cur, sizeof(last_cur)) == 0) {
-        TranslateClip(snapshot.prev, {-last_jitter.x, -last_jitter.y});
-        snapshot.prev_jitter_x = last_jitter.x;
-        snapshot.prev_jitter_y = last_jitter.y;
-    }
-    snapshot.jitter_x = jitter.x;
-    snapshot.jitter_y = jitter.y;
-    std::memcpy(last_cur, cur, sizeof(last_cur));
-    last_jitter = jitter;
-    DlaaCapture::Publish(snapshot);
+    PublishCameraSnapshot(camera, *Guest<const u32*>(kGuestRenderFrame));
 }
 
 // 011A5840 (a worker takes a job and returns its node) and 011A5D00 (enqueue) guard the job queue with a bare

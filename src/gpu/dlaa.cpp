@@ -414,6 +414,14 @@ void Renderer::Impl::DestroyDlaa() {
     if (dlaa.mv.img) FreeImage(dlaa.mv);
     if (dlaa.output.img) FreeImage(dlaa.output);
     if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
+    for (Target* m : {&dlaa.mb_src, &dlaa.mb_out}) {
+        for (auto v : m->owned_views) vkDestroyImageView(dev, v, nullptr);
+        for (auto& [f, v] : m->attach)
+            if (v && v != m->t.view) vkDestroyImageView(dev, v, nullptr);
+        if (m->t.img) FreeImage(m->t);
+        *m = {};
+    }
+    dlaa.mb_src_base = dlaa.mb_out_base = 0;
     vkDestroyImageView(dev, dlaa.depth_view, nullptr);
     vkDestroyPipeline(dev, dlaa.motion, nullptr);
     vkDestroySampler(dev, dlaa.point, nullptr);
@@ -429,6 +437,7 @@ void Renderer::Impl::DestroyDlaa() {
 
 void Renderer::Impl::BeginDlaaFrame() {
     dlaa.velocity_base = 0, dlaa.walk_resolved = false, dlaa.resolved_base = 0;
+    if (dlaa.mb_src_base || dlaa.mb_out_base) dlaa.mb_src_base = dlaa.mb_out_base = 0, RedirectChanged();
     if (dlaa.pending.scene) {  // no draw sampled the scene after its resolve: no post chain to anchor on
         dlaa.pending = {};
         if (!dlaa.logged_no_anchor) {

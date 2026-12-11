@@ -577,13 +577,22 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             std::atomic_ref(color[k]->bgra).load(std::memory_order_relaxed) != bgra)
             std::atomic_ref(color[k]->bgra).store(bgra, std::memory_order_relaxed);
         // DLSS SR: a redirected flip buffer's draw renders into its display target.
-        if (sr_possible && !color[k]->depth && color[k]->samples == 1 && !resolve_ps && SrActive(color[k]->w, color[k]->h)) {
-            bool make = false;  // the first draw to a presented flip buffer without its display target yet
-            const Target* disp = Redirected(color[k]->base, &make);
-            if (make) disp = DisplayTarget(*color[k]);
+        if (sr_possible && !color[k]->depth && color[k]->samples == 1) {
+            const Target* disp = nullptr;
+            if (!resolve_ps && SrActive(color[k]->w, color[k]->h)) {
+                bool make = false;  // the first draw to a presented flip buffer without its display target yet
+                disp = Redirected(color[k]->base, &make);
+                if (make) disp = DisplayTarget(*color[k]);
+            }
             if (disp) {
                 std::atomic_ref(disp->rendered).store(frame, std::memory_order_relaxed);
                 color[k] = disp;
+            } else if (!resolve_ps && RedirectedRead(color[k]->base)) {
+                if (!block_now) {
+                    if (dlaa.mb_src_base == color[k]->base) dlaa.mb_src_base = 0;
+                    if (dlaa.mb_out_base == color[k]->base) dlaa.mb_out_base = 0;
+                }
+                RedirectChanged();  // guest image written over a stale display target: drop it from read redirects
             }
         }
         color_view[k] = fmt == color[k]->fmt ? color[k]->t.view : TargetAttachment(*color[k], fmt);
@@ -627,10 +636,20 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (sr_possible)
         for (const Target* t : color)
             if (t && t->display) { scale_eff = t; break; }
-    // A display target is at output size and a guest depth at render size: the draw tests its output-size twin, scaled
-    // from the guest depth at its first use in the submission (the title menu masks its logo by depth). Without one it
-    // goes without depth (a depth clear in its own pass), else the render area would cut it to the render size.
-    const auto fit_depth = [&](const Target* disp) {
+    // A display target is at output size while guest depth and leftover secondary color targets (e.g. cb1 on col_fmt 44
+    // UI/fade/HUD draws) are at render size: drop smaller non-display color attachments and test an output-size depth
+    // twin, else the render area would clip the draw to the top-left render-size rectangle.
+    const auto fit_display = [&](const Target* disp) {
+        bool dropped = false;
+        for (u32 k = 0; k < 8; ++k)
+            if (color[k] && !color[k]->display && (color[k]->w < disp->w || color[k]->h < disp->h))
+                color[k] = nullptr, color_view[k] = VK_NULL_HANDLE, dropped = true;
+        if (dropped) {
+            rw = rh = ~0u, color_count = 0;
+            for (u32 k = 0; k < 8; ++k)
+                if (color[k]) rw = std::min(rw, color[k]->w), rh = std::min(rh, color[k]->h), color_count = k + 1;
+            if (depth) rw = std::min(rw, depth->w), rh = std::min(rh, depth->h);
+        }
         if (!depth || depth->display || (depth->w >= disp->w && depth->h >= disp->h)) return;
         if (DisplayDepth* dd = (z_effect || db_clear) ? DisplayDepthFor(*depth, *disp) : nullptr) {
             Target& z = dd->t;
@@ -658,7 +677,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         for (const Target* t : color)
             if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
     };
-    if (scale_eff) fit_depth(scale_eff);
+    if (scale_eff) fit_display(scale_eff);
     if (sr_possible) sr_stamp = draw_seq, sr_suppress = color_count == 0;  // depth-only draws (shadow/depth passes) take no scene bias (SrBiasNow)
 
     // Restrict early tests to shaders without guest side effects, depth exports or dynamic discard.
@@ -813,6 +832,35 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         sc = {{ox, oy}, {(u32)std::max(0, ex - ox), (u32)std::max(0, ey - oy)}};
     };
 
+    // DLAA/DLSS: if a draw is about to clear the resolved scene's depth before any post draw sampled the scene
+    // (e.g. Power Up menu clearing depth before its UI), evaluate now while the scene and depth are still intact.
+    if (db_clear && dlaa.pending.scene && dlaa.pending.depth && !block_now &&
+        ((clear_apart && clear_apart->base == dlaa.pending.depth->base) || (depth && depth->base == dlaa.pending.depth->base))) {
+        const Target* const eval_s = dlaa.pending.scene;
+        DlaaEvaluate();
+        if (const Target* disp = Redirected(eval_s->base)) {
+            bool swapped = false;
+            for (u32 k = 0; k < 8; ++k)
+                if (color[k] && color[k]->base == eval_s->base && color[k]->samples == 1 && !color[k]->display) {
+                    const VkFormat cf = ColorFormat(ctx[0x318 + k * 15 + 4]);
+                    color[k] = disp, swapped = true;
+                    color_view[k] = cf == disp->fmt ? disp->t.view : TargetAttachment(*disp, cf);
+                }
+            if (swapped) {
+                std::atomic_ref(disp->rendered).store(frame, std::memory_order_relaxed);
+                scale_eff = disp;
+                rw = rh = ~0u;
+                for (const Target* t : color)
+                    if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
+                if (depth) rw = std::min(rw, depth->w), rh = std::min(rh, depth->h);
+                fit_display(disp);
+                clear_z = clear_apart ? clear_apart : depth;
+                full_depth_clear = clear_z && sc_guest.offset.x == 0 && sc_guest.offset.y == 0 &&
+                                   sc_guest.extent.width >= (clear_z->display ? clear_z->pitch : clear_z->w) &&
+                                   sc_guest.extent.height >= (clear_z->display ? clear_z->height : clear_z->h);
+            }
+        }
+    }
     if (db_clear) {
         auto clear = [&](const Target* z, VkRect2D r) {
             if (z->display) {
@@ -842,15 +890,18 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             clear_pending = 0;
             vkCmdEndRendering(cmd);
             Add(hz.w, clear_apart->t.img);
+            if (!clear_apart->display) InvalidateDisplayDepth(clear_apart->base);
         }
         if (depth) {
             begin();
             if (clear_pending) clear(depth, sc);
+            if (!depth->display) InvalidateDisplayDepth(depth->base);
         }
         bool writes_color = false;
         for (u32 k = 0; k < 8; ++k) writes_color |= color[k] && target_mask >> (4 * k) & 0xF;
         if (!writes_color || mode != 1 || !(sh[0x08] | sh[0x09])) return void(Count(stats.draws));
     }
+    if (sr_possible && depth && !depth->display && (z_write || st_can_write)) InvalidateDisplayDepth(depth->base);
     if (scale_eff) apply_scale(scale_eff);
 
     // Programs and their draw tables.
@@ -883,6 +934,52 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             (vs_addr && Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], rect_vs, prep) && samples_scene()))
             eval_scene = dlaa.pending.scene, DlaaEvaluate();
     }
+    // SR: post-eval full-res ping-pong (DoF composite -> color grading -> HUD) redirects to output resolution, and
+    // half-res motion blur (downsample + blur) redirects to half output resolution so 3:1/4:1 single-tap downsampling
+    // does not alias thin lines when the camera moves.
+    u64 mb_wrote_src = 0, mb_wrote_out = 0;
+    if (sr_possible && !block_now && dlaa.evaluated && !scale_eff && !resolve_ps && !db_clear && !blend_mode && color[0] &&
+        !color[0]->depth && !color[0]->display && color[0]->samples == 1 &&
+        (color[0]->fmt == VK_FORMAT_R8G8B8A8_UNORM || color[0]->fmt == VK_FORMAT_R8G8B8A8_SRGB) &&
+        ps_addr && (mode == 1 || ctx[0x203] & 0x41) &&
+        Identify(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, prep)) {
+        const auto swap_color0 = [&](const Target* disp) {
+            const VkFormat cf = ColorFormat(ctx[0x318 + 4]);
+            color[0] = disp, scale_eff = disp;
+            color_view[0] = cf == disp->fmt ? disp->t.view : TargetAttachment(*disp, cf);
+            rw = disp->w, rh = disp->h;
+            if (depth) rw = std::min(rw, depth->w), rh = std::min(rh, depth->h);
+            fit_display(disp);
+            apply_scale(disp);
+        };
+        if (color[0]->w == dlaa.feat_w && color[0]->h == dlaa.feat_h) {
+            bool reads_disp = false;
+            for (size_t k = 0; k < prep.desc.size() && !reads_disp; ++k)
+                if (const u32* t = prep.desc[k]; t && (*prep.slots)[k].kind != Gcn::SlotKind::Sampler) {
+                    const u64 tb = ((u64)t[0] | (u64)(t[1] & 0x3F) << 32) << 8;
+                    if (tb != color[0]->base && RedirectedRead(tb)) reads_disp = true;
+                }
+            if (reads_disp) {
+                BeginDisplayRedirect(*color[0]);
+                if (const Target* disp = Redirected(color[0]->base)) swap_color0(disp);
+            }
+        } else if (!skip_motion_blur && std::abs(int(color[0]->w) - int(dlaa.feat_w / 2)) <= 1 &&
+                   std::abs(int(color[0]->h) - int(dlaa.feat_h / 2)) <= 1) {
+            if (prep.orb_hash == kMotionBlurCompositeOrbHash && !(bc0 >> 30 & 1)) {
+                bool reads_disp = false;
+                for (size_t k = 0; k < prep.desc.size() && !reads_disp; ++k)
+                    if (const u32* t = prep.desc[k]; t && (*prep.slots)[k].kind != Gcn::SlotKind::Sampler) {
+                        const u64 tb = ((u64)t[0] | (u64)(t[1] & 0x3F) << 32) << 8;
+                        if (tb != color[0]->base && RedirectedRead(tb)) reads_disp = true;
+                    }
+                if (reads_disp) {
+                    if (Target* mb = EnsureSrMbTarget(dlaa.mb_src, *color[0])) mb_wrote_src = color[0]->base, swap_color0(mb);
+                }
+            } else if (prep.orb_hash == kMotionBlurPassOrbHash && dlaa.mb_src_base) {
+                if (Target* mb = EnsureSrMbTarget(dlaa.mb_out, *color[0])) mb_wrote_out = color[0]->base, swap_color0(mb);
+            }
+        }
+    }
     u64 vs_mask = 0, unused = 0;
     waiting = false;
     read_prog = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
@@ -891,6 +988,11 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const ShaderRef vs = Shader(Gcn::Stage::Vertex, (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], vs_mask, rect_vs, vs_table);
     const_patches = nullptr;
     if (vs) collect_stored();
+    // A draw past the evaluation that projects with the jittered camera lands on the unjittered output (the Power Up
+    // menu's 3D text): its constants carry this frame's jittered view-projection verbatim, its viewport takes the jitter out.
+    const auto& cam = dlaa.camera;
+    const bool unjitter = dlaa.evaluated && !block_now && vs && (cam.jitter_x != 0.0f || cam.jitter_y != 0.0f) &&
+                          !std::ranges::search(vs_table, cam.jittered).empty();
     const size_t vs_stored = draw_stored.size();
     const bool probe_vs = prep.in.probe;
     const bool clear_vs = rect_vs && ClearVs(prep.in.code);
@@ -947,7 +1049,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             for (const Target* t : color)
                 if (t) rw = std::min(rw, t->w), rh = std::min(rh, t->h);
             if (depth) rw = std::min(rw, depth->w), rh = std::min(rh, depth->h);
-            fit_depth(disp);
+            fit_display(disp);
             apply_scale(disp);
             for (auto& u : draw_rts)
                 if (u.first == eval_scene->t.img) u.first = disp->t.img;
@@ -977,7 +1079,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         color[1] = &dlaa.objects;
         color_view[1] = dlaa.objects.t.view;
         color_count = 2;
-    } else if (dlaa.velocity_base && (block_now || !dlaa.pending.scene) && ps && !prep.velocity_resolve &&
+    } else if (dlaa.velocity_base && (block_now || (!dlaa.pending.scene && !dlaa.evaluated)) && ps && !prep.velocity_resolve &&
                (u64(ctx[0x318]) << 8) == dlaa.velocity_base) {
         // Not between the resolve and the evaluation (serial): particles add their own motion to the same target there.
         DlaaUnknownVelocityDraw(vs_orb, prep.orb_hash);
@@ -1178,6 +1280,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     }
     if (SetNegativeOneToOne && (dyn.neg_one != gl_clip || first))
         RenderProbe::Cmd(RenderProbe::Clip), dyn.neg_one = gl_clip, SetNegativeOneToOne(cmd, gl_clip);
+    if (unjitter) vp.x -= cam.jitter_x * vp.width * 0.5f, vp.y -= cam.jitter_y * vp.height * 0.5f;
     if (changed(dyn.vp, vp) || first) RenderProbe::Cmd(RenderProbe::Viewport), vkCmdSetViewportWithCount(cmd, 1, &vp);
 
     // Raster, depth/stencil, blend: all dynamic.
@@ -1421,6 +1524,10 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     else if (probe) probes.push_back({stats.trace_lines.size() - 1, 0, 0, false, si});
     if (!draw_stored.empty()) EndRendering(false), Barrier(cmd);
     else if (blend_mode) EndRendering();
+    if (mb_wrote_src) dlaa.mb_src_base = mb_wrote_src, RedirectChanged();
+    else if (mb_wrote_out) dlaa.mb_src_base = 0, dlaa.mb_out_base = mb_wrote_out, RedirectChanged();
+    else if (!block_now && dlaa.mb_out_base && prep.orb_hash == kMotionBlurCompositeOrbHash && (bc0 >> 30 & 1))
+        dlaa.mb_out_base = 0, RedirectChanged();
     if (scene_resolve) {
         SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
         // SR: publish this submission's scene bias for its parallel blocks (recorded after this walk) and cache the
