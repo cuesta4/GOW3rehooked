@@ -175,20 +175,21 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
             const u32 divisor = site.half ? 2 : 1;
             value(site.rva, (site.height ? 1080 : 1920) / divisor, u32(site.height ? resolution.height : resolution.width) / divisor, site.size);
         }
-        // The guest initializes both aspect ratios to 16:9 regardless of the buffer size. Allow one pixel of rounding for 480p.
-        const int width_error = resolution.AspectDifference();
-        if (width_error > 9 || width_error < -9) {
-            const u32 aspect = std::bit_cast<u32>(float(resolution.width) / float(resolution.height));
-            // Exactly 4:3 in the second field selects the original 16:9 letterbox mode.
-            value(0x1f0c77, 0x3fe38e39, aspect);
-            value(0x1f0c7b, 0x3fe38e39, aspect + (resolution.aspect == AspectRatio::Standard));
-        }
-        if (width_error > 9) {
-            const float scale = float(resolution.width * 9) / (resolution.height * 16);
-            // Photo mode initializes its HUD camera width in code.
-            value(0x0c0339, 0x42000000, std::bit_cast<u32>(32.f * scale));
-            AddUltrawideProjection(eboot, patches, scale);
-        }
+    }
+    // The guest initializes both aspect ratios to 16:9 regardless of the buffer size. Use the output aspect so
+    // even-rounded DLSS render sizes (e.g. 2560x1440 Balanced -> 1484x834, diff +12) do not trip non-16:9 patches.
+    const int width_error = output.AspectDifference();
+    if (width_error > 9 || width_error < -9) {
+        const u32 aspect = std::bit_cast<u32>(float(output.width) / float(output.height));
+        // Exactly 4:3 in the second field selects the original 16:9 letterbox mode.
+        value(0x1f0c77, 0x3fe38e39, aspect);
+        value(0x1f0c7b, 0x3fe38e39, aspect + (output.aspect == AspectRatio::Standard));
+    }
+    if (width_error > 9) {
+        const float scale = float(output.width * 9) / (output.height * 16);
+        // Photo mode initializes its HUD camera width in code.
+        value(0x0c0339, 0x42000000, std::bit_cast<u32>(32.f * scale));
+        AddUltrawideProjection(eboot, patches, scale);
     }
     // fxGodRays tests the sun's occlusion on an 11x11 depth grid this many pixels / 32 apart (FxGodRaysRender; 96: 1.6% of
     // a 1080p width). Above 1080p a thin occluder covered it whole and the rays flickered: 2% of a 16:9 width everywhere.

@@ -336,12 +336,12 @@ void PatchAspectAssets(std::string_view path, u64 offset, std::span<u8> bytes) {
 
 namespace Hooks {
 void AddDisplayHooks(Detours& detours, const Config& config) {
-    const auto [render_width, render_height] = RenderSize(config);
-    const Resolution resolution{Resolutions[config.resolution].name, int(render_width), int(render_height), Resolutions[config.resolution].aspect};
+    const auto& output = Resolutions[config.resolution];
     // The orthographic combat HUD spans 32 by 18 at 16:9. Preserve each edge's inset
-    // when the horizontal span changes and keep the HUD's vertical scale.
-    if (std::abs(resolution.AspectDifference()) > 9)
-        hud_edge_offset = 9.f * resolution.width / resolution.height - 16.f;
+    // when the horizontal span changes and keep the HUD's vertical scale (use the output aspect so
+    // even-rounded DLSS render sizes like 1484x834 do not trip the non-16:9 threshold).
+    if (std::abs(output.AspectDifference()) > 9)
+        hud_edge_offset = 9.f * output.width / output.height - 16.f;
     constexpr u8 sample_color[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
     original_sample_color = reinterpret_cast<SampleColorFn>(PrepareTrampoline(0x2c1c80, sample_color));
     detours.emplace_back(0x2c1c80, reinterpret_cast<const void*>(SampleLightColor));
