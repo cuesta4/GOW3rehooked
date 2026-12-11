@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -107,12 +108,14 @@ struct Config {
     bool nvidia_reflex = false;
     bool hdr = false;
     bool hdr_auto = true;                   // use the luminance reported by Windows
+    bool hdr_auto_paper_white = true;       // with hdr_auto, paper white follows Windows' SDR content brightness
     unsigned hdr_paper_white = 200;          // nits
     unsigned hdr_peak = 1000;                // nits
     AntiAliasing anti_aliasing = AntiAliasing::None;
     UpscaleQuality dlss_quality = UpscaleQuality::Quality;
     UpscaleQuality fsr_quality = UpscaleQuality::Quality;
     DlssPreset dlss_preset = DlssPreset::M;  // live (Extras): Preset K shows a grid in dark areas
+    std::string fsr_version = "auto";        // live (Extras): an FSR SDK provider version name, or auto
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;

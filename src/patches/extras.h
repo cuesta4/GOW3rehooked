@@ -35,6 +35,11 @@ void SetVibration(u32 percent);
 // The DLAA/DLSS preset, applied live: the renderer recreates its NGX feature at the next evaluation.
 DlssPreset Preset();
 void SetPreset(DlssPreset preset);
+// The FSR SDK provider version name ("auto": the SDK's choice), applied live like the preset. The generation
+// changes with each Set, so the renderer re-reads the name only then.
+std::string FsrVersion();
+void SetFsrVersion(std::string_view name);
+u32 FsrVersionGeneration();
 
 bool Enabled(Toggle toggle);
 void SetEnabled(Toggle toggle, bool enabled);

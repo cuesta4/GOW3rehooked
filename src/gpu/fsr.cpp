@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // AMD FSR SDK 2.4. The signed Vulkan upscaler picks the provider for this device.
 #include "gpu/renderer_impl.h"
+#include "gpu/device.h"
 #include "main/host.h"
+#include "patches/extras.h"
+#include <algorithm>
 #include <limits>
 #include "externals/fidelityfx/api/include/vk/ffx_api_vk.h"
 #include "externals/fidelityfx/upscalers/include/ffx_upscale.h"
@@ -51,20 +54,44 @@ FfxApiResource FsrImage(VkImage image, VkFormat format, FfxApiDimensions2D size,
 } // namespace
 
 bool Renderer::LoadFsr() {
+    static const bool loaded = [] {
 #ifdef _WIN32
-    static const HMODULE lib = LoadLibraryW((Gow3::ExecutableDirectory() / L"amd_fidelityfx_upscaler_vk.dll").c_str());
-    if (lib) {
-        create_context = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(lib, "ffxCreateContext"));
-        destroy_context = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(lib, "ffxDestroyContext"));
-        query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(lib, "ffxQuery"));
-        dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(lib, "ffxDispatch"));
-        if (create_context && destroy_context && query && dispatch) return true;
-    }
-    Gow3::Log("FSR unavailable: place amd_fidelityfx_upscaler_vk.dll from AMD FSR SDK 2.4 next to gow3.exe");
+        if (const HMODULE lib = LoadLibraryW((Gow3::ExecutableDirectory() / L"amd_fidelityfx_upscaler_vk.dll").c_str())) {
+            create_context = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(lib, "ffxCreateContext"));
+            destroy_context = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(lib, "ffxDestroyContext"));
+            query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(lib, "ffxQuery"));
+            dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(lib, "ffxDispatch"));
+            if (create_context && destroy_context && query && dispatch) return true;
+        }
+        Gow3::Log("FSR unavailable: place amd_fidelityfx_upscaler_vk.dll from AMD FSR SDK 2.4 next to gow3.exe");
 #else
-    Gow3::Log("FSR unavailable: the AMD FSR SDK 2.4 Vulkan DLL requires Windows");
+        Gow3::Log("FSR unavailable: the AMD FSR SDK 2.4 Vulkan DLL requires Windows");
 #endif
-    return false;
+        return false;
+    }();
+    return loaded;
+}
+
+const std::vector<Renderer::FsrVersion>& Renderer::FsrVersions() {
+    static const std::vector<FsrVersion> versions = [] {
+        std::vector<FsrVersion> out;
+        const auto& vk = Gow3::Vulkan::Get();
+        if (!vk.device || !LoadFsr()) return out;
+        VkDeviceContext device{vk.device, vk.physical, vkGetDeviceProcAddr};
+        u64 count = 0;
+        ffxQueryDescGetVersions q{{FFX_API_QUERY_DESC_TYPE_GET_VERSIONS}, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &device, &count};
+        if (query(nullptr, &q.header) != FFX_API_RETURN_OK || !count) return out;
+        std::vector<u64> ids(count);
+        std::vector<const char*> names(count);
+        q.versionIds = ids.data(), q.versionNames = names.data();
+        if (query(nullptr, &q.header) != FFX_API_RETURN_OK) return out;
+        std::string listed;
+        for (u64 i = 0; i < count; ++i)
+            if (names[i] && *names[i]) out.push_back({ids[i], names[i]}), listed += std::format(" {}", names[i]);
+        Gow3::Log(std::format("FSR: versions offered for this GPU:{}", listed));
+        return out;
+    }();
+    return versions;
 }
 
 struct Renderer::Impl::Fsr {
@@ -73,6 +100,8 @@ struct Renderer::Impl::Fsr {
     ffxCreateBackendVKDesc backend{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, &version.header}};
     ffxCreateContextDescUpscale desc{{FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &backend.header}};
     float near_plane{}, far_plane{}, fov{};
+    u32 version_gen = ~0u;           // Extras::FsrVersionGeneration last read
+    u64 wanted = 0, created_with = 0;  // override version id (0: the SDK's choice)
 };
 
 void Renderer::Impl::SetupFsr() {
@@ -99,7 +128,16 @@ bool Renderer::Impl::FsrResolved(const Target& scene, bool gl_clip) {
     f.fov = 2.f * std::atan(std::abs(c.projection_w / c.projection_y));
     if (!(f.near_plane > 0 && f.far_plane > f.near_plane && f.fov > 0)) return false;
     const u32 flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | (infinite ? FFX_UPSCALE_ENABLE_DEPTH_INFINITE : 0);
-    if (!f.context || f.desc.maxRenderSize.width != scene.w || f.desc.maxRenderSize.height != scene.h || f.desc.flags != flags) {
+    if (const u32 gen = Gow3::Extras::FsrVersionGeneration(); gen != f.version_gen) {  // the menu's Version row, live
+        f.version_gen = gen;
+        const std::string name = Gow3::Extras::FsrVersion();
+        const auto& versions = FsrVersions();
+        const auto it = std::ranges::find(versions, name, &FsrVersion::name);
+        f.wanted = it != versions.end() ? it->id : 0;
+        if (it == versions.end() && name != "auto") Gow3::Log(std::format("FSR: version {} is not offered for this GPU; the SDK picks one", name));
+    }
+    if (!f.context || f.desc.maxRenderSize.width != scene.w || f.desc.maxRenderSize.height != scene.h || f.desc.flags != flags ||
+        f.created_with != f.wanted) {
         if (f.context) {
             { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
             destroy_context(&f.context, nullptr);
@@ -109,7 +147,16 @@ bool Renderer::Impl::FsrResolved(const Target& scene, bool gl_clip) {
         f.desc.maxRenderSize = {scene.w, scene.h};
         f.desc.maxUpscaleSize = {dlaa.out_w, dlaa.out_h};
         f.desc.flags = flags;
-        if (const auto rc = create_context(&f.context, &f.desc.header, nullptr); rc != FFX_API_RETURN_OK) {
+        ffxOverrideVersion forced{{FFX_API_DESC_TYPE_OVERRIDE_VERSION}, f.wanted};
+        f.version.header.pNext = f.wanted ? &forced.header : nullptr;
+        auto rc = create_context(&f.context, &f.desc.header, nullptr);
+        if (rc != FFX_API_RETURN_OK && f.wanted) {
+            Gow3::Log(std::format("FSR: the selected version failed to start ({}); the SDK picks one", rc));
+            f.version.header.pNext = nullptr, f.wanted = 0;
+            rc = create_context(&f.context, &f.desc.header, nullptr);
+        }
+        f.version.header.pNext = nullptr, f.created_with = f.wanted;
+        if (rc != FFX_API_RETURN_OK) {
             Gow3::Log(std::format("FSR disabled: Vulkan context creation failed ({})", rc));
             dlaa.on = false;
             return false;

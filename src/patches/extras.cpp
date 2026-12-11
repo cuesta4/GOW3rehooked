@@ -28,6 +28,9 @@ constexpr size_t kSignatureMax = 64;
 
 std::atomic<u32> g_vibration{100};
 std::atomic<DlssPreset> g_preset{Config{}.dlss_preset};
+std::mutex g_fsr_version_lock;
+std::string g_fsr_version = Config{}.fsr_version;  // g_fsr_version_lock
+std::atomic<u32> g_fsr_version_gen{0};
 alignas(64) std::atomic<u8> g_flags[kToggleCount]{};
 std::atomic<bool> g_available[kToggleCount]{};
 
@@ -400,6 +403,7 @@ constexpr ToggleBinding kBindings[]{
 void LoadFromConfig(const Config& config) {
     SetVibration(config.vibration);
     SetPreset(config.dlss_preset);
+    SetFsrVersion(config.fsr_version);
     Libraries::AudioOut::SetMuteInBackground(config.mute_in_background);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
     ImGui::Core::SetKeepMouseCursorHidden(config.keep_mouse_cursor_hidden);
@@ -411,6 +415,7 @@ void LoadFromConfig(const Config& config) {
 void WriteToConfig(Config& config) {
     config.vibration = Vibration();
     config.dlss_preset = Preset();
+    config.fsr_version = FsrVersion();
     config.mute_in_background = Libraries::AudioOut::MuteInBackground();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
     config.keep_mouse_cursor_hidden = ImGui::Core::KeepMouseCursorHidden();
@@ -433,6 +438,21 @@ DlssPreset Preset() {
 
 void SetPreset(DlssPreset preset) {
     g_preset.store(preset, std::memory_order_relaxed);
+}
+
+std::string FsrVersion() {
+    std::scoped_lock lock(g_fsr_version_lock);
+    return g_fsr_version;
+}
+
+void SetFsrVersion(std::string_view name) {
+    std::scoped_lock lock(g_fsr_version_lock);
+    g_fsr_version = name;
+    g_fsr_version_gen.fetch_add(1, std::memory_order_release);
+}
+
+u32 FsrVersionGeneration() {
+    return g_fsr_version_gen.load(std::memory_order_acquire);
 }
 
 bool Enabled(Toggle toggle) {

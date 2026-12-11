@@ -124,7 +124,7 @@ std::optional<Output> Select(SDL_Window* window, const Config& config, std::span
             const auto reported = [](float x) { return std::isfinite(x) && x > 1.f ? double(x) : 1.0; };
             const double white = reported(SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.f)) * 80.0;
             const double headroom = reported(SDL_GetFloatProperty(properties, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.f));
-            if (white > 80.0 || headroom > 1.0) hdr.paper_white = float(std::round(std::clamp(white, 80.0, 500.0)));
+            if (config.hdr_auto_paper_white && (white > 80.0 || headroom > 1.0)) hdr.paper_white = float(std::round(std::clamp(white, 80.0, 500.0)));
             if (headroom > 1.0) {
                 hdr.peak = float(std::round(std::clamp(white * headroom, 400.0, 10000.0)));
                 source = "Windows";

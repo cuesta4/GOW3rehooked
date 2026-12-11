@@ -18,6 +18,9 @@ const std::filesystem::path& PortDirectory() {
 }
 namespace Extras {  // the game's defaults: motion blur and depth of field drawn
 bool Enabled(Toggle) { return true; }
+DlssPreset Preset() { return Config{}.dlss_preset; }
+std::string FsrVersion() { return Config{}.fsr_version; }
+u32 FsrVersionGeneration() { return 0; }
 } // namespace Extras
 bool AotBuildAllowed() { return true; }  // the launch breaker is the game's
 void BeginAotBuild() {}

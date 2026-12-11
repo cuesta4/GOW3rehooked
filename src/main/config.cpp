@@ -120,6 +120,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Boolean(value, config.hdr);
         } else if (key == "hdr_auto") {
             valid = Boolean(value, config.hdr_auto);
+        } else if (key == "hdr_auto_paper_white") {
+            valid = Boolean(value, config.hdr_auto_paper_white);
         } else if (key == "hdr_paper_white") {
             valid = Nits(value, 80, 500, config.hdr_paper_white);
         } else if (key == "hdr_peak") {
@@ -132,6 +134,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Choice(value, config.fsr_quality, FsrQualityModes);
         } else if (key == "dlss_preset") {
             valid = Choice(value, config.dlss_preset, DlssPresets);
+        } else if (key == "fsr_version") {
+            if ((valid = !value.empty())) config.fsr_version = value;
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
@@ -241,6 +245,7 @@ auto ExtrasValues(const Config& config) {
         {"vibration", std::to_string(config.vibration)},
         {"mute_in_background", flag(config.mute_in_background)},
         {"dlss_preset", std::string(DlssPresets[size_t(config.dlss_preset)])},
+        {"fsr_version", config.fsr_version},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
         {"bloom", flag(config.bloom)},
@@ -275,7 +280,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         {"display_mode", std::string(DisplayModes[size_t(config.display_mode)])}, {"vrr", flag(config.vrr)},
         {"vsync", std::string(VSyncModes[size_t(config.vsync)])},
         {"nvidia_reflex", flag(config.nvidia_reflex)}, {"hdr", flag(config.hdr)}, {"hdr_auto", flag(config.hdr_auto)},
-        {"hdr_paper_white", std::to_string(config.hdr_paper_white)}, {"hdr_peak", std::to_string(config.hdr_peak)},
+        {"hdr_auto_paper_white", flag(config.hdr_auto_paper_white)}, {"hdr_paper_white", std::to_string(config.hdr_paper_white)}, {"hdr_peak", std::to_string(config.hdr_peak)},
         {"msaa", std::to_string(config.msaa)}, {"anisotropy", std::to_string(config.anisotropy)},
         {"anti_aliasing", std::string(AntiAliasingModes[size_t(config.anti_aliasing)])},
         {"dlss_quality", std::string(DlssQualityModes[size_t(config.dlss_quality)])},

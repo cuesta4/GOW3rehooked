@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
 #include "gpu/device.h"
+#include "gpu/vk_gpu.h"
 #include "input/controller.h"
 #include "main/host.h"
 #include "orbis/core/memory.h"
@@ -20,7 +21,10 @@
 #include <chrono>
 #include <format>
 #include <stdexcept>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace Gow3::Hooks {
 namespace {
@@ -84,9 +88,12 @@ u32 restart_label_at{}, restart_return_row{};
 bool continue_available{};
 UI::GameLanguage menu_language{};
 
-enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, Msaa, Filtering, PostEffects, Scaler,
-                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, DlssQualityOption,
-                    DlssPresetOption, FsrQualityOption, OptionCount, Empty = OptionCount };
+// Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
+// quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
+enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, PaperWhite, Msaa, Filtering, AntiAliasingOption, Scaler,
+                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
+                    DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, OptionCount, Empty = OptionCount };
+enum Upscaler : u32 { kNoUpscaler, kDlss, kFsr };
 constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom};
 struct Setting {
     std::string_view label;
@@ -102,33 +109,46 @@ constexpr auto resolution_names = [] {
 }();
 constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
-    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA", "DLAA", "DLSS",
+    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, post_aa[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA"},
+    upscalers[]{"Off", "DLSS",
 #ifdef _WIN32
         "FSR",
 #endif
     },
-    fsr_quality[]{"Quality", "Balanced", "Performance", "Ultra Performance", "Native AA"},
-    dlss_quality[]{"Quality", "Balanced", "Performance", "Ultra Performance"}, dlss_presets[]{"Default", "E (CNN)", "J", "K", "L", "M"},
+    // The first entry is native resolution; the rest follow UpscaleQuality.
+    dlss_quality[]{"DLAA", "Quality", "Balanced", "Performance", "Ultra Performance"},
+    fsr_quality[]{"Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"},
+    dlss_presets[]{"Default", "Preset E (CNN)", "Preset J", "Preset K", "Preset L", "Preset M"}, auto_only[]{"Auto"},
+    paper_whites[]{
+#ifdef _WIN32
+        "Auto",  // Windows' SDR content brightness
+#endif
+        "80 nits", "100 nits", "120 nits", "140 nits", "160 nits", "180 nits", "200 nits", "220 nits", "240 nits", "260 nits", "280 nits",
+        "300 nits", "320 nits", "340 nits", "360 nits", "380 nits", "400 nits", "420 nits", "440 nits", "460 nits", "480 nits", "500 nits"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2"},
     compilation[]{"Sync", "Async"}, mechanisms[]{"JIT", "AOT"};
+constexpr u32 kPaperWhiteAuto = std::size(paper_whites) - 22;  // 1 with the Auto entry
 Setting settings[OptionCount]{
     {"Aspect Ratio", AspectRatioNames, 0, 236}, {"Resolution", {}, 0, 201}, {"Frame Rate", frame_rates, 2, 206},
     {"Display Mode", display_modes, 1, 237},
     {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260}, {"HDR10", on_off, 0, 110},
-    {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 307}, {"Post Effects", anti_aliasing, 0, 228},
+    {"Paper White", paper_whites, 0, 205},
+    {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 307}, {"Anti-Aliasing", post_aa, 0, 232},
     {"Scaler", scalers, 0, 116},
     {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
-    {"DLSS Quality", dlss_quality, 0, 220}, {"DLSS Preset", dlss_presets, 0, 201}, {"FSR Quality", fsr_quality, 0, 195}
+    {"Upscaler", upscalers, 0, 156},
+    {"Quality Mode", dlss_quality, 1, 236}, {"Preset", dlss_presets, 0, 109}, {"Quality Mode", fsr_quality, 1, 236}, {"Version", auto_only, 0, 130}
 };
 constexpr Option pages[][kRows - 1]{
-    {Aspect, Resolution, DisplayModeOption, Hdr, Fps, Vrr, Vsync, Reflex, Empty},  // the picture, then its timing
-    {Msaa, Filtering, PostEffects, DlssQualityOption, DlssPresetOption, Scaler, MotionBlur, DepthOfField, Bloom},
+    {DisplayModeOption, Hdr, PaperWhite, Fps, Vrr, Vsync, Reflex, Empty, Empty},  // the display, then its timing
+    {Aspect, Resolution, UpscalerOption, Msaa, AntiAliasingOption, Filtering, Scaler, Empty, Empty},
+    {MotionBlur, DepthOfField, Bloom, Empty, Empty, Empty, Empty, Empty, Empty},  // applied live
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
-constexpr std::string_view page_names[]{"Display", "Graphics", "Other"};
-constexpr float page_widths[]{198.f, 234.f, 181.f};
+constexpr std::string_view page_names[]{"Display", "Rendering", "Effects", "Other"};
+constexpr float page_widths[]{198.f, 252.f, 196.f, 181.f};
 constexpr u32 kPageCount = std::size(pages);
 u32 row_at[kRows], page{};
 std::array<u32, OptionCount> initial_indices{};
@@ -148,7 +168,30 @@ void SetResolutionChoices() {
 
 Option RowOption(u32 row) {
     const Option option = pages[page][row];
-    return option == DlssQualityOption && settings[PostEffects].index == u32(AntiAliasing::Fsr) ? FsrQualityOption : option;
+    const u32 upscaler = settings[UpscalerOption].index;
+    if (upscaler != kNoUpscaler && option == Msaa) return upscaler == kDlss ? DlssQualityOption : FsrQualityOption;
+    if (upscaler != kNoUpscaler && option == AntiAliasingOption) return upscaler == kDlss ? DlssPresetOption : FsrVersionOption;
+    return option;
+}
+
+// The Version row lists what the FSR SDK offers this GPU (Renderer::FsrVersions, after the Vulkan device): Auto first.
+bool fsr_versions_loaded = false;
+u32 FsrVersionIndex(std::string_view name) {
+    if (!fsr_versions_loaded) return 0;
+    const auto& versions = Gpu::Renderer::FsrVersions();
+    const auto it = std::ranges::find(versions, name, &Gpu::Renderer::FsrVersion::name);
+    return it != versions.end() ? u32(it - versions.begin()) + 1 : 0;
+}
+void LoadFsrVersions() {
+    if (std::exchange(fsr_versions_loaded, true)) return;
+    static std::vector<std::string> labels;
+    static std::vector<std::string_view> values{auto_only[0]};
+    const auto& versions = Gpu::Renderer::FsrVersions();
+    labels.reserve(versions.size());  // `values` views them
+    for (const auto& v : versions)
+        values.push_back(labels.emplace_back(v.name[0] >= '0' && v.name[0] <= '9' ? "FSR " + v.name : v.name));
+    settings[FsrVersionOption].values = values;
+    settings[FsrVersionOption].index = initial_indices[FsrVersionOption] = FsrVersionIndex(Extras::FsrVersion());
 }
 
 bool Selectable(u32 row) {
@@ -156,9 +199,7 @@ bool Selectable(u32 row) {
     const Option option = RowOption(row);
     return option != Empty && (option != LazyAot || settings[Mechanism].index == u32(ShaderMechanism::Aot)) &&
            (option != Vrr || settings[DisplayModeOption].index != u32(Gow3::DisplayMode::Windowed)) &&
-           (option != Reflex || Vulkan::Get().reflex) &&
-           (option != DlssQualityOption || settings[PostEffects].index == u32(AntiAliasing::Dlss)) &&
-           (option != DlssPresetOption || settings[PostEffects].index == u32(AntiAliasing::Dlaa) || settings[PostEffects].index == u32(AntiAliasing::Dlss));
+           (option != Reflex || Vulkan::Get().reflex) && (option != PaperWhite || settings[Hdr].index);
 }
 float ValueWidth(std::string_view value) {
     constexpr std::pair<std::string_view, float> widths[]{
@@ -167,11 +208,14 @@ float ValueWidth(std::string_view value) {
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
         {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"SMAA + FAAA", 270}, {"DLAA", 110}, {"DLSS", 110}, {"FSR", 80}, {"Native AA", 173},
         {"Quality", 135}, {"Balanced", 155}, {"Performance", 210}, {"Ultra Performance", 305}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
-        {"Default", 135}, {"E (CNN)", 146}, {"J", 17}, {"K", 26}, {"L", 21}, {"M", 34},  // estimated from the widths above
+        // Estimated from the widths above.
+        {"Default", 135}, {"Preset E (CNN)", 241}, {"Preset J", 138}, {"Preset K", 147}, {"Preset L", 142}, {"Preset M", 155}, {"Auto", 86},
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);
     if (it != std::end(widths)) return it->second;
+    if (value.ends_with(" nits")) return 19.f * (value.size() - 5) + 70.f;  // digits + an estimated 70 for " nits"
+    if (value.starts_with("FSR ")) return 76.f + 17.f * (value.size() - 4);  // FSR versions: digits and dots
     return value.find_first_not_of("0123456789:x") == std::string_view::npos ? 19.f * value.size() : kMaxValueWidth;
 }
 float LocalizedWidth(std::string_view localized, std::string_view source, float width) {
@@ -203,11 +247,11 @@ void WriteRow(u32 row) {
         text = std::format("{:{}}{}{} {}/{}{}", "", padding, page ? "[ArrowSelectionL] " : "", page_name, page + 1, kPageCount,
                            page + 1 < kPageCount ? " [ArrowSelectionR]" : "");
     } else if (const Option option = RowOption(row); option != Empty) {
+        if (option == FsrVersionOption) LoadFsrVersions();
         const Setting& setting = settings[option];
         const std::string_view label = UI::Tr(setting.label.data());
         if (!Selectable(row)) {
-            const char* reason = option == Reflex ? "Unavailable" : option == Vrr ? "Full Screen only" : option == DlssQualityOption ? "DLSS only" :
-                                 option == DlssPresetOption ? "DLAA/DLSS only" : "AOT only";
+            const char* reason = option == Reflex ? "Unavailable" : option == Vrr ? "Full Screen only" : option == PaperWhite ? "HDR10 only" : "AOT only";
             text = std::format("{} ({})", label, UI::Tr(reason));
         }
         else {
@@ -231,11 +275,20 @@ Config SelectedConfig() {
     config.vsync = VSync(settings[Vsync].index);
     config.nvidia_reflex = settings[Reflex].index;
     config.hdr = settings[Hdr].index;
+    if (const u32 paper = settings[PaperWhite].index; paper != initial_indices[PaperWhite]) {  // else keep a value the list lacks
+        config.hdr_auto_paper_white = paper < kPaperWhiteAuto;
+        if (paper >= kPaperWhiteAuto) config.hdr_paper_white = 80 + 20 * (paper - kPaperWhiteAuto);
+    }
     config.msaa = MsaaLevels[settings[Msaa].index];
     config.anisotropy = AnisotropyLevels[settings[Filtering].index];
-    config.anti_aliasing = AntiAliasing(settings[PostEffects].index);
-    config.dlss_quality = UpscaleQuality(settings[DlssQualityOption].index);
-    config.fsr_quality = UpscaleQuality(settings[FsrQualityOption].index);
+    const u32 dlss_quality = settings[DlssQualityOption].index, fsr_quality = settings[FsrQualityOption].index;
+    switch (settings[UpscalerOption].index) {
+        case kDlss: config.anti_aliasing = dlss_quality ? AntiAliasing::Dlss : AntiAliasing::Dlaa; break;
+        case kFsr: config.anti_aliasing = AntiAliasing::Fsr; break;
+        default: config.anti_aliasing = AntiAliasing(settings[AntiAliasingOption].index);
+    }
+    if (dlss_quality) config.dlss_quality = UpscaleQuality(dlss_quality - 1);  // DLAA keeps the saved DLSS mode
+    config.fsr_quality = fsr_quality ? UpscaleQuality(fsr_quality - 1) : UpscaleQuality::NativeAA;
     config.scaling_filter = ScalingFilter(settings[Scaler].index);
     config.skip_intro = settings[SkipIntro].index;
     config.skip_videos = settings[SkipVideos].index;
@@ -260,12 +313,18 @@ void Configure(const Config& config) {
     settings[Vsync].index = u32(config.vsync);
     settings[Reflex].index = config.nvidia_reflex;
     settings[Hdr].index = config.hdr;
+    settings[PaperWhite].index = kPaperWhiteAuto && config.hdr_auto_paper_white ? 0 :
+        kPaperWhiteAuto + u32(std::clamp((int(config.hdr_paper_white) - 70) / 20, 0, 21));  // nearest
     settings[Msaa].index = u32(std::ranges::find(MsaaLevels, config.msaa) - MsaaLevels.begin());
     settings[Filtering].index = u32(std::ranges::find(AnisotropyLevels, config.anisotropy) - AnisotropyLevels.begin());
-    settings[PostEffects].index = u32(config.anti_aliasing);
-    settings[DlssQualityOption].index = u32(config.dlss_quality);
-    settings[FsrQualityOption].index = u32(config.fsr_quality);
+    const AntiAliasing aa = config.anti_aliasing;
+    const bool dlss = aa == AntiAliasing::Dlaa || aa == AntiAliasing::Dlss, fsr = aa == AntiAliasing::Fsr;
+    settings[UpscalerOption].index = dlss ? kDlss : fsr && std::size(upscalers) > kFsr ? kFsr : kNoUpscaler;
+    settings[AntiAliasingOption].index = dlss || fsr ? 0 : u32(aa);
+    settings[DlssQualityOption].index = aa == AntiAliasing::Dlaa ? 0 : u32(config.dlss_quality) + 1;
+    settings[FsrQualityOption].index = config.fsr_quality == UpscaleQuality::NativeAA ? 0 : u32(config.fsr_quality) + 1;
     settings[DlssPresetOption].index = u32(config.dlss_preset);
+    settings[FsrVersionOption].index = FsrVersionIndex(config.fsr_version);
     settings[Scaler].index = u32(config.scaling_filter);
     settings[MotionBlur].index = config.motion_blur;
     settings[DepthOfField].index = config.depth_of_field;
@@ -1050,20 +1109,17 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             const Option option = RowOption(row);
             Setting& setting = settings[option];
             setting.index = (setting.index + (forward ? 1 : u32(setting.values.size()) - 1)) % u32(setting.values.size());
-            WriteRow(row);
-            if (option == Aspect) {
-                SetResolutionChoices();
-                WriteRow(row + 1);
-            }
+            if (option == Aspect) SetResolutionChoices();
             if (option == Resolution) resolution_choices[settings[Aspect].index] = setting.index;
-            if (option == Mechanism) WriteRow(row + 2); // Lazy AOT, greyed out unless AOT
-            if (option == DisplayModeOption) WriteRow(row + 1); // VRR, greyed out when windowed
-            if (option == PostEffects) WriteRow(row + 1), WriteRow(row + 2); // Quality and preset depend on the temporal mode
+            // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows.
+            if (option == Aspect || option == Mechanism || option == DisplayModeOption || option == Hdr || option == UpscalerOption) WriteRows();
+            else WriteRow(row);
             // Applied live: no restart.
             const bool toggle = option >= MotionBlur && option <= Bloom;
             if (toggle) Extras::SetEnabled(graphics_toggles[option - MotionBlur], setting.index != 0);
             if (option == DlssPresetOption) Extras::SetPreset(DlssPreset(setting.index));
-            if (toggle || option == DlssPresetOption) initial_indices[option] = setting.index, Extras::Save();
+            if (option == FsrVersionOption) Extras::SetFsrVersion(setting.index ? Gpu::Renderer::FsrVersions()[setting.index - 1].name : "auto");
+            if (toggle || option == DlssPresetOption || option == FsrVersionOption) initial_indices[option] = setting.index, Extras::Save();
             if (DebugEnabled()) Log(std::format("Title menu: {} = {}", setting.label, setting.values[setting.index]));
         }
         return;

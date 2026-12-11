@@ -151,7 +151,10 @@ public:
     void SetAnisotropy(unsigned level);
     void SetMotionBlurFrameTime(float seconds);
     void SetSmaa(bool on);  // SMAA on the scene right after its resolve (smaa.cpp)
-    static bool LoadFsr();
+    static bool LoadFsr();  // once; false without the DLL (logged)
+    // The upscaler versions the FSR SDK offers this device, in its order (empty without the DLL). Needs the Vulkan device.
+    struct FsrVersion { std::uint64_t id; std::string name; };
+    static const std::vector<FsrVersion>& FsrVersions();
     void SetTemporalAA(const Gow3::Config& config);
 
     // ---- Guest memory, occlusion queries and display surfaces ----

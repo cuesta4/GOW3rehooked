@@ -133,13 +133,14 @@ The game supports 16:9, 16:10, 21:9, 32:9, 4:3 and 5:4. Wider screens show more 
 
 The game's default is 2x MSAA and trilinear texture filtering. You can go up to 4x MSAA or turn it off for better performance. For textures, you can use 4x to 16x anisotropic filtering in place of the original trilinear.
 
-From the title menu, open **Rehooked → Graphics → Post Effects** to choose SMAA for the 3D scene, CMAA2 or Fast Adaptive AA for the finished image, or SMAA + FAAA to apply both SMAA and Fast Adaptive AA.
+From the title menu, open **Rehooked → Rendering → Anti-Aliasing** to choose SMAA for the 3D scene, CMAA2 or Fast Adaptive AA for the finished image, or SMAA + FAAA to apply both SMAA and Fast Adaptive AA.
 
-On NVIDIA RTX GPUs, **DLAA** anti-aliases the 3D scene at the selected resolution, and **DLSS** renders it below the selected resolution (set by **DLSS Quality**) and reconstructs it up to it. Both need NVIDIA's `nvngx_dlss.dll`, which Rehooked does not include: download it from the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel) and place it in the game folder, next to `gow3.exe`.
+**Rendering → Upscaler** replaces MSAA and Anti-Aliasing with a temporal upscaler, and those two rows then show its **Quality Mode** and its **Preset** (DLSS) or **Version** (FSR):
 
-**Rehooked → Graphics** also lets you toggle **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
+- **DLSS** (NVIDIA RTX) renders the 3D scene below the selected resolution and reconstructs it up to it; its **DLAA** mode stays at the selected resolution. It needs NVIDIA's `nvngx_dlss.dll`, which Rehooked does not include: download it from the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel) and place it in the game folder, next to `gow3.exe`.
+- **FSR** (Windows) uses AMD's Vulkan upscaler. Place [`amd_fidelityfx_upscaler_vk.dll`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll) next to `gow3.exe`. With Version on Auto, the SDK picks FSR 4 on supported hardware and FSR 3.1 elsewhere. Check `_rehooked_/gow3.log` for the active version. If the DLL is missing, the game keeps the selected resolution and MSAA setting.
 
-On Windows, **FSR** uses AMD's Vulkan upscaler. Place [`amd_fidelityfx_upscaler_vk.dll`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll) next to `gow3.exe`, then select **Post Effects → FSR**. The SDK picks FSR 4 on supported hardware and FSR 3.1 elsewhere. Check `_rehooked_/gow3.log` for the active version. If the DLL is missing, the game keeps the selected resolution and MSAA setting.
+**Rehooked → Effects** toggles **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
 
 When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1 to enlarge and Lanczos 2 to shrink (better).
 
@@ -255,28 +256,39 @@ Defaults are in bold.
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | The shape of the picture. |
-| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | The resolution the game renders at. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. |
 | Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest. |
 | HDR10 | **Off**, On | Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display. |
+| Paper White | **Auto** (Windows), 80–500 nits | How bright the game's white is in HDR10. Auto follows the SDR content brightness set in Windows. Higher values make the whole picture brighter; highlights still stop at the display's peak. |
 | Frame Rate | 30, 40, **60**, 120, 240, 480 FPS | The game runs at 30, 40, 60, 120, 240 or 480 FPS with deltatime. Higher FPS needs more CPU and GPU power. |
 | VRR | **Off**, On | For G-SYNC and FreeSync displays, in full screen. The display runs at its highest refresh rate and follows the game FPS. |
 | VSync | **FIFO**, Mailbox, Off | FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless. |
 | NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex. |
 
-On Windows, HDR10 uses the display's reported brightness when available. On Linux, or with `hdr_auto=false`
+On Windows, HDR10 uses the display's reported peak brightness when available. On Linux, or with `hdr_auto=false`
 in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr_peak` (400–10,000 nits, default 1000).
+A Paper White value other than Auto keeps the reported peak and sets `hdr_auto_paper_white=false`.
 
-### Graphics
+### Rendering
 
 | Option | Choices | What it does |
 | --- | --- | --- |
-| MSAA | Off, **2x**, 4x | Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
+| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | The shape of the picture. |
+| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | The output resolution. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. With an upscaler, the 3D scene renders below it and is reconstructed up to it. |
+| Upscaler | **Off**, DLSS, FSR (Windows) | Replaces MSAA and Anti-Aliasing with temporal reconstruction of the 3D scene (see [Image quality](#image-quality)). |
+| MSAA | Off, **2x**, 4x | Without an upscaler. Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
+| Anti-Aliasing | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA | Without an upscaler. SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. |
+| Quality Mode | DLSS: DLAA, **Quality**, Balanced, Performance, Ultra Performance<br>FSR: Native AA, **Quality**, Balanced, Performance, Ultra Performance | With an upscaler, in place of MSAA. DLAA and Native AA keep the selected resolution. The others render each dimension at about 67%, 58%, 50% or 33% of it. |
+| Preset | DLSS: Default, Preset E (CNN), J, K, L, **M** | With DLSS, in place of Anti-Aliasing; applies immediately. M and L are the newest and the most stable, and cost much more GPU time on RTX 20 and 30 series cards. K is lighter but can show a faint grid in dark areas. E is the older, lightest model. |
+| Version | FSR: **Auto**, then the versions the SDK offers your GPU | With FSR, in place of Anti-Aliasing; applies immediately. Auto lets the SDK pick the best your GPU supports. |
 | Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost. |
-| Post Effects | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA, DLAA, DLSS, FSR (Windows) | SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. DLAA and DLSS (NVIDIA RTX) replace MSAA and need `nvngx_dlss.dll` next to `gow3.exe` (see [Image quality](#image-quality)). |
-| DLSS Quality | **Quality**, Balanced, Performance, Ultra Performance | How far below the selected resolution DLSS renders the 3D scene: two thirds, 58%, half or one third. Only used when Post Effects is DLSS. |
-| FSR Quality | **Quality**, Balanced, Performance, Ultra Performance, Native AA | FSR replaces MSAA. The first four modes render each dimension at 67%, 59%, 50% or 33% of the selected resolution. Native AA runs at full resolution. |
 | Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail. |
+
+### Effects
+
+These apply immediately.
+
+| Option | Choices | What it does |
+| --- | --- | --- |
 | Motion Blur | **On**, Off | The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU. |
 | Depth of Field | **On**, Off | Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU. |
 | Bloom | **On**, Off | Adds a glow around bright areas. Off costs a little less GPU. The game's menus keep bloom so their text stays legible. |
