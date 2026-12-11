@@ -249,6 +249,7 @@ jobs:
           }
           # The shader variants of a full playthrough: the first AOT preparation starts with them.
           Copy-Item assets/shader_cache/recipes-hash2-aes.bin "$package/_rehooked_/shader_cache"
+          Copy-Item -LiteralPath assets/textures -Destination "$package/_rehooked_" -Recurse -Force
           Set-Content -LiteralPath "$package/licenses/THIRD-PARTY-NOTICES.txt" -Value $notices -Encoding utf8
           $binaries = if ($env:VARIANT -eq 'ivybridge') { 'build/ivybridge' } else { 'build' }
           $suffix = if ($env:VARIANT -eq 'ivybridge') { '-AVX1' } else { '' }

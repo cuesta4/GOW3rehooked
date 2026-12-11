@@ -66,7 +66,7 @@ Only use the AVX1 build if your CPU doesn't meet the requirements for the standa
    ├── gow3.exe
    ├── gow3_debug.cmd
    ├── licenses\
-   └── _rehooked_\      the shader recipes; everything else is created on first launch
+   └── _rehooked_\      shader recipes, upscaler libraries and Controller Display images
    ```
 
 3. Run `gow3.exe`. The first few launches may show the [shader preparation screen](#shaders-prepared-in-advance).
@@ -213,17 +213,17 @@ In **Options → Controls → Remap Controls**, **Controller Prompts** defaults 
 
 Rehooked builds the new prompts from your game files on first launch.
 
-**Controller Display** also follows Controller Prompts. To change the center illustration, put any of these transparent PNGs in `_rehooked_/textures/controllers/` before launching the game. Rehooked fits the visible artwork into the original frame and switches images as you play.
+**Controller Display** follows the same saved setting. In **AUTO**, using a different device switches the buttons and center illustration together, even while the screen is open. The ZIP includes the keyboard and Xbox illustrations in `_rehooked_/textures/`. Rehooked fits each transparent PNG into the original frame.
 
 | File | Used for |
 | --- | --- |
-| `keyboard.png` | Keyboard and mouse |
-| `dualsense.png` | DualSense, or forced PlayStation with no PlayStation controller detected |
-| `xbox_one.png` | Xbox One and other Xbox-style controllers |
-| `xbox_series.png` | Xbox Series when the driver exposes its model |
-| `switch_pro.png` | Switch Pro in Auto mode. Button prompts still use the Xbox layout. |
+| `keyboard.png` | Keyboard and mouse, or forced PC |
+| `xbox_one.png` | Xbox One |
+| `xbox_series.png` | Xbox 360, Xbox Series, generic gamepads, or forced Xbox |
+| `dualsense.png` (optional) | DualSense, or forced PlayStation |
+| `switch_pro.png` (optional) | Switch Pro in Auto mode. Button prompts still use the Xbox layout. |
 
-DualShock controllers keep the original illustration. Either Xbox image can cover both models. If no matching image loads, the original stays in place. Restart the game after changing the files.
+In Auto, DualShock controllers keep the original illustration. Either Xbox image can cover both variants. If no matching image loads, the game uses the original. PNG files are read at launch.
 
 #### Tools
 
@@ -385,7 +385,7 @@ If you are asked for a more detailed capture, add `--debug=2` to the debug launc
 
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4) team, for the PS4 kernel, system library and loader work the system layer is built on.
 - kvicken, for the original resolution patches, extended here.
-- [StunnaStream](https://github.com/StunnaStream), for the amazing logo and the minimum requirements graphics.
+- [StunnaStream](https://github.com/StunnaStream), for the logo, minimum requirements graphics and [Xbox and keyboard illustrations](https://github.com/cuesta4/GOW3rehooked/issues/182#issuecomment-7573662091).
 - Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [NVIDIA DLSS](https://github.com/NVIDIA/DLSS), [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
 
 ## License

@@ -165,7 +165,16 @@ try {
     if ($NoUpdater) { $output = Join-Path $output 'no-updater' }
     New-Item -ItemType Directory -Path $output -Force | Out-Null
     Publish-Binaries (Join-Path $BuildDirectory 'bin') $output $Names
-    if (-not $NoDeploy -and $GameDirectory) { Publish-Binaries $output $GameDirectory $Names }
+    if (-not $NoDeploy -and $GameDirectory) {
+        Publish-Binaries $output $GameDirectory $Names
+        $textures = Join-Path $GameDirectory '_rehooked_\textures'
+        New-Item -ItemType Directory -Path $textures -Force | Out-Null
+        foreach ($png in Get-ChildItem -LiteralPath "$Root\assets\textures" -Filter '*.png' -File) {
+            if (-not (Test-Path -LiteralPath (Join-Path $textures $png.Name))) {
+                Copy-Item -LiteralPath $png.FullName -Destination $textures
+            }
+        }
+    }
     Write-Output "BUILD SUCCEEDED: $($Names -join ', ')"
     exit 0
 } catch {

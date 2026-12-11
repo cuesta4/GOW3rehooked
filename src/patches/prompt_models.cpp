@@ -470,6 +470,7 @@ void LoadControllerImages(const std::filesystem::path& dir) {
         else any = true;
     }
     if (any) textures.push_back(std::move(t));
+    else Log("Controller Display: no controller PNGs in _rehooked_/textures, keeping the original image");
 }
 
 void UploadTexture(u32 width, u32 height, u32 mips, const std::vector<u64>& objects, const std::vector<u8>& pixels) {
@@ -579,7 +580,7 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
             const bool built = BuildWad(ui_wad, wad_path);
             if (!Load(wad_path, ui_size) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
         }
-        if (loaded) LoadControllerImages(wad_path.parent_path() / "controllers");
+        if (loaded) LoadControllerImages(wad_path.parent_path());
         early = {};
     }
     return loaded ? wad_path : std::filesystem::path{};

@@ -237,7 +237,7 @@ void SetMouseCursorHidden(bool hidden) {
 // The prompts follow the device of the last input (the event thread only writes). Four changes within three seconds pin the
 // gamepad until the game closes: a pad mapped to the mouse, or both used at once, would make every prompt flicker.
 static std::atomic<bool> gamepad_prompts;
-static std::atomic<ControllerImage> gamepad_image{ControllerImage::XboxOne};
+static std::atomic<ControllerImage> gamepad_image{ControllerImage::XboxSeries};
 static ControllerImage GamepadImage(SDL_JoystickID id) {
     switch (id ? SDL_GetRealGamepadTypeForID(id) : SDL_GAMEPAD_TYPE_UNKNOWN) {
     case SDL_GAMEPAD_TYPE_PS3:
@@ -250,10 +250,10 @@ static ControllerImage GamepadImage(SDL_JoystickID id) {
             const auto product = SDL_GetGamepadProductForID(id);
             if (product == 0x0b12 || product == 0x0b13) return ControllerImage::XboxSeries;
         }
-        break;
-    default: break;
+        return ControllerImage::XboxOne;
+    case SDL_GAMEPAD_TYPE_XBOX360:
+    default: return ControllerImage::XboxSeries;
     }
-    return ControllerImage::XboxOne;
 }
 static bool IsPlayStation(ControllerImage image) {
     return image == ControllerImage::DualShock || image == ControllerImage::DualSense;
@@ -272,6 +272,9 @@ static void TrackPromptDevice(const SDL_Event& e) {
         if (!gamepad) gamepad = e.gdevice.which;
         if (!used) pad = 1;
         break;
+    case SDL_EVENT_GAMEPAD_REMAPPED:
+        if (gamepad == e.gdevice.which) gamepad_image.store(GamepadImage(gamepad), std::memory_order_relaxed);
+        return;
     case SDL_EVENT_GAMEPAD_REMOVED:
         if (gamepad == e.gdevice.which) {
             SDL_JoystickID* remaining = SDL_GetGamepads(nullptr);
@@ -307,12 +310,14 @@ Gow3::PromptStyle ControllerPrompts() { return controller_prompts.load(std::memo
 void SetControllerPrompts(Gow3::PromptStyle style) { controller_prompts.store(style, std::memory_order_relaxed); }
 Prompts EffectivePrompts() {
     using Gow3::PromptStyle;
-    const auto style = ControllerPrompts();
-    if (style == PromptStyle::PC || (style == PromptStyle::Auto && !gamepad_prompts.load(std::memory_order_relaxed)))
-        return {PromptStyle::PC, ControllerImage::Keyboard};
+    switch (ControllerPrompts()) {
+    case PromptStyle::PlayStation: return {PromptStyle::PlayStation, ControllerImage::DualSense};
+    case PromptStyle::Xbox: return {PromptStyle::Xbox, ControllerImage::XboxSeries};
+    case PromptStyle::PC: return {PromptStyle::PC, ControllerImage::Keyboard};
+    case PromptStyle::Auto: break;
+    }
+    if (!gamepad_prompts.load(std::memory_order_relaxed)) return {PromptStyle::PC, ControllerImage::Keyboard};
     const auto image = gamepad_image.load(std::memory_order_relaxed);
-    if (style == PromptStyle::PlayStation) return {style, IsPlayStation(image) ? image : ControllerImage::DualSense};
-    if (style == PromptStyle::Xbox) return {style, image == ControllerImage::XboxSeries ? image : ControllerImage::XboxOne};
     return {IsPlayStation(image) ? PromptStyle::PlayStation : PromptStyle::Xbox, image};
 }
 bool GamepadPrompts() { return EffectivePrompts().style != Gow3::PromptStyle::PC; }

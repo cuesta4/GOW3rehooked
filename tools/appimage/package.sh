@@ -14,6 +14,7 @@ package="$work/package"
 mkdir -p "$package/licenses" "$package/_rehooked_/shader_cache"
 cp "$root"/licenses/* "$package/licenses/"
 cp "$root/assets/shader_cache/recipes-hash2-aes.bin" "$package/_rehooked_/shader_cache/"
+cp -R "$root/assets/textures" "$package/_rehooked_/"
 
 for exe in gow3 gow3_debug; do
     name=GOW3rehooked
