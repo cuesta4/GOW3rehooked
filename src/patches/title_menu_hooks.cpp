@@ -86,7 +86,7 @@ UI::GameLanguage menu_language{};
 
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, Msaa, Filtering, PostEffects, Scaler,
                     MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, DlssQualityOption,
-                    DlssPresetOption, OptionCount, Empty = OptionCount };
+                    DlssPresetOption, FsrQualityOption, OptionCount, Empty = OptionCount };
 constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom};
 struct Setting {
     std::string_view label;
@@ -102,7 +102,12 @@ constexpr auto resolution_names = [] {
 }();
 constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
-    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA", "DLAA", "DLSS"},
+    msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA", "DLAA", "DLSS",
+#ifdef _WIN32
+        "FSR",
+#endif
+    },
+    fsr_quality[]{"Quality", "Balanced", "Performance", "Ultra Performance", "Native AA"},
     dlss_quality[]{"Quality", "Balanced", "Performance", "Ultra Performance"}, dlss_presets[]{"Default", "E (CNN)", "J", "K", "L", "M"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2"},
     compilation[]{"Sync", "Async"}, mechanisms[]{"JIT", "AOT"};
@@ -115,7 +120,7 @@ Setting settings[OptionCount]{
     {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
-    {"DLSS Quality", dlss_quality, 0, 220}, {"DLSS Preset", dlss_presets, 0, 201}
+    {"DLSS Quality", dlss_quality, 0, 220}, {"DLSS Preset", dlss_presets, 0, 201}, {"FSR Quality", fsr_quality, 0, 195}
 };
 constexpr Option pages[][kRows - 1]{
     {Aspect, Resolution, DisplayModeOption, Hdr, Fps, Vrr, Vsync, Reflex, Empty},  // the picture, then its timing
@@ -141,9 +146,14 @@ void SetResolutionChoices() {
     settings[Resolution].index = resolution_choices[index];
 }
 
+Option RowOption(u32 row) {
+    const Option option = pages[page][row];
+    return option == DlssQualityOption && settings[PostEffects].index == u32(AntiAliasing::Fsr) ? FsrQualityOption : option;
+}
+
 bool Selectable(u32 row) {
     if (row == kRows - 1) return true;
-    const Option option = pages[page][row];
+    const Option option = RowOption(row);
     return option != Empty && (option != LazyAot || settings[Mechanism].index == u32(ShaderMechanism::Aot)) &&
            (option != Vrr || settings[DisplayModeOption].index != u32(Gow3::DisplayMode::Windowed)) &&
            (option != Reflex || Vulkan::Get().reflex) &&
@@ -155,7 +165,7 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"SMAA + FAAA", 270}, {"DLAA", 110}, {"DLSS", 110},
+        {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"SMAA + FAAA", 270}, {"DLAA", 110}, {"DLSS", 110}, {"FSR", 80}, {"Native AA", 173},
         {"Quality", 135}, {"Balanced", 155}, {"Performance", 210}, {"Ultra Performance", 305}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 344},
         {"Default", 135}, {"E (CNN)", 146}, {"J", 17}, {"K", 26}, {"L", 21}, {"M", 34},  // estimated from the widths above
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
@@ -192,7 +202,7 @@ void WriteRow(u32 row) {
         const int padding = std::max(0, int(std::lround((page_center - width * 0.5f - left_arrow) / kSpacePixels)));
         text = std::format("{:{}}{}{} {}/{}{}", "", padding, page ? "[ArrowSelectionL] " : "", page_name, page + 1, kPageCount,
                            page + 1 < kPageCount ? " [ArrowSelectionR]" : "");
-    } else if (const Option option = pages[page][row]; option != Empty) {
+    } else if (const Option option = RowOption(row); option != Empty) {
         const Setting& setting = settings[option];
         const std::string_view label = UI::Tr(setting.label.data());
         if (!Selectable(row)) {
@@ -224,7 +234,8 @@ Config SelectedConfig() {
     config.msaa = MsaaLevels[settings[Msaa].index];
     config.anisotropy = AnisotropyLevels[settings[Filtering].index];
     config.anti_aliasing = AntiAliasing(settings[PostEffects].index);
-    config.dlss_quality = DlssQuality(settings[DlssQualityOption].index);
+    config.dlss_quality = UpscaleQuality(settings[DlssQualityOption].index);
+    config.fsr_quality = UpscaleQuality(settings[FsrQualityOption].index);
     config.scaling_filter = ScalingFilter(settings[Scaler].index);
     config.skip_intro = settings[SkipIntro].index;
     config.skip_videos = settings[SkipVideos].index;
@@ -253,6 +264,7 @@ void Configure(const Config& config) {
     settings[Filtering].index = u32(std::ranges::find(AnisotropyLevels, config.anisotropy) - AnisotropyLevels.begin());
     settings[PostEffects].index = u32(config.anti_aliasing);
     settings[DlssQualityOption].index = u32(config.dlss_quality);
+    settings[FsrQualityOption].index = u32(config.fsr_quality);
     settings[DlssPresetOption].index = u32(config.dlss_preset);
     settings[Scaler].index = u32(config.scaling_filter);
     settings[MotionBlur].index = config.motion_blur;
@@ -1035,7 +1047,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             else if (!forward && page > 0) --page;
             WriteRows();
         } else if (row < kRows - 1 && Selectable(row)) {
-            const Option option = pages[page][row];
+            const Option option = RowOption(row);
             Setting& setting = settings[option];
             setting.index = (setting.index + (forward ? 1 : u32(setting.values.size()) - 1)) % u32(setting.values.size());
             WriteRow(row);

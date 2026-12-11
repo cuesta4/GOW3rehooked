@@ -11,8 +11,8 @@
 namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
-enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa, Dlaa, Dlss };  // SMAA and DLAA/DLSS run in the renderer. CMAA2 and FAAA run in the presenter.
-enum class DlssQuality { Quality, Balanced, Performance, UltraPerformance };
+enum class AntiAliasing { None, Cmaa2, Faaa, Smaa, SmaaFaaa, Dlaa, Dlss, Fsr };  // SMAA and temporal AA run in the renderer. CMAA2 and FAAA run in the presenter.
+enum class UpscaleQuality { Quality, Balanced, Performance, UltraPerformance, NativeAA };
 enum class DlssPreset { Default, E, J, K, L, M };  // NGX render presets; Default lets the driver pick per mode
 // NVSDK_NGX_DLSS_Hint_Render_Preset values for DlssPreset.
 inline constexpr int NgxPresets[]{0, 5, 10, 11, 12, 13};
@@ -110,7 +110,8 @@ struct Config {
     unsigned hdr_paper_white = 200;          // nits
     unsigned hdr_peak = 1000;                // nits
     AntiAliasing anti_aliasing = AntiAliasing::None;
-    DlssQuality dlss_quality = DlssQuality::Quality;
+    UpscaleQuality dlss_quality = UpscaleQuality::Quality;
+    UpscaleQuality fsr_quality = UpscaleQuality::Quality;
     DlssPreset dlss_preset = DlssPreset::M;  // live (Extras): Preset K shows a grid in dark areas
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
@@ -132,20 +133,25 @@ struct Config {
     bool depth_of_field = true;
     bool bloom = true;
 };
-// NGX (DLAA/DLSS) temporally anti-aliases the single-sampled scene: the game's MSAA targets stay at 1x while it is
-// selected (the saved MSAA choice is kept and applies again with any other mode).
+// Temporal AA takes a single-sampled scene. Keep the saved MSAA choice for other modes.
 inline constexpr bool UsesNgx(const Config& c) { return c.anti_aliasing == AntiAliasing::Dlaa || c.anti_aliasing == AntiAliasing::Dlss; }
-inline constexpr unsigned EffectiveMsaa(const Config& c) { return UsesNgx(c) ? 1 : c.msaa; }
-// The size the guest renders at: the output (configured) resolution scaled down for DLSS (DLAA renders at it),
+inline constexpr bool UsesTemporalAA(const Config& c) { return UsesNgx(c) || c.anti_aliasing == AntiAliasing::Fsr; }
+inline constexpr bool Upscales(const Config& c) {
+    return c.anti_aliasing == AntiAliasing::Dlss || (c.anti_aliasing == AntiAliasing::Fsr && c.fsr_quality != UpscaleQuality::NativeAA);
+}
+inline constexpr unsigned EffectiveMsaa(const Config& c) { return UsesTemporalAA(c) ? 1 : c.msaa; }
+// The size the guest renders at: the output (configured) resolution scaled down for DLSS or FSR,
 // each side rounded to an even number. Integer ratios so VideoArenaHighByte stays constexpr.
 inline constexpr std::pair<unsigned, unsigned> RenderSize(const Config& c) {
     unsigned num = 1, den = 1;
-    if (c.anti_aliasing == AntiAliasing::Dlss) {
-        switch (c.dlss_quality) {
-            case DlssQuality::Balanced: num = 29, den = 50; break;
-            case DlssQuality::Performance: num = 1, den = 2; break;
-            case DlssQuality::UltraPerformance: num = 1, den = 3; break;
-            case DlssQuality::Quality: num = 2, den = 3; break;
+    if (Upscales(c)) {
+        const bool fsr = c.anti_aliasing == AntiAliasing::Fsr;
+        switch (fsr ? c.fsr_quality : c.dlss_quality) {
+            case UpscaleQuality::Balanced: num = fsr ? 10 : 29, den = fsr ? 17 : 50; break;
+            case UpscaleQuality::Performance: num = 1, den = 2; break;
+            case UpscaleQuality::UltraPerformance: num = 1, den = 3; break;
+            case UpscaleQuality::Quality: num = 2, den = 3; break;
+            case UpscaleQuality::NativeAA: break;
         }
     }
     const Resolution& r = Resolutions[c.resolution];
@@ -159,10 +165,11 @@ inline constexpr std::pair<unsigned, unsigned> RenderSize(const Config& c) {
 inline int NgxPerfQuality(const Config& c) {
     if (c.anti_aliasing == AntiAliasing::Dlaa) return 5;
     switch (c.dlss_quality) {
-        case DlssQuality::Balanced: return 1;
-        case DlssQuality::Performance: return 0;
-        case DlssQuality::UltraPerformance: return 3;
-        case DlssQuality::Quality: return 2;
+        case UpscaleQuality::Balanced: return 1;
+        case UpscaleQuality::Performance: return 0;
+        case UpscaleQuality::UltraPerformance: return 3;
+        case UpscaleQuality::Quality: return 2;
+        case UpscaleQuality::NativeAA: return 5;
     }
     return 5;
 }

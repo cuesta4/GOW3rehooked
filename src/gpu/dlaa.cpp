@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// DLAA (NVIDIA DLSS Super Resolution at native resolution) on the scene: its resolve (SceneResolved in
+// Temporal AA (NVIDIA DLAA/DLSS or AMD FSR) on the scene: its resolve (SceneResolved in
 // smaa.cpp) records the inputs, and the evaluation runs at the first later draw that samples the scene
 // -- the post chain -- so the transparents and particles drawn in between are in the input and neither
 // post nor HUD enters the temporal history. The output is copied back into the scene target, so the
-// draws and the present that follow consume it. With an output size above the render size (SetNgxOutput,
-// DLSS SR) NGX instead writes the host display target at output size and the scene's flip buffer is
-// redirected to it for the rest of the frame (BeginDisplayRedirect); the copy back is DLAA-only.
+// draws and the present that follow consume it. With an output size above the render size (SR),
+// the upscaler writes the host display target at output size and the scene's flip buffer is
+// redirected to it for the rest of the frame (BeginDisplayRedirect); only native AA copies back.
 //
 // NGX is loaded dynamically from the installed NVIDIA driver (the NGX core) and talks to the DLSS
 // feature library the core finds through the search paths given at initialization (the executable's
@@ -301,21 +301,24 @@ struct DlaaPush {
 static_assert(sizeof(DlaaPush) == 96);
 } // namespace
 
-void Renderer::SetDlaa(bool on) {
-    d->dlaa.on = on && d->SetupDlaa();
-    if (on && !d->dlaa.on) Gow3::Log("DLAA unavailable: its setup failed; the scene renders without DLAA");
-}
-
-void Renderer::SetNgxOutput(std::uint32_t out_w, std::uint32_t out_h, int perf_quality) {
-    d->dlaa.out_w = out_w, d->dlaa.out_h = out_h, d->dlaa.perf_quality = perf_quality;
-    d->sr_possible = d->dlaa.on && out_w && out_h && perf_quality != kPerfQualityDlaa;  // DLAA and native never redirect
+void Renderer::SetTemporalAA(const Gow3::Config& config) {
+    auto& aa = d->dlaa;
+    const auto& out = Gow3::Resolutions[config.resolution];
+    aa.out_w = out.width, aa.out_h = out.height;
+    if (config.anti_aliasing == Gow3::AntiAliasing::Fsr) d->SetupFsr();
+    else {
+        if (!d->SetupNgx()) return;
+        aa.perf_quality = Gow3::NgxPerfQuality(config);
+    }
+    aa.on = d->SetupMotion();
+    d->sr_possible = aa.on && Gow3::Upscales(config);
 }
 
 void Renderer::SetDlaaCamera(const Gow3::DlaaCapture::Snapshot& camera) {
     if (!d->stats.replay) d->dlaa.camera = camera;
 }
 
-bool Renderer::Impl::SetupDlaa() {
+bool Renderer::Impl::SetupNgx() {
     if (dlaa.ngx) return dlaa.on;  // already attempted (success keeps `on`; failure stays off)
     auto* const ngx = new NgxState{};
     const auto fail = [&](const std::string& why) {
@@ -380,38 +383,52 @@ bool Renderer::Impl::SetupDlaa() {
     if (NgxFailed(ngx->allocate_parameters(&ngx->params)) || !ngx->params)
         return fail("NGX parameter allocation failed; DLAA is off");
     dlaa.ngx = ngx;
+    Gow3::Log("DLAA: NVIDIA NGX Super Resolution available; the DLAA feature engages at the first scene resolve");
+    return true;
+}
+
+bool Renderer::Impl::SetupMotion() {
+    const auto fail = [](const char* why) { Gow3::Log(why); return false; };
     // The motion pipeline (dlaa/motion.comp): sampled depth in, storage motion out, matrices by push constant.
     constexpr VkDescriptorType kSampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kStorage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const VkDescriptorSetLayoutBinding bindings[]{{0, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {1, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-                                                  {2, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+                                                  {2, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {3, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                                  {4, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {5, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
     const VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (u32)std::size(bindings), bindings};
-    if (vkCreateDescriptorSetLayout(dev, &sci, nullptr, &dlaa.set) != VK_SUCCESS) return fail("DLAA motion descriptor layout failed; DLAA is off");
+                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, dlaa.fsr ? 6u : 3u, bindings};
+    if (vkCreateDescriptorSetLayout(dev, &sci, nullptr, &dlaa.set) != VK_SUCCESS) return fail("Temporal AA disabled: motion descriptor layout failed");
     const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DlaaPush)};
     const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlaa.set, 1, &pc};
-    if (vkCreatePipelineLayout(dev, &lci, nullptr, &dlaa.layout) != VK_SUCCESS) return fail("DLAA motion pipeline layout failed; DLAA is off");
+    if (vkCreatePipelineLayout(dev, &lci, nullptr, &dlaa.layout) != VK_SUCCESS) return fail("Temporal AA disabled: motion pipeline layout failed");
     constexpr u32 kMotionSpv[]{
 #include "dlaa_motion_spv.inc"
     };
-    const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kMotionSpv), kMotionSpv};
-    VkShaderModule mod = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(dev, &mi, nullptr, &mod) != VK_SUCCESS) return fail("DLAA motion shader failed; DLAA is off");
-    VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
-    pci.layout = dlaa.layout;
-    const VkResult created = vkCreateComputePipelines(dev, pipeline_cache, 1, &pci, nullptr, &dlaa.motion);
-    vkDestroyShaderModule(dev, mod, nullptr);
-    if (created != VK_SUCCESS) return fail("DLAA motion pipeline failed; DLAA is off");
+    constexpr u32 kReactiveSpv[]{
+#include "fsr_motion_spv.inc"
+    };
+    const auto make = [&](std::span<const u32> spv, VkPipeline& pipeline) {
+        const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size_bytes(), spv.data()};
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(dev, &mi, nullptr, &mod) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
+        pci.layout = dlaa.layout;
+        const VkResult created = vkCreateComputePipelines(dev, pipeline_cache, 1, &pci, nullptr, &pipeline);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return created == VK_SUCCESS;
+    };
+    if (!make(kMotionSpv, dlaa.motion)) return fail("Temporal AA disabled: motion pipeline creation failed");
+    if (dlaa.fsr && !make(kReactiveSpv, dlaa.motion_reactive)) Gow3::Log("FSR: reactive mask pipeline unavailable");
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
-    if (vkCreateSampler(dev, &si, nullptr, &dlaa.point) != VK_SUCCESS) return fail("DLAA sampler failed; DLAA is off");
-    Gow3::Log("DLAA: NVIDIA NGX Super Resolution available; the DLAA feature engages at the first scene resolve");
+    if (vkCreateSampler(dev, &si, nullptr, &dlaa.point) != VK_SUCCESS) return fail("Temporal AA disabled: sampler creation failed");
     return true;
 }
 
 void Renderer::Impl::DestroyDlaa() {
     Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
+    if (dlaa.fsr) DestroyFsr();
     if (dlaa.mv.img) FreeImage(dlaa.mv);
     if (dlaa.output.img) FreeImage(dlaa.output);
     if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
@@ -424,6 +441,7 @@ void Renderer::Impl::DestroyDlaa() {
     }
     dlaa.mb_src_base = dlaa.mb_out_base = 0;
     vkDestroyImageView(dev, dlaa.depth_view, nullptr);
+    vkDestroyPipeline(dev, dlaa.motion_reactive, nullptr);
     vkDestroyPipeline(dev, dlaa.motion, nullptr);
     vkDestroySampler(dev, dlaa.point, nullptr);
     vkDestroyPipelineLayout(dev, dlaa.layout, nullptr);
@@ -443,7 +461,7 @@ void Renderer::Impl::BeginDlaaFrame() {
         dlaa.pending = {};
         if (!dlaa.logged_no_anchor) {
             dlaa.logged_no_anchor = true;
-            Gow3::Log("DLAA: a submission resolved the scene but never sampled it afterwards; DLAA skipped it");
+            Gow3::Log("Temporal AA skipped: the resolved scene was never sampled");
         }
     }
     if (stats.replay) return;
@@ -503,7 +521,7 @@ void Renderer::Impl::BeginDlaaVelocityPass(const Target& velocity) {
     if (fresh) ToGeneral(cmd, out.t.img, VK_IMAGE_ASPECT_COLOR_BIT);
     const VkClearColorValue clear{};
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    TempLabel(cmd, "DLAA object motion clear");
+    TempLabel(cmd, "Temporal AA object motion clear");
     vkCmdClearColorImage(cmd, out.t.img, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
     TempLabelEnd(cmd);
     Barrier(cmd);
@@ -528,7 +546,7 @@ void Renderer::Impl::DlaaUnknownVelocityDraw(u64 vs, u64 ps) {
     std::scoped_lock guard(lock);
     if (seen.size() >= 32 || std::find(seen.begin(), seen.end(), std::pair{vs, ps}) != seen.end()) return;
     seen.push_back({vs, ps});
-    Gow3::Log(std::format("DLAA: VelocityPass draw with shaders outside the object-motion list (vs {:016x}, ps {:016x}); "
+    Gow3::Log(std::format("Temporal AA: VelocityPass draw with shaders outside the object-motion list (vs {:016x}, ps {:016x}); "
                           "its pixels keep the camera motion", vs, ps));
 }
 
@@ -537,8 +555,6 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     // as itself until its evaluation redirects it (Redirects).
     if (!dlaa.walk_resolved || dlaa.resolved_base != scene.base) dlaa.walk_resolved = true, dlaa.resolved_base = scene.base, RedirectChanged();
     if (stats.trace || stats.replay) return;  // diagnostics replay a frame as recorded; DLAA stays out of it
-    auto* const ngx = static_cast<NgxState*>(dlaa.ngx);
-    if (!ngx || !ngx->params) return;
     if (scene.fmt != VK_FORMAT_R8G8B8A8_UNORM && scene.fmt != VK_FORMAT_R8G8B8A8_SRGB) return;
     const auto& camera = dlaa.camera;
     if (dlaa.have_last && dlaa.last_seq == camera.seq) return;
@@ -547,7 +563,7 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     if (!camera.seq) {
         if (!dlaa.logged_no_snap) {
             dlaa.logged_no_snap = true;
-            Gow3::Log("DLAA: no camera snapshot for this frame; the scene renders without DLAA");
+            Gow3::Log("Temporal AA skipped: no camera snapshot for this frame");
         }
         return;
     }
@@ -562,18 +578,19 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     if (!z) {
         if (!dlaa.logged_no_depth) {
             dlaa.logged_no_depth = true;
-            Gow3::Log(std::format("DLAA: no resolved single-sampled depth at the scene resolve (db {:#x}); DLAA skipped", db_base));
+            Gow3::Log(std::format("Temporal AA skipped: no single-sampled scene depth (db {:#x})", db_base));
         }
         return;
     }
     static bool logged_depth = false;
     if (!logged_depth) {
         logged_depth = true;
-        Gow3::Log(std::format("DLAA: depth for NGX is {:#x} ({}x{}, format {}, {} samples, via {})", z->base, z->w, z->h, int(z->fmt), z->samples,
+        Gow3::Log(std::format("Temporal AA: depth is {:#x} ({}x{}, format {}, {} samples, via {})", z->base, z->w, z->h, int(z->fmt), z->samples,
                               bound == z ? "the resolve draw's depth" : "its DB target"));
     }
     // Evaluated at the first draw that samples the scene (DlaaEvaluate, from Draw): the transparents and particles drawn
     // over it until then belong to the input, and no jittered pixel reaches the post chain or the HUD unresolved.
+    if (dlaa.fsr && !FsrResolved(scene, gl_clip)) return;
     dlaa.pending = {&scene, z, gl_clip};
 }
 
@@ -583,16 +600,13 @@ void Renderer::Impl::DlaaEvaluate() {
     const Target* const z = p.depth;
     const bool gl_clip = p.gl_clip;
     auto* const ngx = static_cast<NgxState*>(dlaa.ngx);
-    if (!ngx || !ngx->params) return;
     const auto& camera = dlaa.camera;
     DlaaPush push{};
     if (!Reproject(camera.cur, camera.prev, push.reprojection)) {
-        ngx->Fail("the current view-projection is not invertible; DLAA skipped this frame");
+        if (ngx) ngx->Fail("the current view-projection is not invertible; DLAA skipped this frame");
         return;
     }
-    // SR when an output size is set and differs from the render size: NGX writes the display target at output
-    // size (no copy back, BeginDisplayRedirect below), DLAA writes `output` here. The feature is made for
-    // render -> output and recreated when the render size, output size or quality changes.
+    // Upscaling writes the display target directly. Native AA uses a separate output at scene size.
     const bool sr = dlaa.SrActive(scene.w, scene.h);
     const u32 out_w = sr ? dlaa.out_w : scene.w, out_h = sr ? dlaa.out_h : scene.h;
     const int perf = sr ? dlaa.perf_quality : kPerfQualityDlaa;
@@ -600,17 +614,18 @@ void Renderer::Impl::DlaaEvaluate() {
     const u32 want_size = scene.w | scene.h << 16;
     bool fresh_images = false;
     // The flip buffers differ in format (UNORM and SRGB images); the output is UNORM for both, so only the size matters.
-    if (dlaa.size != want_size || !dlaa.mv.img || !dlaa.output.img) {
+    if (dlaa.size != want_size || !dlaa.mv.img || (!sr && !dlaa.output.img)) {
         for (Tex* t : {&dlaa.mv, &dlaa.output})
             if (t->img) graves.own.push_back(*t), *t = {};
         constexpr VkImageUsageFlags kOut = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         dlaa.mv = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
-        dlaa.output = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, 1, 1,
-                                VK_SAMPLE_COUNT_1_BIT, kOut, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
-        if (!dlaa.mv.img || !dlaa.output.img) {
-            ngx->Fail("DLAA image allocation failed; DLAA is off");
+        if (!sr)
+            dlaa.output = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, 1, 1,
+                                    VK_SAMPLE_COUNT_1_BIT, kOut, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+        if (!dlaa.mv.img || (!sr && !dlaa.output.img)) {
+            Gow3::Log("Temporal AA disabled: image allocation failed");
             dlaa.on = false;
             return;
         }
@@ -621,26 +636,29 @@ void Renderer::Impl::DlaaEvaluate() {
         dlaa.depth_view = View(z->t.img, VK_IMAGE_VIEW_TYPE_2D, z->fmt, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, {}, z->t.usage);
         dlaa.depth_view_base = z->base, dlaa.depth_view_img = z->t.img;
         if (!dlaa.depth_view) {
-            ngx->Fail("DLAA sampled depth view creation failed; DLAA is off");
+            Gow3::Log("Temporal AA disabled: sampled depth view creation failed");
             dlaa.on = false;
             return;
         }
     }
     EndRendering(true);  // the scene's writes before the reads below, and out of the open pass
-    if (fresh_images) ToGeneral(cmd, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT), ToGeneral(cmd, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (fresh_images) {
+        ToGeneral(cmd, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!sr) ToGeneral(cmd, dlaa.output.img, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     if (sr) {
         display = DisplayTarget(scene);
         if (!display || !display->t.img) {
-            ngx->Fail("the DLSS SR display target is unavailable; DLSS is off");
+            Gow3::Log("Temporal AA disabled: display target unavailable");
             dlaa.on = false;
             Barrier(cmd, true);
             return;
         }
     }
     bool created = false;
-    const int preset_value = Gow3::NgxPresets[size_t(Gow3::Extras::Preset())];  // a menu change recreates the feature
-    if (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h || dlaa.feat_out_w != out_w || dlaa.feat_out_h != out_h || dlaa.feat_quality != perf ||
-                dlaa.feat_preset != preset_value) {
+    const int preset_value = ngx ? Gow3::NgxPresets[size_t(Gow3::Extras::Preset())] : 0;  // a menu change recreates the feature
+    if (ngx && (!dlaa.feature || dlaa.feat_w != scene.w || dlaa.feat_h != scene.h || dlaa.feat_out_w != out_w || dlaa.feat_out_h != out_h || dlaa.feat_quality != perf ||
+                dlaa.feat_preset != preset_value)) {
         if (ngx->feature) {
             { std::scoped_lock lock(*queue_lock); vkDeviceWaitIdle(dev); }
             ngx->release_feature(ngx->feature);
@@ -723,34 +741,44 @@ void Renderer::Impl::DlaaEvaluate() {
         push.has_objects = dlaa.velocity_base != 0;
         vkCmdPushConstants(cmd, dlaa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push), dyn.pushed = false;
         constexpr VkImageLayout g = VK_IMAGE_LAYOUT_GENERAL;
+        const bool mask = dlaa.reactive.img != VK_NULL_HANDLE;
+        const VkImageView color = mask ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
+        if (mask && !color) return;
         const VkDescriptorImageInfo in[]{{dlaa.point, dlaa.depth_view, g}, {VK_NULL_HANDLE, dlaa.mv.view, g},
-                                         {dlaa.point, push.has_objects ? dlaa.objects.t.view : dlaa.depth_view, g}};
+                                         {dlaa.point, push.has_objects ? dlaa.objects.t.view : dlaa.depth_view, g},
+                                         {dlaa.point, dlaa.opaque.view, g}, {dlaa.point, color, g}, {VK_NULL_HANDLE, dlaa.reactive.view, g}};
         VkWriteDescriptorSet w[std::size(in)];
-        for (u32 b = 0; b < std::size(in); ++b)
+        const u32 count = mask ? 6 : 3;
+        for (u32 b = 0; b < count; ++b)
             w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
-                    b == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
-        TempLabel(cmd, "DLAA motion");
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.motion);
-        PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, (u32)std::size(w), w);
+                    b == 1 || b == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
+        TempLabel(cmd, mask ? "FSR motion and reactive mask" : "Temporal AA motion");
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mask ? dlaa.motion_reactive : dlaa.motion);
+        PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, count, w);
         vkCmdDispatch(cmd, (scene.w + 7) / 8, (scene.h + 7) / 8, 1);
         TempLabelEnd(cmd);
     }
-    Barrier(cmd);  // the motion writes before NGX reads them
-    const VkImageView color_view = scene.fmt == VK_FORMAT_R8G8B8A8_SRGB ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : scene.t.view;
-    // NGX evaluation: render resolution in, output resolution out in SR (native in DLAA), the applied jitter in
-    // render pixels, history kept unless reset (feature creation -- an output-size change recreates it -- or a cut).
+    Barrier(cmd);  // motion writes before temporal reconstruction
+    // Both backends reset history on creation, skipped frames and camera cuts.
     const bool reset = created || !dlaa.have_last || camera.seq != dlaa.last_seq + 1 || !MatricesNear(camera.prev, dlaa.last_cur);
     if (reset && !created && dlaa.have_last) {  // a reset rebuilds the output from this frame alone: count them by cause
         const bool gap = camera.seq != dlaa.last_seq + 1;
         (gap ? dlaa.resets_gap : dlaa.resets_cut)++;
         const auto now = std::chrono::steady_clock::now();
         if (now - dlaa.resets_since >= std::chrono::seconds(2)) {
-            Gow3::Log(std::format("DLAA: history reset {} times since the last report ({} camera snapshots skipped or repeated, {} camera cuts; "
+            Gow3::Log(std::format("Temporal AA: history reset {} times since the last report ({} camera snapshots skipped or repeated, {} camera cuts; "
                                   "last: snapshot {} after {})", dlaa.resets_gap + dlaa.resets_cut, dlaa.resets_gap, dlaa.resets_cut, camera.seq, dlaa.last_seq));
             dlaa.resets_gap = dlaa.resets_cut = 0, dlaa.resets_since = now;
         }
     }
-    {
+    if (dlaa.fsr) {
+        if (!FsrEvaluate(scene, *z, sr ? display->t : dlaa.output, reset)) {
+            dlaa.on = false;
+            Barrier(cmd, true);
+            return;
+        }
+    } else {
+        const VkImageView color_view = scene.fmt == VK_FORMAT_R8G8B8A8_SRGB ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : scene.t.view;
         if (!color_view) {
             Barrier(cmd, true);
             return;
@@ -792,12 +820,12 @@ void Renderer::Impl::DlaaEvaluate() {
             return;
         }
         dlaa.eval_fails = 0, ngx->problem.clear();
-        if (!sr) {  // DLAA: the NGX output goes back into the scene; SR already wrote the display target
-            Barrier(cmd);  // the NGX writes before the copy back
-            const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
-            vkCmdCopyImage(cmd, dlaa.output.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-        }
         TempLabelEnd(cmd);
+    }
+    if (!sr) {  // Native AA copies back into the scene. SR already wrote the display target.
+        Barrier(cmd);
+        const VkImageCopy ic{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
+        vkCmdCopyImage(cmd, dlaa.output.img, VK_IMAGE_LAYOUT_GENERAL, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
     }
     if (sr) {
         Add(hz.w, display->t.img), Barrier(cmd, true);  // before what follows draws over or samples the display target

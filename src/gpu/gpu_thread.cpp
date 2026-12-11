@@ -66,11 +66,7 @@ std::atomic<u64> wait_reg_mem_addr{0};
 // The renderer, created on the GPU thread at the first submit after the window's device exists. GOW3_NULL_GPU=1 keeps
 // the GPU null (fences only). Never destroyed: process exit tears the device down.
 std::atomic<Gpu::Renderer*> live{nullptr};
-unsigned configured_anisotropy{};
-bool configured_smaa{};
-bool configured_ngx{};
-std::uint32_t configured_out_w{}, configured_out_h{};
-int configured_perf_quality{5};
+Config graphics;
 bool render_off = std::getenv("GOW3_NULL_GPU") != nullptr;
 size_t notes_logged = 0;
 
@@ -282,11 +278,12 @@ Gpu::Renderer* Renderer() {
         return nullptr;
     }
     if (DebugEnabled()) Log(Gpu::PieceHash::UsesAes() ? "Renderer piece hash: AES-NI" : "Renderer piece hash: XXH3");
-    r->SetAnisotropy(configured_anisotropy);
-    r->SetSmaa(configured_smaa);
-    if (configured_ngx && !Vulkan::Get().ngx) Log("DLAA/DLSS unavailable: the Vulkan device did not enable the NVIDIA NGX extensions");
-    r->SetDlaa(configured_ngx && Vulkan::Get().ngx);
-    r->SetNgxOutput(configured_out_w, configured_out_h, configured_perf_quality);
+    r->SetAnisotropy(graphics.anisotropy);
+    r->SetSmaa(graphics.anti_aliasing == AntiAliasing::Smaa || graphics.anti_aliasing == AntiAliasing::SmaaFaaa);
+    if (UsesNgx(graphics) && !Vulkan::Get().ngx) Log("DLAA/DLSS unavailable: the Vulkan device did not enable the NVIDIA NGX extensions");
+    else if (graphics.anti_aliasing == AntiAliasing::Fsr && !Vulkan::Get().fsr)
+        Log("FSR unavailable: the device needs Vulkan linear compute derivatives and separate depth/stencil layouts");
+    else if (UsesTemporalAA(graphics)) r->SetTemporalAA(graphics);
 #ifdef _WIN32
     GuestMemory::Install();
 #endif
@@ -325,7 +322,7 @@ FrameMemory CaptureFrameMemory() {
     if (!eboot) return f;
     const u64 delta = eboot->GetBaseAddress() - kGhidraBase;
     f.motion_blur_dt = *reinterpret_cast<const float*>(delta + 0x013cdca0);
-    if (configured_ngx) f.dlaa_camera = DlaaCapture::TakeForSubmit();
+    if (UsesTemporalAA(graphics)) f.dlaa_camera = DlaaCapture::TakeForSubmit();
     if (VideoTrace::Enabled()) {
         const auto* t = reinterpret_cast<const u32*>(delta + 0x02a794f8);
         f.video_base = (u64(t[0]) | (u64(t[1] & 0x3f) << 32)) << 8;
@@ -404,7 +401,7 @@ void Render(Gpu::Renderer& r, const std::vector<std::pair<const u32*, u32>>& buf
     if (live_cap) LiveFrame::Begin(stats);
     r.SetQueries(mem.rays, mem.rays ? mem.rays + 0x2000 : 0);
     r.SetMotionBlurFrameTime(mem.motion_blur_dt);
-    if (configured_ngx) r.SetDlaaCamera(mem.dlaa_camera);
+    if (UsesTemporalAA(graphics)) r.SetDlaaCamera(mem.dlaa_camera);
     if (LiveBoom::Wanted(LiveBoom::kRaceGuard)) LiveBoom::BeginGpuFrame(replay ? 0 : n);
     // Once Submit has staged the deferred arenas, the game may reset them (AwaitCopies).
     if (replay) {
@@ -512,9 +509,10 @@ void Run(const std::stop_token& token) {
 } // namespace
 
 // ---- Lifecycle and submission ----
-void Configure(unsigned anisotropy, bool smaa, bool ngx, std::uint32_t out_w, std::uint32_t out_h, int perf_quality) {
-    configured_anisotropy = anisotropy, configured_smaa = smaa, configured_ngx = ngx;
-    configured_out_w = out_w, configured_out_h = out_h, configured_perf_quality = perf_quality;
+void Configure(Config& config) {
+    // Decide before patching the guest resolution and MSAA, so a missing DLL leaves native rendering intact.
+    if (config.anti_aliasing == AntiAliasing::Fsr && !Gpu::Renderer::LoadFsr()) config.anti_aliasing = AntiAliasing::None;
+    graphics = config;
 }
 
 void Start() {

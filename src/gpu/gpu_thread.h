@@ -13,9 +13,10 @@ struct Surface;
 // The GPU thread: each submit is drawn by the Vulkan renderer (gpu/vk_gpu.cpp) and waited for, then its PM4 is
 // walked in order for what the guest observes in memory (fences, labels, interrupts, memory writes and copies), so labels
 // follow the GPU's work. GOW3_NULL_GPU=1 skips the drawing.
+namespace Gow3 { struct Config; }
 namespace Gow3::GpuThread {
 // ---- Lifecycle and submission ----
-void Configure(unsigned anisotropy, bool smaa, bool ngx, std::uint32_t out_w, std::uint32_t out_h, int perf_quality);
+void Configure(Config& config);
 void Start();
 // Command buffers as (address, dword count); processed asynchronously in submission order.
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);

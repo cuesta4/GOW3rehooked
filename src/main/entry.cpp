@@ -257,13 +257,11 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
         _set_invalid_parameter_handler(OnInvalidParameter);
         _set_purecall_handler(OnPureCall);
 #endif
-        const auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
+        auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
         Extras::LoadFromConfig(config);
-        GpuThread::Configure(config.anisotropy, config.anti_aliasing == AntiAliasing::Smaa || config.anti_aliasing == AntiAliasing::SmaaFaaa,
-                             UsesNgx(config), std::uint32_t(Resolutions[config.resolution].width), std::uint32_t(Resolutions[config.resolution].height),
-                             NgxPerfQuality(config));
-        if (UsesNgx(config) && config.msaa != 1)
-            Log("DLAA/DLSS: MSAA is forced to 1x while DLAA/DLSS is selected (the saved MSAA choice is kept)");
+        GpuThread::Configure(config);
+        if (UsesTemporalAA(config) && config.msaa != 1)
+            Log("Temporal AA: MSAA is forced to 1x (the saved MSAA choice is kept)");
         if (config.anti_aliasing == AntiAliasing::Dlss) {
             const auto [render_w, render_h] = RenderSize(config);
             Log(std::format("DLSS: renders at {}x{}, output {}x{} (perf quality {})", render_w, render_h,
@@ -339,10 +337,10 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             // made from its SPIR-V (all GPU-assisted validation can instrument).
             if (!std::getenv("GOW3_NO_SHADER_CACHE")) {
                 Gpu::ShaderCache::Instance().Configure(app / PortDir::ShaderCache, aot ? Gpu::CacheKind::Aot : Gpu::CacheKind::Jit);
-                // DLSS SR: the guest/display ratio a pixel shader drawing into a display target scales its position by (as
+                // Temporal SR: the guest/display ratio a pixel shader drawing into a display target scales its position by (as
                 // the renderer computes it from the display target), which its recipes rebuild with.
                 std::uint64_t sr_frag = 0;
-                if (config.anti_aliasing == AntiAliasing::Dlss) {
+                if (Upscales(config)) {
                     const auto [render_w, render_h] = RenderSize(config);
                     const float out_w = float(Resolutions[config.resolution].width), out_h = float(Resolutions[config.resolution].height);
                     if (std::uint32_t(out_w) != render_w || std::uint32_t(out_h) != render_h)

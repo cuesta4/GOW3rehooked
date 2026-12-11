@@ -203,6 +203,7 @@ jobs:
             @('Dear ImGui', 'src/externals/imgui/LICENSE.txt'),
             @('stb', 'src/externals/stb/LICENSE'),
             @('AMD FidelityFX Super Resolution 1', 'src/present/fsr/LICENSE.txt'),
+            @('AMD FSR SDK headers', 'src/externals/fidelityfx/LICENSE.txt'),
             @('Intel CMAA2, Copyright Intel Corporation', 'licenses/Apache-2.0.txt'),
             @('Fast Adaptive AA (based on NVIDIA FXAA 3.11)', 'licenses/Fast-Adaptive-AA.txt'),
             @('shaderc', "$share/shaderc/copyright"),

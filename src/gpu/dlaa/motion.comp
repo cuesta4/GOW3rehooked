@@ -11,6 +11,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D depthTex;
 layout(set = 0, binding = 1, rg16f) uniform image2D mvOut;
 layout(set = 0, binding = 2) uniform sampler2D objectMotion;
+#ifdef FSR_REACTIVE
+layout(set = 0, binding = 3) uniform sampler2D opaque;
+layout(set = 0, binding = 4) uniform sampler2D composited;
+layout(set = 0, binding = 5, r8) writeonly uniform image2D reactive;
+#endif
 layout(push_constant) uniform Push {
     mat4 reprojection; // previous view-projection times inverse of current view-projection
     vec2 size;      // render size in pixels
@@ -48,6 +53,11 @@ vec4 objectSample(vec2 uv, float depth) {
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(size.x) || px.y >= int(size.y)) return;
+#ifdef FSR_REACTIVE
+    // Color is already tone-mapped. Ignore alpha and keep soft particles partially reactive.
+    vec3 delta = abs(texelFetch(composited, px, 0).rgb - texelFetch(opaque, px, 0).rgb);
+    imageStore(reactive, px, vec4(min(0.9, max(delta.r, max(delta.g, delta.b)))));
+#endif
     float d = texelFetch(depthTex, px, 0).x;
     vec2 uv = (vec2(px) + 0.5) / size;
     if (hasObjects != 0) {

@@ -568,7 +568,7 @@ struct Renderer::Impl {
     std::unordered_map<u64, const Target*> disp_active;     // targets_lock
     std::unordered_set<u64> flip_bases;                     // targets_lock
     u64 redirect_gen = 0;                                   // atomic_ref: Redirected's per-thread answers (0: no display target yet)
-    bool sr_possible = false;                               // SetNgxOutput: DLSS SR configured (off: none of this runs)
+    bool sr_possible = false;                               // SetTemporalAA: upscaling configured (off: none of this runs)
     // Redirected's answers for this thread, rebuilt under targets_lock when redirect_gen or the thread's role changes:
     // the bases drawn redirected (`on`), the presented flip buffers a draw makes a display target for (`make`), and the
     // bases read redirected (`read`: every display target but the scene resolved and not yet evaluated -- the DLSS
@@ -1476,16 +1476,21 @@ struct Renderer::Impl {
     bool SetupSmaa();
     void ResizeSmaa();  // a frame's start
     void DestroySmaa();
-    // ---- DLAA after the scene's resolve (dlaa.cpp): NGX DLSS, native (DLAA) or upscaling from a lower render size (SR) ----
+    // ---- Temporal AA after the scene resolve (dlaa.cpp, fsr.cpp) ----
+    struct Fsr;
     struct Dlaa {
-        bool on = false;             // requested and the NGX core initialized (feature made lazily at the first resolve)
+        bool on = false;             // motion pipeline and temporal backend available
         std::atomic<u32> sr_pub_bias_bits{0};  // this submission's SR bias (bit-cast float), published at its scene resolve for the parallel blocks
         std::atomic<u32> sr_render_size{0};    // last scene's w | h << 16: the bias predictor before the next resolve
+        Fsr* fsr = nullptr;
+        Tex opaque, reactive;                         // FSR 3 only, at scene resolution
+        VkPipeline motion_reactive = VK_NULL_HANDLE;
         void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
-        u32 out_w = 0, out_h = 0;    // SetNgxOutput: the DLSS output size (0: same as the render size, DLAA)
-        int perf_quality = 5;        // SetNgxOutput: NGX PerfQualityValue (DLAA keeps 5)
+        u32 out_w = 0, out_h = 0;    // display size
+        int perf_quality = 5;        // NGX PerfQualityValue (DLAA keeps 5)
         // SR for a scene: an output size is set and differs from the scene's (render) size.
         bool SrActive(u32 w, u32 h) const { return out_w && out_h && (out_w != w || out_h != h); }
+        float MipBias(u32 w) const { return std::log2(float(w) / float(out_w)) - (fsr ? 1.f : 0.f); }
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
@@ -1525,8 +1530,13 @@ struct Renderer::Impl {
         Target mb_src{}, mb_out{};
         u64 mb_src_base = 0, mb_out_base = 0;
     } dlaa;
-    bool SetupDlaa();
     Target* EnsureSrMbTarget(Target& dst, const Target& guest);
+    bool SetupNgx();
+    bool SetupMotion();
+    void SetupFsr();
+    void DestroyFsr();
+    bool FsrResolved(const Target& scene, bool gl_clip);
+    bool FsrEvaluate(const Target& scene, const Target& depth, const Tex& output, bool reset);
     void DestroyDlaa();
     void BeginDlaaFrame();
     void BeginDlaaVelocityPass(const Target& velocity);

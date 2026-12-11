@@ -134,7 +134,7 @@ thread_local struct {
     CameraJitter offset;
 } applied_jitter;
 float dlaa_width, dlaa_height;
-u32 dlaa_phases = 32;  // Halton jitter phases: 32 at native size, more below it so each output pixel is sampled
+u32 dlaa_phases = 32;  // Halton sequence length in render frames
 constexpr u64 kGuestRenderFrame = 0x1a78024;
 
 float Halton(u32 index, u32 base) {
@@ -163,6 +163,9 @@ void PublishCameraSnapshot(u64 camera, u32 frame) {
     const bool jitter_applied = applied_jitter.camera == camera && applied_jitter.frame == frame;
     const CameraJitter jitter = jitter_applied ? applied_jitter.offset : CameraJitter{};
     DlaaCapture::Snapshot snapshot;
+    const auto* projection = reinterpret_cast<const float*>(camera + 0xc0);
+    snapshot.projection_y = projection[5], snapshot.projection_z = projection[10];
+    snapshot.projection_w = projection[11], snapshot.projection_offset = projection[14];
     std::memcpy(snapshot.cur, cur, sizeof(snapshot.cur));
     std::memcpy(snapshot.jittered, cur, sizeof(snapshot.jittered));
     std::memcpy(snapshot.prev, prev, sizeof(snapshot.prev));
@@ -624,12 +627,13 @@ void AddFrameHooks(Detours& detours, const Config& config) {
         {0x168f00, reinterpret_cast<const void*>(OnGodRaysUpdate)},
         {0x169870, reinterpret_cast<const void*>(OnGodRaysRender)},
     });
-    if (UsesNgx(config)) {
+    if (UsesTemporalAA(config)) {
         const auto [render_w, render_h] = RenderSize(config);
         dlaa_width = float(render_w);
         dlaa_height = float(render_h);
         const float ratio = float(Resolutions[config.resolution].width) / float(render_w);
-        dlaa_phases = std::max(32u, u32(std::ceil(8.f * ratio * ratio)));
+        const float phases = 8.f * ratio * ratio;
+        dlaa_phases = config.anti_aliasing == AntiAliasing::Fsr ? u32(phases) : std::max(32u, u32(std::ceil(phases)));
         constexpr u8 finalize_camera[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb};
         constexpr u8 build_projection[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00};
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,

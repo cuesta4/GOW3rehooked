@@ -52,7 +52,7 @@ void Check(VkResult result, const char* what) {
 const Device& Get() { return context; }
 std::mutex& QueueMutex() { return queue_mutex; }
 
-void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx) {
+void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) {
     u32 extension_count{};
     const auto* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!extensions) throw std::runtime_error(std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError());
@@ -251,7 +251,7 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx) {
 #endif
     const auto create = [&] {
         return Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
-                                 &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x);
+                                 &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x, fsr ? &context.fsr : nullptr);
     };
     VkResult created = create();
     if (created != VK_SUCCESS && context.ngx) {
@@ -585,7 +585,7 @@ std::string MissingFeatures(VkPhysicalDevice pd) {
 }
 
 VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* const> extensions, VkDevice* device, bool* present_wait, bool* reflex, bool* unified_layouts,
-                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x) {
+                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x, bool* fsr) {
     const auto available = DeviceExtensions(pd);
     const DynamicCaps dc = QueryDynamicCaps(pd, available);
     if (caps) *caps = dc;
@@ -651,6 +651,35 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     f12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
     f12.shaderSampledImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing = f12.scalarBlockLayout = VK_TRUE;
     f12.shaderInt8 = sup12.shaderInt8;
+    // FSR 3.1.6 uses linear quad derivatives and transitions depth independently of stencil.
+    // The ML provider also uses integer dot products and cooperative matrices where available.
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+#ifdef VK_EXT_shader_float8
+    VkPhysicalDeviceShaderFloat8FeaturesEXT fp8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+#endif
+    if (fsr) {
+        f12.shaderFloat16 = sup12.shaderFloat16;
+        f12.separateDepthStencilLayouts = sup12.separateDepthStencilLayouts;
+        f12.vulkanMemoryModel = sup12.vulkanMemoryModel;
+        f12.vulkanMemoryModelDeviceScope = sup12.vulkanMemoryModelDeviceScope;
+        f13.subgroupSizeControl = sup13.subgroupSizeControl;
+        f13.computeFullSubgroups = sup13.computeFullSubgroups;
+        f13.shaderIntegerDotProduct = sup13.shaderIntegerDotProduct;
+        const auto enable = [&](const char* name, auto& feature) {
+            if (!HasExtension(available, name)) return;
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &feature};
+            vkGetPhysicalDeviceFeatures2(pd, &query);
+            ext.push_back(name);
+            feature.pNext = dcc.pNext, dcc.pNext = &feature;
+        };
+        enable(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, derivatives);
+        *fsr = derivatives.computeDerivativeGroupLinear && f12.separateDepthStencilLayouts;
+        enable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, matrix);
+#ifdef VK_EXT_shader_float8
+        enable(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, fp8);
+#endif
+    }
     f12.storageBuffer8BitAccess = sup12.storageBuffer8BitAccess;
     f12.samplerFilterMinmax = sup12.samplerFilterMinmax;
     f12.samplerMirrorClampToEdge = sup12.samplerMirrorClampToEdge;  // tiling.comp, S#
@@ -792,7 +821,7 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     if (result != VK_SUCCESS && amd_depth_2x && (amd_depth_2x->disable_compression || amd_depth_2x->sparse_flags)) {
         *amd_depth_2x = {};
         Gow3::Log(std::format("AMD 2x depth: device creation failed with the workaround ({}). Retrying with standard features.", int(result)));
-        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps);
+        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps, nullptr, fsr);
     }
     if (requested)
         for (const char* name : ext) *requested += std::format(" {}{}", name, HasExtension(available, name) ? "" : " (MISSING)");

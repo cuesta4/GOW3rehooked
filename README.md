@@ -139,6 +139,8 @@ On NVIDIA RTX GPUs, **DLAA** anti-aliases the 3D scene at the selected resolutio
 
 **Rehooked → Graphics** also lets you toggle **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
 
+On Windows, **FSR** uses AMD's Vulkan upscaler. Place [`amd_fidelityfx_upscaler_vk.dll`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll) next to `gow3.exe`, then select **Post Effects → FSR**. The SDK picks FSR 4 on supported hardware and FSR 3.1 elsewhere. Check `_rehooked_/gow3.log` for the active version. If the DLL is missing, the game keeps the selected resolution and MSAA setting.
+
 When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1 to enlarge and Lanczos 2 to shrink (better).
 
 ### Shaders prepared in advance
@@ -271,8 +273,9 @@ in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr
 | --- | --- | --- |
 | MSAA | Off, **2x**, 4x | Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
 | Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost. |
-| Post Effects | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA, DLAA, DLSS | SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. DLAA and DLSS (NVIDIA RTX) replace MSAA and need `nvngx_dlss.dll` next to `gow3.exe` (see [Image quality](#image-quality)). |
+| Post Effects | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA, DLAA, DLSS, FSR (Windows) | SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. DLAA and DLSS (NVIDIA RTX) replace MSAA and need `nvngx_dlss.dll` next to `gow3.exe` (see [Image quality](#image-quality)). |
 | DLSS Quality | **Quality**, Balanced, Performance, Ultra Performance | How far below the selected resolution DLSS renders the 3D scene: two thirds, 58%, half or one third. Only used when Post Effects is DLSS. |
+| FSR Quality | **Quality**, Balanced, Performance, Ultra Performance, Native AA | FSR replaces MSAA. The first four modes render each dimension at 67%, 59%, 50% or 33% of the selected resolution. Native AA runs at full resolution. |
 | Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail. |
 | Motion Blur | **On**, Off | The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU. |
 | Depth of Field | **On**, Off | Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU. |
@@ -357,7 +360,7 @@ If you are asked for a more detailed capture, add `--debug=2` to the debug launc
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4) team, for the PS4 kernel, system library and loader work the system layer is built on.
 - kvicken, for the original resolution patches, extended here.
 - [StunnaStream](https://github.com/StunnaStream), for the amazing logo and the minimum requirements graphics.
-- Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
+- Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
 
 ## License
 

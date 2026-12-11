@@ -1536,7 +1536,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         if (sr_possible && dlaa.on && !stats.trace && !stats.replay) {
             dlaa.sr_render_size.store(color[0]->w | color[0]->h << 16, std::memory_order_relaxed);
             if (dlaa.pending.scene && (color[0]->w != dlaa.out_w || color[0]->h != dlaa.out_h))
-                dlaa.sr_pub_bias_bits.store(std::bit_cast<u32>(std::log2(float(color[0]->w) / float(dlaa.out_w))), std::memory_order_relaxed);
+                dlaa.sr_pub_bias_bits.store(std::bit_cast<u32>(dlaa.MipBias(color[0]->w)), std::memory_order_relaxed);
         }
     }
     for (u32 k = 0; k < color_count - u32(object_motion); ++k)  // write back guest attachments only

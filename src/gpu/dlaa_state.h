@@ -10,6 +10,7 @@ struct Snapshot {
     std::uint64_t seq = 0;
     float cur[16]{};
     float prev[16]{};
+    float projection_y{}, projection_z{}, projection_w{}, projection_offset{};  // P[5], P[10], P[11], P[14]
     float jitter_x{}, jitter_y{};
     float prev_jitter_x{}, prev_jitter_y{};
     std::uint32_t jittered[8]{};  // the first two rows of `cur` as the game uploads them (jitter applied), bit for bit

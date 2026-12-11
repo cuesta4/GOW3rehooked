@@ -3017,7 +3017,7 @@ u32 Renderer::Impl::Texture(const u32* t, const Gcn::SlotSpec& spec, bool storag
     return tex_sub = sub, tex_used = memo[key] = {&g, v->second.element, VK_NULL_HANDLE, sub}, v->second.element;
 }
 
-// SR mip bias for the draw on this thread: pre-evaluation scene draws sample materials sharper by log2(render/out)
+// Pre-evaluation scene draws use log2(render/out) mip bias (one additional level for FSR)
 // (negative). Parallel blocks are pre-resolve by construction, so they take the bias the walk published at the
 // resolve (thread-safe, immune to the walk having advanced); serial draws before the evaluation take the pending
 // scene's exact size, and before the resolve the last scene's (velocity draws, pure-serial submissions). Post-
@@ -3028,7 +3028,7 @@ float Renderer::Impl::SrBiasNow() {
     if (!sr_possible || !dlaa.on || stats.trace || stats.replay) return 0;
     if (sr_stamp == draw_seq && sr_suppress) return 0;
     const auto bias_for = [&](u32 w, u32 h) {
-        return w && h && (w != dlaa.out_w || h != dlaa.out_h) ? std::log2(float(w) / float(dlaa.out_w)) : 0.0f;
+        return w && h && (w != dlaa.out_w || h != dlaa.out_h) ? dlaa.MipBias(w) : 0.0f;
     };
     if (in_worker) return std::bit_cast<float>(dlaa.sr_pub_bias_bits.load(std::memory_order_relaxed));
     if (dlaa.pending.scene) return bias_for(dlaa.pending.scene->w, dlaa.pending.scene->h);
