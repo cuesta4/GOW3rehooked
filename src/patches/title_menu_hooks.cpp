@@ -34,7 +34,7 @@ namespace TitleMenu {
 constexpr u32 kQuitTarget = 0xffffff00, kBackTarget = 0xfffffe00, kPageNextTarget = 0xfffffd00, kOpenTabTarget = 0xfffffc00, kSettingTarget = 0xfffe0000,
               kMoveTarget = 0xfffd0000, kFirstItemTarget = 0xfffffb00, kBeforeNewGameTarget = 0xfffffa00, kContinueTarget = 0xfffff900,
               kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700, kRestartClosedTarget = 0xfffff600,
-              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400;
+              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400, kBackgroundPadTarget = 0xfffff300;
 constexpr u32 kMainShellSize = 0xc1e0, kRows = 10, kRowSize = 192, kLabelSize = 96;
 constexpr u32 kResidentSize = 0x132fe, kBrightnessState = 0x193c;
 constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLoadState = 0x148, kTreasuresState = 0x1c8;
@@ -77,10 +77,14 @@ std::vector<u8> patched;
 std::vector<u8> patched_options;
 u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}, trophies_label_at{};
 u32 vibration_label_at{}, vibration_frame_at{}, vibration_refresh_state{};
-constexpr char kBackgroundMuteLabel[] = "Silence on Background";
-constexpr u32 kBackgroundMuteLabels = 5; // label, then No and Yes with inactive and active arrows
-u32 background_mute_label_at{}, background_mute_refresh_state{};
-std::array<u32, 2> background_mute_value_at{};
+// No/Yes rows: Silence on Background (Audio) and Controller in Background (Game Settings, after Vibration).
+constexpr u32 kToggleLabels = 5; // label, then No and Yes with inactive and active arrows
+struct ToggleRow {
+    const char* label;
+    u32 label_at, refresh_state;
+    std::array<u32, 2> value_at; // the unfocused and focused value literals' offsets
+};
+ToggleRow background_mute{"Silence on Background"}, background_pad{"Controller in Background"};
 constexpr u32 kResidentCodeBase = 0x1de4, kDialogTextAt = kResidentCodeBase + 0x93a7; // FailSafeDisplay's push.str
 constexpr u16 kDialogMessage = 0xe14d; // [msg[FailSafeDisplay:failSafeMsgNum]]
 constexpr char kRestartQuestion[] = "Changing settings restarts the game. Proceed?";
@@ -372,8 +376,9 @@ void WriteOptionsLabels(u8* labels) {
     }
 }
 
-void WriteBackgroundMuteLabels(u8* labels) {
-    WriteText(labels, kLabelSize, UI::Tr(kBackgroundMuteLabel));
+void WriteToggleLabels(u8* blob, const ToggleRow& row) {
+    u8* labels = blob + row.label_at;
+    WriteText(labels, kLabelSize, UI::Tr(row.label));
     for (const char* value : {UI::Tr("No"), UI::Tr("Yes")}) {
         labels += kLabelSize;
         WriteText(labels, kLabelSize, std::format("[ArrowSpacer]{}[ArrowSpacer]", value));
@@ -382,11 +387,11 @@ void WriteBackgroundMuteLabels(u8* labels) {
     }
 }
 
-void WriteBackgroundMuteValue(std::vector<u8>& blob, bool enabled) {
-    for (u32 i = 0; i < background_mute_value_at.size(); ++i) {
-        const u32 text = background_mute_label_at - kResidentCodeBase + (1 + 2 * u32(enabled) + i) * kLabelSize;
-        blob[background_mute_value_at[i]] = u8(text >> 8);
-        blob[background_mute_value_at[i] + 1] = u8(text);
+void WriteToggleValue(std::vector<u8>& blob, const ToggleRow& row, bool enabled) {
+    for (u32 i = 0; i < row.value_at.size(); ++i) {
+        const u32 text = row.label_at - kResidentCodeBase + (1 + 2 * u32(enabled) + i) * kLabelSize;
+        blob[row.value_at[i]] = u8(text >> 8);
+        blob[row.value_at[i] + 1] = u8(text);
     }
 }
 
@@ -403,7 +408,7 @@ bool RefreshLanguage() {
         WriteOptionsLabels(patched_options.data() + options_label_at);
         WriteText(patched_options.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
         WriteText(patched_options.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
-        WriteBackgroundMuteLabels(patched_options.data() + background_mute_label_at);
+        for (const auto* row : {&background_mute, &background_pad}) WriteToggleLabels(patched_options.data(), *row);
     }
     return !patched.empty() || !patched_options.empty();
 }
@@ -712,12 +717,12 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     constexpr u32 game_enter_tail = 0xaa26, game_label4 = 0xa92b, tutorials_up = tutorials + 4 + 0x28;
     constexpr u32 audio_page = 0x16e0, sfx = 0x16fc, audio_language = 0x180c;
     constexpr u32 audio_enter_call = 0xaecf, audio_exit = 0xaf11, show_page = 0x4c;
-    constexpr u32 mute_row = 5, mute_label_slot = mute_row + 1, mute_value_slot = mute_row + 9;
+    constexpr u32 pad_row = 4, mute_row = 5; // PauseText slots: label row + 1, value row + 9
     constexpr u32 slider = 0xf181, lr_sound = 0xd62a;
     constexpr u32 options_exit = 0xa396;
     constexpr u32 pause_text = 0xd52f, select_sound = 0xd688, nav_sound = 0x2a, row_size = 0x34;
     constexpr u32 label_ref = symbols + 1 - code_base;
-    constexpr u32 label_bytes = (1 + (std::size(kOptionsShortcuts) + 2 + kBackgroundMuteLabels) * kLabelSize + 3) & ~3u;
+    constexpr u32 label_bytes = (1 + (std::size(kOptionsShortcuts) + 2 + 2 * kToggleLabels) * kLabelSize + 3) & ~3u;
     constexpr u32 empty = 0xc959, game_settings_text = 0xe568, audio_text = 0xe781, display_text = 0xe805;
     constexpr auto select_clip = [](u32 row) { return 0xee76 + row * 0x10; };
     // PauseOptions uses this flag on Back to choose between PauseMain and the title.
@@ -759,8 +764,9 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     WriteText(out.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
     restart_label_at = vibration_label_at + kLabelSize;
     WriteText(out.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
-    background_mute_label_at = restart_label_at + kLabelSize;
-    WriteBackgroundMuteLabels(out.data() + background_mute_label_at);
+    background_mute.label_at = restart_label_at + kLabelSize;
+    background_pad.label_at = background_mute.label_at + kToggleLabels * kLabelSize;
+    for (const auto* row : {&background_mute, &background_pad}) WriteToggleLabels(out.data(), *row);
     if ((Be32(blob + kDialogTextAt) >> 8) != (0x160000u | kDialogMessage)) return {};
     out.insert(out.end(), blob + symbols, blob + 4 + kResidentSize);
     out.resize((out.size() + 3) & ~3u);
@@ -843,7 +849,37 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         for (u32 j = 0; j < std::size(record); ++j) PutBe32(out.data() + shortcut_state(i) + 4 + j * 4, record[j]);
     }
 
-    // Reuse Audio's fourth slider and row focus. Give Game Settings an exit handler to hide the bar on every exit.
+    const auto set_text = [](u32 literal, u8 slot) { return Code().Str(literal).Raw({0x09, 0xe0, slot}).Pop(); };
+    const auto write_record = [&](u32 state, std::span<const u32> record) {
+        for (u32 i = 0; i < record.size(); ++i) PutBe32(out.data() + state + 4 + i * 4, record[i]);
+    };
+    // A No/Yes row and its refresh child; WriteToggleValue patches the literals of its unfocused and focused values.
+    struct ToggleState { u32 state, normal, selected; };
+    const auto add_toggle = [&](ToggleRow& row, u32 index, bool enabled) {
+        out.resize((out.size() + 3) & ~3u);
+        const u32 state = u32(out.size()) - 4;
+        row.refresh_state = state + 0x44;
+        out.resize(out.size() + 0x44 + 0x10);
+        const u32 normal = block(set_text(0, u8(index + 9)).Raw({0x4b}));
+        const u32 selected = block(set_text(0, u8(index + 9)).Raw({0x4b}));
+        row.value_at = {code_base + normal + 1, code_base + selected + 1};
+        WriteToggleValue(out, row, enabled);
+        return ToggleState{state, normal, selected};
+    };
+    const auto write_toggle = [&](const ToggleRow& row, const ToggleState& t, u32 index, u32 parent, u32 kind, u32 target, u32 up, u32 down) {
+        const u32 adjust = block(Code().Call(here(), 0x39).Str(lr_sound).Native(0x5c).Pop().Goto(target).End());
+        const u32 refresh = block(Code().Call(here(), t.selected).Goto(t.state).End());
+        const u32 record[]{0x04000044, parent, kind, 0x01000000 | focus(index, true, false, t.selected),
+                           0x02000000 | focus(index, false, false, t.normal),
+                           0x03000000 | adjust, 0x800000e6, 0x800000e2, 0x800000ee, 0x800000f2, 0xe9,
+                           0x03000000 | up, 0x800000e0, 0xec, 0x03000000 | down, 0x800000e4, 0xf0};
+        const u32 refresh_record[]{0x04000010, t.state, kind, 0x01000000 | refresh};
+        write_record(t.state, record);
+        write_record(row.refresh_state, refresh_record);
+    };
+
+    // Reuse Audio's fourth slider and row focus, then the Controller in Background toggle. Give Game Settings an exit
+    // handler to hide the bar and clear the toggle's texts on every exit.
     out.resize((out.size() + 3) & ~3u);
     const u32 page_state = u32(out.size()) - 4, vibration_state = page_state + 0x1c;
     vibration_refresh_state = vibration_state + 0x44;
@@ -858,17 +894,22 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         if (Be32(blob + state + 8) != game_page) return {};
         PutBe32(out.data() + state + 8, page_state);
     }
-    PutBe32(out.data() + tutorials_up, 0x03000000 | navigate(vibration_state));
+    const ToggleState pad = add_toggle(background_pad, pad_row, Extras::ControllerInBackground());
+    PutBe32(out.data() + tutorials_up, 0x03000000 | navigate(pad.state));
 
     Code set_frame;
     set_frame.Str(slider).Int(64).Str(empty).Float(0);
     vibration_frame_at = u32(out.size() + set_frame.bytes.size() + 1);
     set_frame.Float(float(Extras::Vibration()) / kSliderFrameRate).Int(5).Native(0x5a).Pop().Raw({0x4b});
     const u32 set_slider = block(set_frame);
-    const u32 show_slider = block(Code().Call(here(), set_slider).Str(slider).Int(1).Native(0x58).Pop().Goto(tutorials).Raw({0x4b}));
+    Code show = set_text(background_pad.label_at - code_base, pad_row + 1);
+    show.Call(here() + u32(show.bytes.size()), pad.normal);
+    show.Call(here() + u32(show.bytes.size()), set_slider).Str(slider).Int(1).Native(0x58).Pop().Goto(tutorials).Raw({0x4b});
+    const u32 show_slider = block(show);
     const Code enter_tail = Code().Call(game_enter_tail, show_slider);
     std::ranges::copy(enter_tail.bytes, out.data() + code_base + game_enter_tail);
-    const u32 hide_slider = block(Code().Str(slider).Int(1).Native(0x59).Pop().End());
+    const u32 hide_slider = block(set_text(empty, pad_row + 1).Str(empty).Raw({0x09, 0xe0, pad_row + 9}).Pop()
+                                      .Str(slider).Int(1).Native(0x59).Pop().End());
     const u32 adjust_left = block(Code().Goto(kVibrationTarget).End());
     const u32 adjust_right = block(Code().Goto(kVibrationTarget + 1).End());
     const u32 up_from_slider = block(Code().Call(here(), nav_sound).Raw({0x03, 0x00, 0xbb}).Int(1).Raw({0x39, 0x17, 0, 6})
@@ -877,57 +918,38 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     refresh.Str(lr_sound).Native(0x5c).Pop();
     refresh.Call(here() + u32(refresh.bytes.size()), set_slider).Goto(vibration_state).End();
     const u32 refresh_slider = block(refresh);
+    const u32 row_kind = Be32(blob + movie_volume + 0xc);
     const u32 game_record[]{0x0400001c, Be32(blob + game_page + 8), Be32(blob + game_page + 0xc),
                             0x0100a916, 0x02000000 | hide_slider, 0x0300aa2c, 0xeb};
-    const u32 row_record[]{0x04000044, page_state, Be32(blob + movie_volume + 0xc), 0x0100b26f, 0x0200b29d,
+    const u32 row_record[]{0x04000044, page_state, row_kind, 0x0100b26f, 0x0200b29d,
                            0x03000000 | adjust_left, 0x800000e6, 0xf2, 0x03000000 | adjust_right, 0x800000e2, 0xee,
-                           0x03000000 | up_from_slider, 0x800000e0, 0xec, 0x03000000 | navigate(tutorials), 0x800000e4, 0xf0};
-    const u32 refresh_record[]{0x04000010, vibration_state, Be32(blob + movie_volume + 0xc), 0x01000000 | refresh_slider};
-    const auto write_record = [&](u32 state, std::span<const u32> record) {
-        for (u32 i = 0; i < record.size(); ++i) PutBe32(out.data() + state + 4 + i * 4, record[i]);
-    };
+                           0x03000000 | up_from_slider, 0x800000e0, 0xec, 0x03000000 | navigate(pad.state), 0x800000e4, 0xf0};
+    const u32 refresh_record[]{0x04000010, vibration_state, row_kind, 0x01000000 | refresh_slider};
     write_record(page_state, game_record);
     write_record(vibration_state, row_record);
     write_record(vibration_refresh_state, refresh_record);
+    write_toggle(background_pad, pad, pad_row, page_state, row_kind, kBackgroundPadTarget, navigate(vibration_state), navigate(tutorials));
 
     // Audio has four sliders and an optional language row. Append the toggle after them.
     if (std::memcmp(code + select_clip(mute_row), "menuItem5Select", sizeof("menuItem5Select")) != 0) return {};
-    constexpr u32 mute_state_size = 0x44;
-    out.resize((out.size() + 3) & ~3u);
-    const u32 mute_state = u32(out.size()) - 4;
-    background_mute_refresh_state = mute_state + mute_state_size;
-    out.resize(out.size() + mute_state_size + 0x10);
+    const ToggleState mute = add_toggle(background_mute, mute_row, Libraries::AudioOut::MuteInBackground());
     for (const auto& [at, before] : {std::pair{0xb03cu, audio_language}, std::pair{0xb044u, movie_volume},
                                     std::pair{0xb38au, sfx}, std::pair{0xb4a4u, sfx}}) {
-        if (!replace_target(at, before, mute_state)) return {};
+        if (!replace_target(at, before, mute.state)) return {};
     }
-    const auto set_text = [](u32 literal, u8 slot) { return Code().Str(literal).Raw({0x09, 0xe0, slot}).Pop(); };
-    const u32 normal_value = block(set_text(0, mute_value_slot).Raw({0x4b}));
-    const u32 selected_value = block(set_text(0, mute_value_slot).Raw({0x4b}));
-    background_mute_value_at = {code_base + normal_value + 1, code_base + selected_value + 1};
-    WriteBackgroundMuteValue(out, Libraries::AudioOut::MuteInBackground());
-
-    Code enter_audio = set_text(background_mute_label_at - code_base, mute_label_slot);
-    enter_audio.Call(here() + u32(enter_audio.bytes.size()), normal_value);
+    Code enter_audio = set_text(background_mute.label_at - code_base, mute_row + 1);
+    enter_audio.Call(here() + u32(enter_audio.bytes.size()), mute.normal);
     enter_audio.Call(here() + u32(enter_audio.bytes.size()), show_page).Raw({0x4b});
     const Code enter_audio_call = Code().Call(audio_enter_call, block(enter_audio));
     std::ranges::copy(enter_audio_call.bytes, out.data() + code_base + audio_enter_call);
-    Code leave_audio = set_text(empty, mute_label_slot).Str(empty).Raw({0x09, 0xe0, mute_value_slot}).Pop();
+    Code leave_audio = set_text(empty, mute_row + 1).Str(empty).Raw({0x09, 0xe0, mute_row + 9}).Pop();
     leave_audio.Call(here() + u32(leave_audio.bytes.size()), audio_exit).End();
     PutBe32(out.data() + audio_page + 0x14, 0x02000000 | block(leave_audio));
 
-    const u32 adjust_mute = block(Code().Call(here(), 0x39).Str(lr_sound).Native(0x5c).Pop().Goto(kBackgroundMuteTarget).End());
     const u32 up_from_mute = block(Code().Call(here(), nav_sound).Raw({0x03, 0x00, 0xbe}).Int(1).Raw({0x39, 0x17, 0, 6})
                                        .Goto(audio_language).End().Goto(movie_volume).End());
-    const u32 refresh_mute = block(Code().Call(here(), selected_value).Goto(mute_state).End());
-    const u32 mute_record[]{0x04000000 | mute_state_size, audio_page, Be32(blob + audio_language + 0xc),
-                            0x01000000 | focus(mute_row, true, false, selected_value),
-                            0x02000000 | focus(mute_row, false, false, normal_value),
-                            0x03000000 | adjust_mute, 0x800000e6, 0x800000e2, 0x800000ee, 0x800000f2, 0xe9,
-                            0x03000000 | up_from_mute, 0x800000e0, 0xec, 0x03000000 | navigate(sfx), 0x800000e4, 0xf0};
-    const u32 mute_refresh_record[]{0x04000010, mute_state, Be32(blob + audio_language + 0xc), 0x01000000 | refresh_mute};
-    write_record(mute_state, mute_record);
-    write_record(background_mute_refresh_state, mute_refresh_record);
+    write_toggle(background_mute, mute, mute_row, audio_page, Be32(blob + audio_language + 0xc), kBackgroundMuteTarget,
+                 up_from_mute, navigate(sfx));
 
     // The title's mode: the pause's quit message; Yes quits the application (the reserved Quit target), other modes as before.
     PutBe32(out.data() + code_base + fail_safe_message5 + 1, 0x1177);
@@ -1043,11 +1065,14 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
         }
         return;
     }
-    if (options_script && state == kBackgroundMuteTarget) {
-        const bool enabled = !Libraries::AudioOut::MuteInBackground();
-        Libraries::AudioOut::SetMuteInBackground(enabled);
-        WriteBackgroundMuteValue(patched_options, enabled);
-        original_goto(script, background_mute_refresh_state);
+    if (options_script && (state == kBackgroundMuteTarget || state == kBackgroundPadTarget)) {
+        const bool mute = state == kBackgroundMuteTarget;
+        const bool enabled = !(mute ? Libraries::AudioOut::MuteInBackground() : Extras::ControllerInBackground());
+        if (mute) Libraries::AudioOut::SetMuteInBackground(enabled);
+        else Extras::SetControllerInBackground(enabled);
+        const ToggleRow& row = mute ? background_mute : background_pad;
+        WriteToggleValue(patched_options, row, enabled);
+        original_goto(script, row.refresh_state);
         Extras::Save();
         return;
     }

@@ -32,6 +32,9 @@ void InstallHooks(Core::Module& eboot);
 
 u32 Vibration();
 void SetVibration(u32 percent);
+// Gamepad input while the window is in the background (players with the game on another monitor).
+bool ControllerInBackground();
+void SetControllerInBackground(bool enabled);
 // The DLAA/DLSS preset, applied live: the renderer recreates its NGX feature at the next evaluation.
 DlssPreset Preset();
 void SetPreset(DlssPreset preset);

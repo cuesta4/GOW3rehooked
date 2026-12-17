@@ -157,6 +157,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             if ((valid = error == std::errc{} && end == value.data() + value.size() && parsed <= 100)) config.vibration = parsed;
         } else if (key == "mute_in_background") {
             valid = Boolean(value, config.mute_in_background);
+        } else if (key == "controller_in_background") {
+            valid = Boolean(value, config.controller_in_background);
         } else if (key == "cheat_infinite_health") {
             valid = Boolean(value, config.cheat_infinite_health);
         } else if (key == "cheat_infinite_magic") {
@@ -244,6 +246,7 @@ auto ExtrasValues(const Config& config) {
         {"keep_mouse_cursor_hidden", flag(config.keep_mouse_cursor_hidden)},
         {"vibration", std::to_string(config.vibration)},
         {"mute_in_background", flag(config.mute_in_background)},
+        {"controller_in_background", flag(config.controller_in_background)},
         {"dlss_preset", std::string(DlssPresets[size_t(config.dlss_preset)])},
         {"fsr_version", config.fsr_version},
         {"motion_blur", flag(config.motion_blur)},

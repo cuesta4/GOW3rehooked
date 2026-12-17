@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include <SDL3/SDL_hints.h>
 #include "main/host.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/error_codes.h"
@@ -27,6 +28,7 @@ constexpr size_t kStubSlotBytes = 128;
 constexpr size_t kSignatureMax = 64;
 
 std::atomic<u32> g_vibration{100};
+std::atomic<bool> g_controller_in_background{};
 std::atomic<DlssPreset> g_preset{Config{}.dlss_preset};
 std::mutex g_fsr_version_lock;
 std::string g_fsr_version = Config{}.fsr_version;  // g_fsr_version_lock
@@ -405,6 +407,7 @@ void LoadFromConfig(const Config& config) {
     SetPreset(config.dlss_preset);
     SetFsrVersion(config.fsr_version);
     Libraries::AudioOut::SetMuteInBackground(config.mute_in_background);
+    SetControllerInBackground(config.controller_in_background);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
     ImGui::Core::SetKeepMouseCursorHidden(config.keep_mouse_cursor_hidden);
     for (const auto& b : kBindings) {
@@ -417,6 +420,7 @@ void WriteToConfig(Config& config) {
     config.dlss_preset = Preset();
     config.fsr_version = FsrVersion();
     config.mute_in_background = Libraries::AudioOut::MuteInBackground();
+    config.controller_in_background = ControllerInBackground();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
     config.keep_mouse_cursor_hidden = ImGui::Core::KeepMouseCursorHidden();
     for (const auto& b : kBindings) {
@@ -430,6 +434,16 @@ u32 Vibration() {
 
 void SetVibration(u32 percent) {
     g_vibration.store(std::min(percent, 100u), std::memory_order_relaxed);
+}
+
+bool ControllerInBackground() {
+    return g_controller_in_background.load(std::memory_order_relaxed);
+}
+
+void SetControllerInBackground(bool enabled) {
+    g_controller_in_background.store(enabled, std::memory_order_relaxed);
+    // Override: LiveInput's virtual pad sets it at that priority too; SDL applies it live (SDL_joystick.c's hint callback).
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, enabled ? "1" : "0", SDL_HINT_OVERRIDE);
 }
 
 DlssPreset Preset() {

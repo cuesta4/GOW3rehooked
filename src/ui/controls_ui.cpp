@@ -164,6 +164,7 @@ constexpr Help help[]{
     {"Other", "Shader Recompilation", "How shaders are translated during gameplay. Async: no stutter, but an object can appear a moment late. Sync: nothing appears late, but a hitch is possible."},
     {"Other", "Lazy AOT", "On: each launch prepares a quarter of the game's shaders, so the first launch is short and all are ready after four. Off: one launch prepares them all. The EBOOT's shaders and the packaged recipes are always prepared in full."},
     {"Audio", "Vibration", "The strength of the controller's vibration, from 0% (off) to 100% (default)."},
+    {"Audio", "Controller in Background", "Keeps the controller working while the game's window is in the background."},
     {"Audio", "Silence on Background", "Mutes the game while its window is in the background."},
     {"Controls", "Controller Prompts", "AUTO follows your input method. PlayStation, Xbox and PC force that specific style."},
     {"Controls", "SINGLE BUTTON DODGE", "Adds a Dodge action: press it while moving to evade that way, or at rest to evade backward, instead of flicking the right stick."},

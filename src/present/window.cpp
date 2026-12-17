@@ -24,7 +24,6 @@
 #include <unistd.h>
 #endif
 #include "orbis/common/elf_info.h"
-#include "orbis/core/emulator_settings.h"
 #include "orbis/internals/audio/audioout.h"
 #include "ui/imgui_core.h"
 #include "ui/trophies.h"
@@ -482,7 +481,6 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     auto& controllers = *Common::Singleton<Input::GameControllers>::Instance();
     Input::ControllerOutput::LinkJoystickAxes();
     Input::ParseInputConfig(std::string(Common::ElfInfo::Instance().GameSerial()));
-    if (EmulatorSettings.IsBackgroundControllerInput()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     UpdateWindowSize();
     g_window = &input_window;
     for (int i = 0; i < 4; ++i) SDL_AddTimer(4, PollController, controllers[i]);
