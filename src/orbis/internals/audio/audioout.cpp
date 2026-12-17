@@ -19,6 +19,7 @@
 #include "orbis/internals/audio/audioout_error.h"
 #include "orbis/internals/kernel/time.h"
 #include "orbis/internals/libs.h"
+#include "debug/live_frame.h"
 #include "gpu/gpu_thread.h"
 
 namespace Libraries::AudioOut {
@@ -216,6 +217,12 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
 
     while (true) {
         timer.Start();
+        // StepFrame excludes time held for a capture. Keep the pending block until the game resumes
+        // so the mixer cannot advance a cutscene's continuous soundtrack during that hold.
+        if (Gow3::LiveFrame::Held() && !stop.stop_requested()) {
+            timer.Reset();
+            continue;
+        }
         Gow3::GpuThread::TraceAudioFlow(7, (u64)port.get(), timer.GetTotalWait().count());
         bool parked = false;
 

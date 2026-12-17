@@ -434,45 +434,90 @@ void PS4_SYSV_ABI SetFrameRate(float) {
     UpdateMotionSound();
 }
 
-// 011EF9E0: the frame's step, the TSC since its last call (02A77F40) in nominal frames, at least one and four above four.
+// 011EF9E0 floors elapsed time at one frame. Estimate the extra time at 59.94 Hz, independent of
+// which frame starts a pair at 120 FPS (or a group of four/eight at 240/480). Below 60 FPS
+// only a whole frame is observable. Each overlapping window contributes its per-frame share.
+struct ReferenceStep {
+    static constexpr float hz = GameFrameRate(60);
+    double intervals[8]{}, sum{}, pending{}, speed{};
+    unsigned next{}, count{};
+    float rate{};
+
+    float Extra(double elapsed, float fps, float period) {
+        const bool stalled = elapsed <= 0 || elapsed >= 4.0 / hz;
+        if (rate != fps || stalled) *this = {};
+        if (stalled) return 0;
+        rate = fps;
+        const unsigned n = std::clamp(unsigned(fps / hz + 0.5f), 1u, 8u);
+        sum += elapsed - intervals[next];
+        intervals[next] = elapsed;
+        if (++next == n) next = 0;
+        if (count < n) ++count;
+        if (count < n) return 0;
+
+        // Smooth the shortfall over two seconds, then filter the rate itself so a single
+        // short interval cannot change the speed abruptly. Bound both the backlog and speed.
+        constexpr double limit = 0.01, seconds = 2.0;
+        pending = std::min(pending + std::max(0.0, period - sum / n), seconds * limit);
+        const double target = pending / seconds;
+        pending -= target * period;
+        speed += (target - speed) * (4.0 * period);
+        return float(speed * period);
+    }
+};
+
+// 011EF9E0: smooth the wall-clock step separately from the EBOOT's extra animation time.
 // The game thread runs up to two frames ahead of the screen (the spare arenas), so a late frame the queue absorbs is still
 // shown one vblank after the last, while its whole time as a step jumped the motion ahead (2.4 to 4 frames on one vblank,
-// FPS steady: issue 128). The step is one frame while the clock's lead over the steps fits in that queue, and takes only
-// what exceeds it (the screen dropped a vblank too); short catch-up frames pay the lead back. Frames on time forgive a
-// little of what is left (0.6 frames a second at any rate), which would otherwise sit at the queue's depth after a load and
-// leave no room for the next. Replayed at 59.94 Hz FIFO: 25 and 32 such jumps down to 5 and 11 (the rest real drops); at
-// 479.52 Hz just under the rate the forgiving costs at most 0.14% of the game's speed.
+// FPS steady: issue 128). Correct either sign of drift gradually inside the queue. Only a delay beyond the queue
+// needs an immediate catch-up. Keep the remainder in seconds across movie frame rate switches (#194).
 // The cap is the game's four 59.94 Hz frames (66.7 ms) at any rate: four frames of 479.52 Hz slowed the game below 120 FPS.
 using FrameStepFn = void(PS4_SYSV_ABI*)();
 FrameStepFn original_frame_step;
 void PS4_SYSV_ABI StepFrame() {
-    constexpr float kQueued = 2.f, kForgive = 0.6f;  // frames the queue hides; lead forgiven a second, in frames on time
-    static const float tsc = float(Libraries::Kernel::sceKernelGetTscFrequency());
-    static float lead;  // the clock's frames the steps have not covered (negative: the steps ran ahead)
+    constexpr float kQueued = 2.f, kMaxCorrection = 0.01f, cap = 4.f / GameFrameRate(60);
+    static const double seconds_per_tick = 1.0 / Libraries::Kernel::sceKernelGetTscFrequency();
+    static double lead;  // wall time minus the smoothed step, before reference compensation
+    static ReferenceStep reference;
     original_frame_step();
     // The variable step only: not the fixed step (02A77F50) or the averaged and doubled ones (02A77F34).
     if ((*Guest<const u32*>(0x3cdcc0) & 3) != 1 || *Guest<const s32*>(0x1a77f50) || *Guest<const s32*>(0x1a77f34)) {
         lead = 0;
+        reference = {};
         LiveFrame::TakeResumeDt();  // a fixed step ignores the hold's
         return UpdateMotionSound();
     }
-    const float rate = *Guest<const float*>(0x3cdc80), cap = 4.f * rate / GameFrameRate(60);
-    static float last_step = 1.f;
+    const float rate = *Guest<const float*>(0x3cdc80);
+    const float period = 1.f / rate;
+    static float last_step = period;
     float step;
     // Released from a live-tool hold or stepped: the last running step (or frame step --dt), not the hold's wall time.
     if (const float given = LiveFrame::TakeResumeDt(); given >= 0.f) {
-        step = given > 0.f ? std::min(given * rate, cap) : last_step;
+        step = given > 0.f ? std::min(given, cap) : last_step;
         lead = 0;
+        reference = {};
     } else {
-        const float elapsed = std::min(float(*Guest<const s64*>(0x1a77f40)) * rate / tsc, cap);
-        lead = std::max(lead + elapsed - 1.f, -cap);
-        step = last_step = 1.f + std::max(lead - kQueued, 0.f);
-        lead -= step - 1.f;
-        if (const float forgive = kForgive / rate; elapsed <= 1.f) lead -= std::clamp(lead, -forgive, forgive);
+        const double elapsed = *Guest<const s64*>(0x1a77f40) * seconds_per_tick;
+        lead += elapsed;
+        // Correct in either direction with a 0.5 s time constant, up to 1% of a frame.
+        const float correction = std::clamp(2.f * float(lead - period), -kMaxCorrection, kMaxCorrection);
+        const float queued = kQueued * period;
+        step = std::min(std::max(period * (1.f + correction), float(lead - queued)), cap);
+        // Carry time left after the cap, but never replay an entire loading stall.
+        lead = std::clamp(lead - step, -double(cap), double(queued));
+        // The BSF clock (02A794E8) follows the audio stream. Don't carry its compensation into gameplay
+        // even at 59.94 Hz, where the configured rate doesn't change across the transition.
+        if (GpuThread::CinematicActive()) {
+            reference = {};
+        } else {
+            // Charging the extra time to lead would make the queue controller cancel it.
+            step = std::min(step + reference.Extra(elapsed, rate, period), cap);
+        }
+        last_step = step;
     }
     float& dt = *Guest<float*>(0x3cdca0);
-    const float k = step / (dt * rate);  // the channels (013CDCB0) scale with the step
-    dt *= k;
+    const float k = step / dt;  // the channels (013CDCB0) scale with the step
+    dt = step;
     for (float& c : std::span(Guest<float*>(0x3cdcb0), 4)) c *= k;
     UpdateMotionSound();
 }
