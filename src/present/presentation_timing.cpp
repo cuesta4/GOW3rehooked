@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <string>
 #include <utility>
 #include <immintrin.h>
 #include <mutex>
@@ -18,10 +19,12 @@ namespace Gow3::Presenter {
 s64 PresentationTiming::Now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 period, bool supported, bool reflex, bool vrr, [[maybe_unused]] bool synced)
+PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 period, bool supported, bool supported2, bool reflex, bool vrr,
+                                       [[maybe_unused]] bool synced)
     : device(d), period(period), variable(vrr), display(period), pacer(period) {
     UpdateDisplay(window);
     if (supported) wait_present = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(device, "vkWaitForPresentKHR"));
+    if (supported2) wait_present2 = vkGetDeviceProcAddr(device, "vkWaitForPresent2KHR");
     if (reflex) {
         set_sleep_mode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(vkGetDeviceProcAddr(device, "vkSetLatencySleepModeNV"));
         latency_sleep = reinterpret_cast<PFN_vkLatencySleepNV>(vkGetDeviceProcAddr(device, "vkLatencySleepNV"));
@@ -32,16 +35,29 @@ PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 perio
             Log("NVIDIA Reflex: initialization failed; using normal presentation pacing");
     }
 #ifdef _WIN32
-    // A fixed refresh rate without present_wait (AMD): the display's refreshes come from the kernel display driver.
-    if (!wait_present && !vrr && synced && (hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)))
+    // A fixed refresh rate without VK_KHR_present_wait (AMD): the display's refreshes come from the kernel display driver
+    // while the swapchain lacks VK_KHR_present_wait2 (older drivers, or a surface without it).
+    if (!wait_present && !vrr && synced &&
+        (hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)))
         vblank_monitor = std::jthread([this](const std::stop_token& token) { VblankMonitor(token); });
 #endif
-    if (wait_present || vblank_monitor.joinable()) feedback = std::jthread([this](const std::stop_token& token) { Feedback(token); });
+    if (wait_present || wait_present2 || vblank_monitor.joinable())
+        feedback = std::jthread([this](const std::stop_token& token) { Feedback(token); });
 }
 void PresentationTiming::UpdateDisplay(SDL_Window* window) {
     const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
     nominal.store(mode && mode->refresh_rate > 0 ? s64(1'000'000'000. / mode->refresh_rate) : 0, std::memory_order_release);
     display_epoch.fetch_add(1, std::memory_order_release);  // the vblank monitor reopens the window's display
+}
+// Polls the swapchain's wait for present `id` (VK_SUCCESS without one: the vblank monitor estimates it). Under handle_mutex.
+VkResult PresentationTiming::WaitPresent(u64 id) const {
+#ifdef VK_KHR_present_wait2
+    if (swapchain_wait2) {
+        const VkPresentWait2InfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, .presentId = id, .timeout = 0};
+        return reinterpret_cast<PFN_vkWaitForPresent2KHR>(wait_present2)(device, swapchain, &info);
+    }
+#endif
+    return wait_present ? wait_present(device, swapchain, id, 0) : VK_SUCCESS;
 }
 s64 PresentationTiming::NextVblank(s64 after) const {
     const s64 phase = vblank_phase.load(std::memory_order_acquire), p = vblank_period.load(std::memory_order_acquire);
@@ -69,6 +85,9 @@ void PresentationTiming::VblankMonitor(const std::stop_token& token) {
         vblank_phase.store(0, std::memory_order_release);
     };
     while (!token.stop_requested()) {
+        if (swapchain_wait2.load(std::memory_order_relaxed)) {  // the swapchain's own wait times its presents
+            reset(); std::this_thread::sleep_for(std::chrono::milliseconds(250)); continue;
+        }
         if (const u32 e = display_epoch.load(std::memory_order_acquire); e != epoch || !adapter.adapter) {
             reset(); epoch = e;
             MONITORINFOEXW info{};
@@ -107,9 +126,13 @@ PresentationTiming::~PresentationTiming() {
     if (feedback.joinable()) feedback.join();
     if (sleep_semaphore) vkDestroySemaphore(device, sleep_semaphore, nullptr);
 }
-void PresentationTiming::Attach(VkSwapchainKHR handle) {
+void PresentationTiming::Attach(VkSwapchainKHR handle, bool wait2) {
     std::unique_lock lock(handle_mutex);
     swapchain = handle; ++generation; pacer.Reset(); locked = false; congested = false; correction = 0;
+    swapchain_wait2 = wait2 && wait_present2;
+    static constexpr const char* sources[] = {"none", "display vblanks (D3DKMT)", "VK_KHR_present_wait", "VK_KHR_present_wait2"};
+    const int source = swapchain_wait2 ? 3 : wait_present ? 2 : vblank_monitor.joinable() ? 1 : 0;
+    if (std::exchange(timing_source, source) != source) Log(std::string("Display timing: ") + sources[source]);
     if (sleep_semaphore) {
         const VkLatencySleepModeInfoNV mode{.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV,
             .lowLatencyMode = VK_TRUE, .lowLatencyBoost = VK_TRUE};
@@ -252,13 +275,13 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                 if (!swapchain || sample.generation != generation || ReflexActive()) break;
                 if (epoch != generation) { display.Reset(); epoch = generation; last = 0; backlog = 0; }
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
-                const auto result = wait_present ? wait_present(device, swapchain, sample.id, 0) : VK_SUCCESS;
+                const auto result = WaitPresent(sample.id);
                 if (result == VK_ERROR_DEVICE_LOST) {
                     Window::CloseOnDeviceLost("vkWaitForPresentKHR failed: -4");
                     return;
                 }
-                // Without present_wait, the frame shows at the display's first refresh after its present (FIFO).
-                const s64 shown = wait_present ? Now() : NextVblank(sample.submitted + 300'000);
+                // Without a present wait, the frame shows at the display's first refresh after its present (FIFO).
+                const s64 shown = wait_present || swapchain_wait2 ? Now() : NextVblank(sample.submitted + 300'000);
                 if (!shown) break;
                 if (result != VK_TIMEOUT || shown >= timeout) {
                     if (result != VK_SUCCESS || shown - sample.latch > 250'000'000) {

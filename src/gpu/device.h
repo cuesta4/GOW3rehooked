@@ -81,7 +81,8 @@ std::string MissingFeatures(VkPhysicalDevice pd);
 // `requested` receives each extension asked for, " (MISSING)" after those the device does not list.
 VkResult CreateDevice(VkPhysicalDevice pd, std::uint32_t family, std::span<const char* const> extensions, VkDevice* device,
                       bool* present_wait = nullptr, bool* reflex = nullptr, bool* unified_layouts = nullptr,
-                      std::string* requested = nullptr, DynamicCaps* caps = nullptr, AmdDepth2x* amd_depth_2x = nullptr, bool* fsr = nullptr, PresentationQueue* presentation = nullptr);
+                      std::string* requested = nullptr, DynamicCaps* caps = nullptr, AmdDepth2x* amd_depth_2x = nullptr, bool* fsr = nullptr, PresentationQueue* presentation = nullptr,
+                      bool* present_wait2 = nullptr);
 // TEMP fault (debug runs): a VK_EXT_device_address_binding_report message, searched when the device is lost.
 void TempAddressBinding(const VkDebugUtilsMessengerCallbackDataEXT* data);
 } // namespace Gpu
@@ -98,6 +99,7 @@ struct Device {
     Gpu::PresentationQueue* presentation; // optional queue selection, queue is null on fallback
     u32 family;
     bool present_wait;
+    bool present_wait2;  // enabled on the device; the presenter uses it where the window's surface supports it
     bool reflex;
     bool ngx, fsr;
     bool full_screen_exclusive;  // VK_EXT_full_screen_exclusive: the presenter decides when the window is exclusive

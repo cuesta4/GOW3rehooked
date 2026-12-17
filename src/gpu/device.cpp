@@ -230,9 +230,11 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> device_available(count);
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, device_available.data());
+    bool* present_wait2 = nullptr;  // VK_KHR_present_wait2 needs VK_KHR_get_surface_capabilities2
 #ifdef _WIN32
     context.full_screen_exclusive = caps2 && has(device_available, "VK_EXT_full_screen_exclusive");
     if (context.full_screen_exclusive) device_extensions.push_back("VK_EXT_full_screen_exclusive");
+    if (caps2) present_wait2 = &context.present_wait2;
 #endif
     context.ngx = ngx && has(device_available, "VK_NVX_binary_import") && has(device_available, "VK_NVX_image_view_handle");
     if (context.ngx) {
@@ -255,7 +257,7 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
     const auto create = [&] {
         return Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
                                  &context.reflex, &unified_layouts, &requested, &caps, amd_depth_2x, fsr ? &context.fsr : nullptr,
-                                 separate ? &presentation : nullptr);
+                                 separate ? &presentation : nullptr, present_wait2);
     };
     VkResult created = create();
     if (created != VK_SUCCESS && context.ngx) {
@@ -640,7 +642,8 @@ std::string MissingFeatures(VkPhysicalDevice pd) {
 }
 
 VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* const> extensions, VkDevice* device, bool* present_wait, bool* reflex, bool* unified_layouts,
-                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x, bool* fsr, PresentationQueue* presentation) {
+                      std::string* requested, DynamicCaps* caps, AmdDepth2x* amd_depth_2x, bool* fsr, PresentationQueue* presentation,
+                      bool* present_wait2) {
     const auto available = DeviceExtensions(pd);
     const DynamicCaps dc = QueryDynamicCaps(pd, available);
     if (caps) *caps = dc;
@@ -857,6 +860,25 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
             }
         }
     }
+    if (present_wait2) *present_wait2 = false;
+#ifdef VK_KHR_present_wait2
+    // The same wait, supported per surface: the presenter checks the window's before using it.
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR};
+    VkPhysicalDevicePresentWait2FeaturesKHR wait2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR};
+    if (present_wait2 && HasExtension(available, VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+        HasExtension(available, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)) {
+        present_id2.pNext = &wait2;
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_id2};
+        vkGetPhysicalDeviceFeatures2(pd, &query);
+        if (present_id2.presentId2 && wait2.presentWait2) {
+            ext.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+            ext.push_back(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+            wait2.pNext = dcc.pNext;
+            dcc.pNext = &present_id2;
+            *present_wait2 = true;
+        }
+    }
+#endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, queue_infos, qci, 0, nullptr, (u32)ext.size(), ext.data()};
     // TEMP fault (debug runs, GOW3_TEMP_FAULT=0 off): VK_EXT_device_fault and NVIDIA diagnostics (checkpoints), read when the device is lost.
     VkPhysicalDeviceFaultFeaturesEXT temp_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, nullptr, VK_TRUE, VK_FALSE};
@@ -904,7 +926,8 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     if (result != VK_SUCCESS && amd_depth_2x && (amd_depth_2x->disable_compression || amd_depth_2x->sparse_flags)) {
         *amd_depth_2x = {};
         Gow3::Log(std::format("AMD 2x depth: device creation failed with the workaround ({}). Retrying with standard features.", int(result)));
-        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps, nullptr, fsr, presentation);
+        return CreateDevice(pd, family, extensions, device, present_wait, reflex, unified_layouts, requested, caps, nullptr, fsr, presentation,
+                            present_wait2);
     }
     if (requested)
         for (const char* name : ext) *requested += std::format(" {}{}", name, HasExtension(available, name) ? "" : " (MISSING)");

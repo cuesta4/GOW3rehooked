@@ -81,6 +81,7 @@ std::deque<PendingFlip> flip_queue;
 u32 remake_retries{};
 std::atomic<PresentationTiming*> timing{};
 u64 present_id{};
+bool swapchain_wait2{};  // the swapchain was created for VK_KHR_present_id2/present_wait2
 bool reflex_requested{};
 // Exclusive full screen state; always false off Windows.
 bool exclusive_mode{}, exclusive_held{}, exclusive_lost{};
@@ -504,6 +505,22 @@ bool CreateSwapchain(std::string_view why) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = present_mode, .clipped = VK_TRUE, .oldSwapchain = swapchain};
+    // VK_KHR_present_wait2 where the window's surface supports it, else VK_KHR_present_wait. Reflex keeps the latter's
+    // present IDs for its markers (the timing feedback doesn't run under it).
+    swapchain_wait2 = false;
+#ifdef VK_KHR_present_wait2
+    if (vk.present_wait2 && !(vk.reflex && reflex_requested)) {
+        static const auto surface_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+            vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+        VkSurfaceCapabilitiesPresentWait2KHR wait2{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR};
+        VkSurfaceCapabilitiesPresentId2KHR id2{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR, .pNext = &wait2};
+        VkSurfaceCapabilities2KHR caps2{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &id2};
+        const VkPhysicalDeviceSurfaceInfo2KHR surface{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, .surface = vk.surface};
+        swapchain_wait2 = surface_caps && surface_caps(vk.physical, &surface, &caps2) == VK_SUCCESS &&
+                          id2.presentId2Supported && wait2.presentWait2Supported;
+        if (swapchain_wait2) info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    }
+#endif
     VkSwapchainKHR created{};
     const auto attempt = [&] {
         const auto result = vkCreateSwapchainKHR(device, &info, nullptr, &created);
@@ -564,7 +581,7 @@ bool CreateSwapchain(std::string_view why) {
         Check(vkCreateSemaphore(device, &semaphore_info, nullptr, &rendered.emplace_back()), "Create semaphore");
     }
     present_id = 0;
-    if (auto* t = timing.load(std::memory_order_acquire)) t->Attach(swapchain);
+    if (auto* t = timing.load(std::memory_order_acquire)) t->Attach(swapchain, swapchain_wait2);
     note(std::format("{}x{}, format {} space {}, mode {}, {} images", extent.width, extent.height, int(format.format), int(format.colorSpace),
                      int(present_mode), count));
     return true;
@@ -898,7 +915,12 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     const u64 id = t->ReflexActive() ? (guest_frame > present_id ? guest_frame : 0) : present_id + 1;
     if (id) present_id = id;
     const VkPresentIdKHR identity{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
-    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = Vulkan::Get().present_wait ? &identity : nullptr, .waitSemaphoreCount = 1,
+    const void* ids = Vulkan::Get().present_wait ? &identity : nullptr;
+#ifdef VK_KHR_present_wait2
+    const VkPresentId2KHR identity2{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, .swapchainCount = 1, .pPresentIds = &id};
+    if (swapchain_wait2) ids = &identity2;
+#endif
+    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = ids, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
     const auto acquire_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_acquired - acquire_start).count();
     const VkResult presented = t->PaceAndPresent(queue, frame.fence, present, id, latch, acquire_ns, PresentMutex());
@@ -1270,8 +1292,9 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     std::vector<VkPresentModeKHR> modes(mode_count);
     vkGetPhysicalDeviceSurfacePresentModesKHR(vk.physical, vk.surface, &mode_count, modes.data());
     if (std::ranges::find(modes, wanted) != modes.end()) present_mode = wanted;
-    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested,
-                                        config.vrr, present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR), std::memory_order_release);
+    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.present_wait2,
+                                        vk.reflex && reflex_requested, config.vrr, present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR),
+                 std::memory_order_release);
 #ifdef _WIN32
     // Mailbox presents composed: exclusive full screen with it was refused (-3), which left the screen black.
     const bool full_screen = vk.full_screen_exclusive && config.display_mode != DisplayMode::Windowed;

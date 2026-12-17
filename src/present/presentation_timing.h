@@ -11,10 +11,12 @@ struct SDL_Window;
 namespace Gow3::Presenter {
 class PresentationTiming {
 public:
-    // `synced`: presents wait for a refresh (FIFO or mailbox).
-    PresentationTiming(VkDevice device, SDL_Window* window, s64 period, bool present_wait, bool reflex, bool vrr, bool synced);
+    // `present_wait`, `present_wait2`: the device extensions are enabled. `synced`: presents wait for a refresh (FIFO or mailbox).
+    PresentationTiming(VkDevice device, SDL_Window* window, s64 period, bool present_wait, bool present_wait2, bool reflex, bool vrr,
+                       bool synced);
     ~PresentationTiming();
-    void Attach(VkSwapchainKHR swapchain);
+    // `wait2`: the swapchain was created for VK_KHR_present_id2/present_wait2 (else VK_KHR_present_wait, if enabled).
+    void Attach(VkSwapchainKHR swapchain, bool wait2);
     void UpdateDisplay(SDL_Window* window);
     void Detach();
     VkResult Acquire(VkSemaphore semaphore, VkFence available, u32* index);
@@ -31,6 +33,7 @@ public:
 private:
     void Feedback(const std::stop_token& token);
     void VblankMonitor(const std::stop_token& token);
+    VkResult WaitPresent(u64 id) const;
     s64 NextVblank(s64 after) const;
     void DisableReflex();
     s64 Pace(VkFence fence, s64 latch, s64 acquire_ns);
@@ -39,6 +42,9 @@ private:
     s64 period;
     bool variable;
     PFN_vkWaitForPresentKHR wait_present{};
+    PFN_vkVoidFunction wait_present2{};  // vkWaitForPresent2KHR (older headers lack its type)
+    std::atomic<bool> swapchain_wait2{};  // written under handle_mutex; the vblank monitor idles while it is set
+    int timing_source = -1;              // logged when it changes
     PFN_vkSetLatencySleepModeNV set_sleep_mode{};
     PFN_vkLatencySleepNV latency_sleep{};
     PFN_vkSetLatencyMarkerNV set_marker{};
