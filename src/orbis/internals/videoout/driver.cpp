@@ -323,6 +323,12 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 }
 
 
+u64 VideoOutDriver::WaitVblank(u64 count, std::chrono::nanoseconds timeout) {
+    std::unique_lock lock(main_port.vo_mutex);
+    main_port.vblank_cv.wait_for(lock, timeout, [&] { return main_port.vblank_status.count >= count; });
+    return main_port.vblank_status.count;
+}
+
 std::atomic<u64> temp_vblank_loops{0}, temp_vblank_flips{0};  // debug: read by the GPU thread's per-second line
 
 void VideoOutDriver::VblankThread(const std::stop_token& token) {

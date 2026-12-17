@@ -901,7 +901,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = Vulkan::Get().present_wait ? &identity : nullptr, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
     const auto acquire_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_acquired - acquire_start).count();
-    const VkResult presented = t->PaceAndPresent(queue, frame.fence, present, id, cinematic ? 0 : latch, acquire_ns, PresentMutex());
+    const VkResult presented = t->PaceAndPresent(queue, frame.fence, present, id, latch, acquire_ns, PresentMutex());
     if (do_screen_copy && screen_stage.ptr) {
         Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         capture_screen(screen_texel);
@@ -1135,7 +1135,6 @@ void Run(const std::stop_token& token) {
             for (auto& cb : leftover) cb();
         }
     } exit_guard;
-    auto last_movie_present = std::chrono::steady_clock::time_point{};
     Splash::Priority priority;  // the splash's frames keep up with the shader build
     while (!token.stop_requested()) {
         priority.Update();
@@ -1169,13 +1168,6 @@ void Run(const std::stop_token& token) {
                     address = display; bgra = display_bgra; cinematic = display_cinematic;
                 }
             }
-            if (cinematic) {
-                const auto now = std::chrono::steady_clock::now();
-                const auto deadline = last_movie_present + std::chrono::nanoseconds(FramePeriodNs(60));
-                if (last_movie_present != std::chrono::steady_clock::time_point{} && deadline > now)
-                    Common::AccurateSleep(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now), nullptr, false);
-                last_movie_present = std::chrono::steady_clock::now();
-            } else last_movie_present = {};
             Draw(latch, address, bgra, guest_frame, cinematic, std::exchange(complete.fn, {}));
         } catch (const std::exception& error) {
             Window::CloseOnPresentationError(error.what());

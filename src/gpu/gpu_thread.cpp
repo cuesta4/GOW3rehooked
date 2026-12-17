@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include "debug/render_probe.h"
 #include "debug/s4_trace.h"
 #include "debug/video_trace.h"
+#include "orbis/internals/videoout/video_out.h"
 
 namespace Libraries::VideoOut {
 extern std::atomic<u64> temp_vblank_loops, temp_vblank_flips;  // debug: read by the per-second line
@@ -527,9 +529,11 @@ void SetSpareArenas(u64 half0, u64 small0, u64 half1, u64 small1) {
 
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     CpuProbe::Register(0);
-    // The game submits one frame per iteration. Pace the producer as well as the presenter so it does not render
-    // hundreds of copies of the same movie frame. Its movie clock uses this rate as the frame-time divisor.
-    static auto last_movie_frame = std::chrono::steady_clock::time_point{};
+    // The game submits one frame per iteration. Pace a movie's frames so it does not render hundreds of copies of the
+    // same one: one every n guest vblanks, the n nearest 59.94 Hz (the 30 fps video shows on every other frame). On the
+    // vblank grid they follow the display while the flips are locked to it (60.000 Hz), and the movie clock's frame-time
+    // divisor (013CDC80) is the rate they actually flip at, so the clock keeps step with the audio.
+    static u64 movie_vblank = 0;
     static float previous_rate = 0;
     const auto* eboot = Common::Singleton<Core::Linker>::Instance()->GetModule(0);
     if (eboot) {
@@ -537,14 +541,15 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
         const bool playing = *reinterpret_cast<const u64*>(delta + 0x02a79278) != 0;
         auto& rate = *reinterpret_cast<float*>(delta + 0x013cdc80);
         if (playing) {
-            if (!previous_rate) previous_rate = rate, rate = GameFrameRate(60);
-            const auto now = std::chrono::steady_clock::now();
-            const auto deadline = last_movie_frame + std::chrono::nanoseconds(FramePeriodNs(60));
-            if (last_movie_frame != std::chrono::steady_clock::time_point{} && deadline > now)
-                Common::AccurateSleep(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now), nullptr, false);
-            last_movie_frame = std::chrono::steady_clock::now();
+            if (!previous_rate) previous_rate = rate;
+            const u64 n = u64(std::max(1l, std::lround(previous_rate / GameFrameRate(60))));
+            const u64 count = Libraries::VideoOut::WaitGuestVblank(0, {});
+            u64 target = movie_vblank ? movie_vblank + n : count + n;
+            if (count > target + n) target = count;  // after a stall, from now on instead of catching up
+            Libraries::VideoOut::WaitGuestVblank(movie_vblank = target, std::chrono::milliseconds(100));
+            if (const s64 vblank = Libraries::VideoOut::GuestVblankPeriodNs(); vblank > 0) rate = float(1e9 / double(n * vblank));
         } else if (previous_rate) {
-            rate = previous_rate, previous_rate = 0, last_movie_frame = {};
+            rate = previous_rate, previous_rate = 0, movie_vblank = 0;
         }
         cinematic_active.store(playing, std::memory_order_release);
     }

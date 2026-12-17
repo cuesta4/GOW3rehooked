@@ -92,6 +92,8 @@ public:
 
     // Guest vblank period in nanoseconds: the nominal one, or the display's while the flips are locked to it.
     s64 VblankPeriod() const { return vblank_period.load(std::memory_order_relaxed); }
+    // Waits until the main port's vblank count reaches `count` or `timeout` passes; returns the count.
+    u64 WaitVblank(u64 count, std::chrono::nanoseconds timeout);
 
 private:
     struct Request {

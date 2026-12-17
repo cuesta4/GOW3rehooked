@@ -508,4 +508,8 @@ s64 GuestVblankPeriodNs() {
     return driver ? driver->VblankPeriod() : 0;
 }
 
+u64 WaitGuestVblank(u64 count, std::chrono::nanoseconds timeout) {
+    return driver ? driver->WaitVblank(count, timeout) : 0;
+}
+
 } // namespace Libraries::VideoOut

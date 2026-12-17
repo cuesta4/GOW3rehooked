@@ -6,6 +6,7 @@
 #include "orbis/internals/system/userservice.h"
 #include "orbis/internals/kernel/equeue.h"
 #include "orbis/internals/videoout/buffer.h"
+#include <chrono>
 
 namespace Core::Loader {
 class SymbolsResolver;
@@ -143,6 +144,8 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
 
 // Guest vblank period in nanoseconds: the nominal one, or the display's while the flips are locked to it (0: no driver).
 s64 GuestVblankPeriodNs();
+// Waits until the guest vblank count reaches `count` or `timeout` passes; returns the count (0: no driver).
+u64 WaitGuestVblank(u64 count, std::chrono::nanoseconds timeout);
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 
