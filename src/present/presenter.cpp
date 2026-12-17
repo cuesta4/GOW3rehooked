@@ -1190,6 +1190,11 @@ s64 TakeVblankCorrection() {
     return t ? t->TakeCorrection() : 0;
 }
 
+bool VblankLocked() {
+    auto* t = timing.load(std::memory_order_acquire);
+    return t && t->Locked();
+}
+
 void UpdateDisplay() {
     display_allows_hdr.store(Hdr::DisplayAllowsHdr(window), std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->UpdateDisplay(window);

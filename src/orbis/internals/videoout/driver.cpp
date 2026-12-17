@@ -330,22 +330,34 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
     const nanoseconds period{Gow3::FramePeriodNs(EmulatorSettings.GetVblankFrequency())};
     Common::SetCurrentThreadName("GOW3 vblank");
     Common::SetCurrentThreadRealtime(period);
-    auto deadline = steady_clock::now(), last_flip = deadline - period;
+    auto deadline = steady_clock::now(), last_tick = deadline - period;
+    // At flip rate 0, unlocked: the earliest time of the next flip, a period after the previous one's slot, so a flip a
+    // little late doesn't delay the ones after it (the average stays one per period). Locked: the vblank interval
+    // (status.count) of the last flip.
+    auto due = steady_clock::time_point{};
+    u64 flipped = ~u64{};
+    s64 correction = 0;  // display phase correction not yet applied to the vblank grid
+    double effective = double(period.count());
+    vblank_period.store(period.count(), std::memory_order_relaxed);
+    auto& status = main_port.vblank_status;
     u32 flip_us = 0, event_us = 0;  // debug: how long the previous pass spent completing its flip and on the vblank events
     const auto us = [](steady_clock::time_point a, steady_clock::time_point b) { return u32(std::min<s64>(duration_cast<microseconds>(b - a).count(), 0xFFFFFFFF)); };
     while (!token.stop_requested()) {
         constexpr auto spin = 150us; // covers the high-resolution timer's wake-up latency
-        // At flip rate 0 a flip completes once submitted and a vblank period after the previous one: a display that
-        // follows the frames (variable refresh) gets them at the game's own cadence, not on the grid of guest vblanks,
-        // which still tick for the game. A submit ends the sleep.
+        // At flip rate 0 a flip completes once submitted. A display that follows the frames (variable refresh, or one
+        // the presenter can't lock to) gets them at the game's own cadence, on the schedule above. When the presenter
+        // has locked the guest vblanks to the display, a flip takes one vblank interval: at once early in an unused one
+        // (the frame still makes the display's next refresh), else at the next vblank. A submit ends the sleep.
         const bool on_submit = main_port.flip_rate.load() == 0;
+        const bool locked = on_submit && Gow3::Presenter::VblankLocked();
         auto wake = deadline;
 #ifndef _WIN32
         u32 seen = 0;
 #endif
         if (on_submit) {
             std::scoped_lock lock(mutex);
-            if (!requests.empty()) wake = std::min(wake, last_flip + period);
+            if (const auto begin = steady_clock::now(); !requests.empty())
+                wake = std::min(wake, std::max(begin, !locked ? due : flipped != status.count && begin <= last_tick + period / 2 ? begin : deadline));
 #ifndef _WIN32
             seen = flip_notifications.load(std::memory_order_relaxed);
 #endif
@@ -372,17 +384,21 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
         if (token.stop_requested()) return;
         const auto now = steady_clock::now();
         const bool tick = now >= deadline;
-        auto& status = main_port.vblank_status;
+        const u64 ticks = tick ? 1 + u64(duration_cast<nanoseconds>(now - deadline).count() / period.count()) : 0;
+        const u64 interval = status.count + ticks;  // the vblank interval `now` is in
         // The oldest pending flip completes at its vblank; the presentation thread shows its buffer.
         if (!DebugState.IsGuestThreadsPaused() &&
-            (on_submit ? now >= last_flip + period : tick && status.count % (main_port.flip_rate.load() + 1) == 0)) {
+            (!on_submit ? tick && status.count % (main_port.flip_rate.load() + 1) == 0
+             : locked   ? interval != flipped && (tick || now <= last_tick + period / 2)
+                        : now >= due)) {
             std::unique_lock lock(mutex);
             if (!requests.empty()) {
                 const auto request = requests.front();
                 requests.pop();
                 const u32 pending = u32(requests.size());
                 lock.unlock();
-                last_flip = now;
+                flipped = interval;
+                due = locked || now - due > period / 2 ? now + period : due + period;
                 Gow3::GpuThread::RecordFlip(duration_cast<nanoseconds>(now - wake).count(), pending, planned > wake ? us(wake, planned) : 0, flip_us, event_us);
                 temp_vblank_flips.fetch_add(1, std::memory_order_relaxed);  // TEMP perf
                 const auto flip_start = Gow3::DiagNow();
@@ -406,7 +422,7 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
         if (!tick) continue;
         const auto event_start = Gow3::DiagNow();
         temp_vblank_loops.fetch_add(1, std::memory_order_relaxed);  // TEMP perf
-        const u64 ticks = 1 + u64(std::max<s64>(0, duration_cast<nanoseconds>(now - deadline).count()) / period.count());
+        last_tick = deadline + period * (ticks - 1);
         {
             std::scoped_lock lock(main_port.vo_mutex);
             status.count += ticks;
@@ -419,7 +435,14 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
             main_port.vblank_cv.notify_all();
         }
         event_us = us(event_start, Gow3::DiagNow());
-        deadline += period * ticks + nanoseconds(std::clamp(Gow3::Presenter::TakeVblankCorrection(), -period.count() / 4, period.count() / 4));
+        // Spread the display's phase corrections over 8 vblanks: applied at once they jitter the frame times the game
+        // measures, which the 59.94 Hz minimum step (StepFrame) turns into extra game time.
+        correction += Gow3::Presenter::TakeVblankCorrection();
+        const s64 applied = std::clamp(correction / 8, -period.count() / 4, period.count() / 4);
+        correction -= applied;
+        deadline += period * ticks + nanoseconds(applied);
+        effective += (double(period.count()) + double(applied) / double(ticks) - effective) / 64;
+        vblank_period.store(s64(effective), std::memory_order_relaxed);
     }
 }
 } // namespace Libraries::VideoOut

@@ -22,4 +22,6 @@ void UpdateDisplay();
 void SetWindowSize(int width, int height);
 void Redraw();
 s64 TakeVblankCorrection();
+// The guest vblanks are locked to the display's refreshes (fixed refresh rate, timing feedback): flips follow them.
+bool VblankLocked();
 } // namespace Gow3::Presenter

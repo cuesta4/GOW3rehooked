@@ -504,4 +504,8 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
                  sceVideoOutSubmitChangeBufferAttribute);
 }
 
+s64 GuestVblankPeriodNs() {
+    return driver ? driver->VblankPeriod() : 0;
+}
+
 } // namespace Libraries::VideoOut

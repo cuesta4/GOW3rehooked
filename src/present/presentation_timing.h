@@ -25,6 +25,7 @@ public:
     u64 EndSimulation();
     void Marker(u64 id, VkLatencyMarkerNV marker);
     s64 TakeCorrection() { return correction.exchange(0, std::memory_order_acq_rel); }
+    bool Locked() const { return locked.load(std::memory_order_acquire); }
     static s64 Now();
 private:
     void Feedback(const std::stop_token& token);

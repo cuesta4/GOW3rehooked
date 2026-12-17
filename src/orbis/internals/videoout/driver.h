@@ -90,6 +90,9 @@ public:
 
     bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
 
+    // Guest vblank period in nanoseconds: the nominal one, or the display's while the flips are locked to it.
+    s64 VblankPeriod() const { return vblank_period.load(std::memory_order_relaxed); }
+
 private:
     struct Request {
         VideoOutPort* port;
@@ -114,6 +117,7 @@ private:
 #ifndef _WIN32
     std::atomic<u32> flip_notifications{};
 #endif
+    std::atomic<s64> vblank_period{};
     std::jthread vblank_thread;
     std::queue<Request> requests;
 };

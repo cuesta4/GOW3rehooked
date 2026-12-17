@@ -8,6 +8,7 @@
 #include "main/host.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/kernel/time.h"
+#include "orbis/internals/videoout/video_out.h"
 #include "patches/prompt_models.h"
 #include "present/presenter.h"
 #include <algorithm>
@@ -443,7 +444,9 @@ struct ReferenceStep {
     unsigned next{}, count{};
     float rate{};
 
-    float Extra(double elapsed, float fps, float period) {
+    // `vblank`: the guest vblank period the shortfall is measured against (the display's while the flips are locked to
+    // it, e.g. 60.000 Hz), so frames a whole refresh long add nothing.
+    float Extra(double elapsed, float fps, float period, float vblank) {
         const bool stalled = elapsed <= 0 || elapsed >= 4.0 / hz;
         if (rate != fps || stalled) *this = {};
         if (stalled) return 0;
@@ -458,7 +461,7 @@ struct ReferenceStep {
         // Smooth the shortfall over two seconds, then filter the rate itself so a single
         // short interval cannot change the speed abruptly. Bound both the backlog and speed.
         constexpr double limit = 0.01, seconds = 2.0;
-        pending = std::min(pending + std::max(0.0, period - sum / n), seconds * limit);
+        pending = std::min(pending + std::max(0.0, double(vblank) - sum / n), seconds * limit);
         const double target = pending / seconds;
         pending -= target * period;
         speed += (target - speed) * (4.0 * period);
@@ -511,7 +514,8 @@ void PS4_SYSV_ABI StepFrame() {
             reference = {};
         } else {
             // Charging the extra time to lead would make the queue controller cancel it.
-            step = std::min(step + reference.Extra(elapsed, rate, period), cap);
+            const s64 vblank = Libraries::VideoOut::GuestVblankPeriodNs();  // the guest rate's outside movies
+            step = std::min(step + reference.Extra(elapsed, rate, period, vblank > 0 ? float(vblank * 1e-9) : period), cap);
         }
         last_step = step;
     }
