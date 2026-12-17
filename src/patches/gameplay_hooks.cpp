@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <immintrin.h>
+#include <utility>
 
 namespace Gow3::Hooks {
 namespace {
@@ -29,6 +30,10 @@ using EntrySensor = void(PS4_SYSV_ABI*)(const u8*, uintptr_t, int);
 EntrySensor original_entry_sensor;
 using BindSoundDefinitionFn = void(PS4_SYSV_ABI*)(u8*, const u8*, const u8*);
 BindSoundDefinitionFn original_bind_sound_definition;
+using SoundEmitterFn = void(PS4_SYSV_ABI*)(uintptr_t);
+SoundEmitterFn original_update_sound_emitter;
+using DestroySoundEmitterFn = void(PS4_SYSV_ABI*)(uintptr_t, uintptr_t);
+DestroySoundEmitterFn original_destroy_sound_emitter;
 struct CornerMotion { uintptr_t actor; __m128 offset; bool valid{}; };
 thread_local CornerMotion* corner_motion{};
 struct AirFrame { uintptr_t actor, context; __m128 offset; float weight; bool applied{}; };
@@ -55,6 +60,32 @@ void PS4_SYSV_ABI BindSoundDefinition(u8* sound, const u8* owner, const u8* bank
         !std::memcmp(sound + 4, "SND_PUSHBLOCK_Rotate", sizeof("SND_PUSHBLOCK_Rotate"))) {
         sound[0x3d] &= 0xfe;
     }
+}
+
+// Emitter entries: +0x10 Scream handle, +0x18 sound definition (cleared to request a stop), def +0x3d bit 0 repeat.
+// Stops the voices of entries whose stop was requested (cleared definition) or, when `repeating`, that would restart.
+void StopEmitterVoices(uintptr_t emitter, u32 mode, bool repeating) {
+    const auto stop = Guest<u32(PS4_SYSV_ABI*)(u32, u32)>(0x245dc0);
+    for (auto node = *reinterpret_cast<uintptr_t*>(emitter + 0x98); node != emitter + 0x98;
+         node = *reinterpret_cast<uintptr_t*>(node)) {
+        auto& handle = *reinterpret_cast<u32*>(node + 0x10);
+        const auto sound = *reinterpret_cast<const u8* const*>(node + 0x18);
+        if (handle && (!sound || (repeating && (sound[0x3d] & 1)))) stop(std::exchange(handle, 0), mode);
+    }
+}
+
+// 011D8230 returns at once while 0117A4E0 reports the emitter's part inactive, so a music change that the script
+// makes in that window (010128A0 clears the old repeat entry) never stops the old voice (#154, #161).
+void PS4_SYSV_ABI UpdateSoundEmitter(uintptr_t emitter) {
+    if (!Guest<bool(PS4_SYSV_ABI*)(uintptr_t)>(0x17a4e0)(emitter)) StopEmitterVoices(emitter, 0, false);
+    original_update_sound_emitter(emitter);
+}
+
+// 011DBFF0 destroys the emitter through 011D7620, which frees the entries without stopping them. A repeat voice
+// left there has no owner left to stop it.
+void PS4_SYSV_ABI DestroySoundEmitter(uintptr_t manager, uintptr_t emitter) {
+    StopEmitterVoices(emitter, 1, true);
+    original_destroy_sound_emitter(manager, emitter);
 }
 
 // The forge approach replaces the active WAD list. Returning to the dock bypasses LoadHds125,
@@ -494,6 +525,13 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
     original_resample_cut = reinterpret_cast<ResampleCut>(PrepareTrampoline(0x14f890, resample_cut));
     constexpr u8 bind_sound[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xd7, 0x49, 0x89, 0xf6};
     original_bind_sound_definition = reinterpret_cast<BindSoundDefinitionFn>(PrepareTrampoline(0x1db8d0, bind_sound));
+    constexpr u8 update_emitter[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                  0x53, 0x48, 0x81, 0xe4, 0xe0, 0xff, 0xff, 0xff};
+    constexpr u8 destroy_emitter[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xf3, 0x49, 0x89, 0xfe,
+                                   0x48, 0x89, 0xdf};
+    original_update_sound_emitter = reinterpret_cast<SoundEmitterFn>(PrepareTrampoline(0x1d8230, update_emitter));
+    original_destroy_sound_emitter =
+        reinterpret_cast<DestroySoundEmitterFn>(PrepareTrampoline(0x1dbff0, destroy_emitter));
     detours.insert(detours.end(), {
         {0x156d10, reinterpret_cast<const void*>(QueryLedgeSupport)},
         {0x597a0, reinterpret_cast<const void*>(HangContact)},
@@ -504,6 +542,8 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
         {0x12bce0, reinterpret_cast<const void*>(ChargedPressUpdate)},
         {0x14f890, reinterpret_cast<const void*>(ResampleCameraCut)},
         {0x1db8d0, reinterpret_cast<const void*>(BindSoundDefinition)},
+        {0x1d8230, reinterpret_cast<const void*>(UpdateSoundEmitter)},
+        {0x1dbff0, reinterpret_cast<const void*>(DestroySoundEmitter)},
     });
     if (config.fps > 60) {
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
