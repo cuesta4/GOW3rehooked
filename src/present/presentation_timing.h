@@ -11,7 +11,8 @@ struct SDL_Window;
 namespace Gow3::Presenter {
 class PresentationTiming {
 public:
-    PresentationTiming(VkDevice device, SDL_Window* window, s64 period, bool present_wait, bool reflex, bool vrr);
+    // `synced`: presents wait for a refresh (FIFO or mailbox).
+    PresentationTiming(VkDevice device, SDL_Window* window, s64 period, bool present_wait, bool reflex, bool vrr, bool synced);
     ~PresentationTiming();
     void Attach(VkSwapchainKHR swapchain);
     void UpdateDisplay(SDL_Window* window);
@@ -29,6 +30,8 @@ public:
     static s64 Now();
 private:
     void Feedback(const std::stop_token& token);
+    void VblankMonitor(const std::stop_token& token);
+    s64 NextVblank(s64 after) const;
     void DisableReflex();
     s64 Pace(VkFence fence, s64 latch, s64 acquire_ns);
     struct Sample { u64 generation, id; s64 latch, ready, submitted; };
@@ -54,6 +57,11 @@ private:
     std::mutex mutex;
     std::condition_variable_any cv;
     Sample pending{};
+    // Without present_wait (AMD on Windows): the display's vblanks from the kernel display driver, phase-locked.
+    void* hwnd{};
+    std::atomic<u32> display_epoch{};
+    std::atomic<s64> vblank_phase{}, vblank_period{};
+    std::jthread vblank_monitor;
     std::jthread feedback;
 };
 s64 TakeVblankCorrection();

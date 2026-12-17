@@ -4,17 +4,21 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <utility>
 #include <immintrin.h>
 #include <mutex>
 #include "orbis/common/thread.h"
 #include "main/host.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace Gow3::Presenter {
 s64 PresentationTiming::Now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 period, bool supported, bool reflex, bool vrr)
+PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 period, bool supported, bool reflex, bool vrr, [[maybe_unused]] bool synced)
     : device(d), period(period), variable(vrr), display(period), pacer(period) {
     UpdateDisplay(window);
     if (supported) wait_present = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(device, "vkWaitForPresentKHR"));
@@ -27,11 +31,76 @@ PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 perio
         if (!set_sleep_mode || !latency_sleep || !set_marker || vkCreateSemaphore(device, &info, nullptr, &sleep_semaphore) != VK_SUCCESS)
             Log("NVIDIA Reflex: initialization failed; using normal presentation pacing");
     }
-    if (wait_present) feedback = std::jthread([this](const std::stop_token& token) { Feedback(token); });
+#ifdef _WIN32
+    // A fixed refresh rate without present_wait (AMD): the display's refreshes come from the kernel display driver.
+    if (!wait_present && !vrr && synced && (hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)))
+        vblank_monitor = std::jthread([this](const std::stop_token& token) { VblankMonitor(token); });
+#endif
+    if (wait_present || vblank_monitor.joinable()) feedback = std::jthread([this](const std::stop_token& token) { Feedback(token); });
 }
 void PresentationTiming::UpdateDisplay(SDL_Window* window) {
     const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
     nominal.store(mode && mode->refresh_rate > 0 ? s64(1'000'000'000. / mode->refresh_rate) : 0, std::memory_order_release);
+    display_epoch.fetch_add(1, std::memory_order_release);  // the vblank monitor reopens the window's display
+}
+s64 PresentationTiming::NextVblank(s64 after) const {
+    const s64 phase = vblank_phase.load(std::memory_order_acquire), p = vblank_period.load(std::memory_order_acquire);
+    if (!phase || p <= 0) return 0;
+    return phase + (after >= phase ? (after - phase + p - 1) / p : -((phase - after) / p)) * p;
+}
+void PresentationTiming::VblankMonitor(const std::stop_token& token) {
+#ifdef _WIN32
+    Common::SetCurrentThreadName("GOW3 display vblank");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);  // the wake-up time is the timestamp
+    // d3dkmthk.h's D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME, D3DKMT_WAITFORVERTICALBLANKEVENT and D3DKMT_CLOSEADAPTER.
+    struct OpenAdapter { WCHAR device[32]; UINT adapter; LUID luid; UINT source; };
+    struct WaitVblank { UINT adapter, device, source; };
+    const HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+    const auto open = reinterpret_cast<LONG(APIENTRY*)(OpenAdapter*)>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromGdiDisplayName"));
+    const auto wait = reinterpret_cast<LONG(APIENTRY*)(const WaitVblank*)>(GetProcAddress(gdi, "D3DKMTWaitForVerticalBlankEvent"));
+    const auto close = reinterpret_cast<LONG(APIENTRY*)(const UINT*)>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+    if (!open || !wait || !close) return Log("Display vblank monitor unavailable: no D3DKMT entry points");
+    OpenAdapter adapter{};
+    u32 epoch = ~0u, late = 0;
+    s64 phase = 0, p = 0;
+    const auto reset = [&] {
+        if (adapter.adapter) close(&adapter.adapter);
+        adapter = {}; phase = 0;
+        vblank_phase.store(0, std::memory_order_release);
+    };
+    while (!token.stop_requested()) {
+        if (const u32 e = display_epoch.load(std::memory_order_acquire); e != epoch || !adapter.adapter) {
+            reset(); epoch = e;
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            if (GetMonitorInfoW(MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST), &info)) {
+                std::copy_n(info.szDevice, CCHDEVICENAME, adapter.device);
+                if (open(&adapter) != 0) adapter.adapter = 0;
+            }
+            if (!adapter.adapter) { std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }
+        }
+        const WaitVblank request{adapter.adapter, 0, adapter.source};
+        if (wait(&request) != 0) { reset(); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+        const s64 now = Now(), nominal_p = nominal.load(std::memory_order_acquire);
+        if (nominal_p <= 0) continue;
+        // Phase and period locked to the wake-ups, which are a few microseconds late: skip a much later one, start over
+        // after several, missed vblanks or a mode change.
+        const s64 n = phase ? (now - phase + p / 2) / p : 0, error = n ? now - (phase + n * p) : 0;
+        if (n && n <= 4 && std::abs(error) > p / 8 && ++late < 8) continue;
+        if (!n || n > 4 || late >= 8 || std::abs(p - nominal_p) > nominal_p / 100) {
+            phase = now; p = nominal_p;
+        } else {
+            phase += n * p + error / 16;
+            p += error / (64 * n);
+        }
+        late = 0;
+        vblank_period.store(p, std::memory_order_release);
+        vblank_phase.store(phase, std::memory_order_release);
+    }
+    reset();
+#else
+    (void)token;
+#endif
 }
 PresentationTiming::~PresentationTiming() {
     feedback.request_stop(); cv.notify_all();
@@ -137,7 +206,7 @@ VkResult PresentationTiming::PaceAndPresent(VkQueue queue, VkFence fence, const 
             present_count.fetch_add(1, std::memory_order_release);
             if (!reflex && latch) {
                 pacer.Submitted(submitted);
-                if (wait_present && id) {
+                if (feedback.joinable() && id) {
                     // Only the newest pending request matters after a stall.
                     std::scoped_lock lock(mutex);
                     pending = {generation, id, latch, ready, submitted};
@@ -183,12 +252,14 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                 if (!swapchain || sample.generation != generation || ReflexActive()) break;
                 if (epoch != generation) { display.Reset(); epoch = generation; last = 0; backlog = 0; }
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
-                const auto result = wait_present(device, swapchain, sample.id, 0);
+                const auto result = wait_present ? wait_present(device, swapchain, sample.id, 0) : VK_SUCCESS;
                 if (result == VK_ERROR_DEVICE_LOST) {
                     Window::CloseOnDeviceLost("vkWaitForPresentKHR failed: -4");
                     return;
                 }
-                const s64 shown = Now();
+                // Without present_wait, the frame shows at the display's first refresh after its present (FIFO).
+                const s64 shown = wait_present ? Now() : NextVblank(sample.submitted + 300'000);
+                if (!shown) break;
                 if (result != VK_TIMEOUT || shown >= timeout) {
                     if (result != VK_SUCCESS || shown - sample.latch > 250'000'000) {
                         display.Reset(); locked = false; correction = 0; congested = false; backlog = 0; last = 0;

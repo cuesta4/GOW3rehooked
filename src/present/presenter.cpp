@@ -1267,7 +1267,6 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     queue = presentation ? presentation->queue : vk.queue;
     reflex_requested = config.nvidia_reflex;
     if (reflex_requested && !vk.reflex) Log("NVIDIA Reflex unavailable; using normal presentation pacing");
-    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested, config.vrr), std::memory_order_release);
     const auto formats = SurfaceFormats();
     hdr = Hdr::Select(window, config, formats);
     display_allows_hdr.store(hdr.has_value(), std::memory_order_relaxed);
@@ -1279,6 +1278,8 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     std::vector<VkPresentModeKHR> modes(mode_count);
     vkGetPhysicalDeviceSurfacePresentModesKHR(vk.physical, vk.surface, &mode_count, modes.data());
     if (std::ranges::find(modes, wanted) != modes.end()) present_mode = wanted;
+    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested,
+                                        config.vrr, present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR), std::memory_order_release);
 #ifdef _WIN32
     // Mailbox presents composed: exclusive full screen with it was refused (-3), which left the screen black.
     const bool full_screen = vk.full_screen_exclusive && config.display_mode != DisplayMode::Windowed;
