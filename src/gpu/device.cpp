@@ -92,10 +92,9 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
     if (hdr && has(instance_available, colorspace) && std::ranges::none_of(instance_extensions, [](const char* name) {
         return std::strcmp(name, colorspace) == 0;
     })) instance_extensions.push_back(colorspace);
-#ifdef _WIN32
-    const bool caps2 = has(instance_available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);  // needed by full_screen_exclusive
+    // Needed by VK_KHR_present_wait2 and VK_EXT_full_screen_exclusive.
+    const bool caps2 = has(instance_available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     if (caps2) instance_extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
-#endif
     const VkInstanceCreateInfo instance_info{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
         .enabledLayerCount = validate ? 1u : 0u, .ppEnabledLayerNames = &layer,
         .enabledExtensionCount = u32(instance_extensions.size()), .ppEnabledExtensionNames = instance_extensions.data()};
@@ -230,11 +229,10 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> device_available(count);
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, device_available.data());
-    bool* present_wait2 = nullptr;  // VK_KHR_present_wait2 needs VK_KHR_get_surface_capabilities2
+    bool* const present_wait2 = caps2 ? &context.present_wait2 : nullptr;
 #ifdef _WIN32
     context.full_screen_exclusive = caps2 && has(device_available, "VK_EXT_full_screen_exclusive");
     if (context.full_screen_exclusive) device_extensions.push_back("VK_EXT_full_screen_exclusive");
-    if (caps2) present_wait2 = &context.present_wait2;
 #endif
     context.ngx = ngx && has(device_available, "VK_NVX_binary_import") && has(device_available, "VK_NVX_image_view_handle");
     if (context.ngx) {
@@ -847,16 +845,6 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
                 wait.pNext = dcc.pNext;
                 dcc.pNext = &present_id;
                 *present_wait = true;
-                if (reflex && HasExtension(available, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
-                    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
-                    VkPhysicalDeviceFeatures2 timeline_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timeline};
-                    vkGetPhysicalDeviceFeatures2(pd, &timeline_query);
-                    if (timeline.timelineSemaphore) {
-                        ext.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
-                        f12.timelineSemaphore = VK_TRUE;
-                        *reflex = true;
-                    }
-                }
             }
         }
     }
@@ -879,6 +867,17 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
         }
     }
 #endif
+    if (reflex && ((present_wait && *present_wait) || (present_wait2 && *present_wait2)) &&
+        HasExtension(available, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+        VkPhysicalDeviceFeatures2 timeline_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timeline};
+        vkGetPhysicalDeviceFeatures2(pd, &timeline_query);
+        if (timeline.timelineSemaphore) {
+            ext.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+            f12.timelineSemaphore = VK_TRUE;
+            *reflex = true;
+        }
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, queue_infos, qci, 0, nullptr, (u32)ext.size(), ext.data()};
     // TEMP fault (debug runs, GOW3_TEMP_FAULT=0 off): VK_EXT_device_fault and NVIDIA diagnostics (checkpoints), read when the device is lost.
     VkPhysicalDeviceFaultFeaturesEXT temp_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, nullptr, VK_TRUE, VK_FALSE};

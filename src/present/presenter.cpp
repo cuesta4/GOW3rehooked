@@ -495,7 +495,6 @@ bool CreateSwapchain(std::string_view why) {
     const void* chain = nullptr;
 #endif
     const VkSwapchainLatencyCreateInfoNV latency{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, .pNext = chain, .latencyModeEnable = VK_TRUE};
-    if (vk.reflex && reflex_requested) chain = &latency;
     swapchain_can_copy = Gow3::DebugEnabled() && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;  // screen captures: debug runs
     VkSwapchainCreateInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .pNext = chain, .surface = vk.surface,
@@ -505,11 +504,10 @@ bool CreateSwapchain(std::string_view why) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = present_mode, .clipped = VK_TRUE, .oldSwapchain = swapchain};
-    // VK_KHR_present_wait2 where the window's surface supports it, else VK_KHR_present_wait. Reflex keeps the latter's
-    // present IDs for its markers (the timing feedback doesn't run under it).
+    // VK_KHR_present_wait2 where the window's surface supports it, else VK_KHR_present_wait (Reflex markers take either's IDs).
     swapchain_wait2 = false;
 #ifdef VK_KHR_present_wait2
-    if (vk.present_wait2 && !(vk.reflex && reflex_requested)) {
+    if (vk.present_wait2) {
         static const auto surface_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
             vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
         VkSurfaceCapabilitiesPresentWait2KHR wait2{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR};
@@ -521,6 +519,7 @@ bool CreateSwapchain(std::string_view why) {
         if (swapchain_wait2) info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
     }
 #endif
+    if (vk.reflex && reflex_requested && (swapchain_wait2 || vk.present_wait)) info.pNext = &latency;
     VkSwapchainKHR created{};
     const auto attempt = [&] {
         const auto result = vkCreateSwapchainKHR(device, &info, nullptr, &created);

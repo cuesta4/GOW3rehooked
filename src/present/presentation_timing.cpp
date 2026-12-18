@@ -133,7 +133,7 @@ void PresentationTiming::Attach(VkSwapchainKHR handle, bool wait2) {
     static constexpr const char* sources[] = {"none", "display vblanks (D3DKMT)", "VK_KHR_present_wait", "VK_KHR_present_wait2"};
     const int source = swapchain_wait2 ? 3 : wait_present ? 2 : vblank_monitor.joinable() ? 1 : 0;
     if (std::exchange(timing_source, source) != source) Log(std::string("Display timing: ") + sources[source]);
-    if (sleep_semaphore) {
+    if (sleep_semaphore && (swapchain_wait2 || wait_present)) {
         const VkLatencySleepModeInfoNV mode{.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV,
             .lowLatencyMode = VK_TRUE, .lowLatencyBoost = VK_TRUE};
         const bool enabled = set_sleep_mode(device, swapchain, &mode) == VK_SUCCESS;
