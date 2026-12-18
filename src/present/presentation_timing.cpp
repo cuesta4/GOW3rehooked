@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "present/presentation_timing.h"
+#include "gpu/device.h"
 #include "present/window.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -275,10 +276,14 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                 if (!swapchain || sample.generation != generation || ReflexActive()) break;
                 if (epoch != generation) { display.Reset(); epoch = generation; last = 0; backlog = 0; }
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
-                const auto result = WaitPresent(sample.id);
+                auto result = WaitPresent(sample.id);
                 if (result == VK_ERROR_DEVICE_LOST) {
-                    Window::CloseOnDeviceLost("vkWaitForPresentKHR failed: -4");
-                    return;
+                    // Mesa on X11 can report a zero-timeout poll as device loss. Submits still catch a real loss.
+                    if (!Vulkan::Get().mesa_x11) {
+                        Window::CloseOnDeviceLost(swapchain_wait2 ? "vkWaitForPresent2KHR failed: -4" : "vkWaitForPresentKHR failed: -4");
+                        return;
+                    }
+                    result = VK_TIMEOUT;
                 }
                 // Without a present wait, the frame shows at the display's first refresh after its present (FIFO).
                 const s64 shown = wait_present || swapchain_wait2 ? Now() : NextVblank(sample.submitted + 300'000);

@@ -100,6 +100,7 @@ struct Device {
     u32 family;
     bool present_wait;
     bool present_wait2;  // enabled on the device; the presenter uses it where the window's surface supports it
+    bool mesa_x11;
     bool reflex;
     bool ngx, fsr;
     bool full_screen_exclusive;  // VK_EXT_full_screen_exclusive: the presenter decides when the window is exclusive

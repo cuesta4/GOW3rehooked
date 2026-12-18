@@ -242,6 +242,10 @@ void Initialize(SDL_Window* window, bool hdr, bool msaa_2x, bool ngx, bool fsr) 
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
     vkGetPhysicalDeviceProperties2(context.physical, &properties);
+#ifdef __linux__
+    const char* backend = SDL_GetCurrentVideoDriver();
+    context.mesa_x11 = backend && std::strcmp(backend, "x11") == 0 && std::strstr(driver.driverInfo, "Mesa");
+#endif
     std::string requested;
     Gpu::DynamicCaps caps{};
     Gpu::AmdDepth2x* amd_depth_2x = nullptr;
