@@ -40,6 +40,10 @@ struct Gen : Ops {
     const bool particle_distortion = ps && code_hash == ParticleDistortionCodeHash();
     const bool particle_soft1 = ps && code_hash == ParticleSoft1CodeHash();
     const bool particle_diffuse1 = ps && code_hash == ParticleDiffuse1CodeHash();
+    const bool particle_specular = ps && code_hash == ParticleSpecularCodeHash();
+    const bool field_alpha = ps && in.coarse_fx && (in.mrt_map[0] >> 6) == 3;
+    const bool particle_soft0 = field_alpha && code_hash == ParticleSoft0CodeHash();
+    const bool particle_diffuse0 = field_alpha && code_hash == ParticleDiffuse0CodeHash();
     bool distort_skip_srgb = false;
     // particleMotionBlur samples a velocity map (0.5 = still) at pc 9 and re-encodes it linear -> sRGB in pc [first, first + 38]
     // (result in v1-v3), an identity only through a FORCE_DEGAMMA sampler. Maps without the sRGB flag (the Nemesis Whip's) came
@@ -1843,6 +1847,18 @@ void Gen::OneInst(const Inst& i, bool last, bool loop) {
         // behind the caster up to the quad edge. Fade in over the first 0.5% of its depth.
         const Id weight = E(tF32, GLSLstd450SmoothStep, CF(0.f), CF(0.005f), Fu(LdU(Vr(3))));
         St(Vr(1), Uf(E(tF32, GLSLstd450FMix, CF(1.f), Fu(LdU(Vr(1))), weight)));
+    } else if ((particle_diffuse0 && i.pc == 31) || (particle_soft0 && i.pc == 68)) {
+        // Soft's depth fade is ready at 68. Its final alpha multiply at 86 uses the same v0 and v1.
+        Id alpha = Fu(LdU(Vr(0)));
+        if (particle_soft0) alpha = FMul(alpha, Fu(LdU(Vr(1))));
+        const IfCtx c = IfBegin(FGe(CF(0.f), alpha));
+        b.Kill();
+        IfEnd(c);
+    } else if (particle_specular && i.pc == 27) {
+        // Keep both implicit-LOD samples in uniform control flow. v7 still holds alpha - 0.01.
+        const IfCtx c = IfBegin(FLt(Fu(LdU(Vr(7))), CF(0.f)));
+        b.Kill();
+        IfEnd(c);
     } else if (particle_distortion && i.pc == 50) {
         const IfCtx c = IfBegin(FLt(Fu(LdU(Vr(0))), CF(0.5f / 255.f)));
         b.Kill();
@@ -1941,6 +1957,11 @@ bool Gen::Block(size_t from, size_t to, bool emit) {
             continue;
         }
         if (particle_soft1 && i.pc == 147) {
+            ++k;
+            continue;
+        }
+        // Specular's EXEC mask and restore are replaced by the per-fragment clip after pc 27.
+        if (particle_specular && ((i.pc >= 19 && i.pc <= 23) || i.pc == 168)) {
             ++k;
             continue;
         }

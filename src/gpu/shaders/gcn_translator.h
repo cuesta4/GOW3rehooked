@@ -44,7 +44,8 @@ inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ?
 inline std::uint64_t ParticleDistortionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbc027c52a0f99b41ull : 0xcfb699171cbda853ull; }
 inline std::uint64_t ParticleSoft1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x2be83e9b3760e0d3ull : 0x27a0de0a3f150121ull; }
 inline std::uint64_t ParticleDiffuse1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1aa9f792f32d6f3full : 0xf71539b44336e0c4ull; }
-// The other particleSoft and particleDiffuse techniques: no shader patches, coarse shading only.
+inline std::uint64_t ParticleSpecularCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x7ac1acca4d3436d7ull : 0x46964e3f44139379ull; }
+// These variants have no guest clip. Zero coverage is safe to discard in the particle field.
 inline std::uint64_t ParticleSoft0CodeHash() { return Gpu::PieceHash::UsesAes() ? 0xa2c0184fce88326bull : 0x6d8768ea6fc832aaull; }
 inline std::uint64_t ParticleDiffuse0CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x65449116bdd09149ull : 0x8c8c388e5f0fd7c8ull; }
 // R_FX particleMotionBlur, plain and alpha-clipped: velocity maps re-encoded linear -> sRGB right after the sample.

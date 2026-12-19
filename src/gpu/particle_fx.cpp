@@ -167,6 +167,7 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
 }
 
 void Renderer::Impl::ResolveFx() {
+    const u32 pair = prof >= Gow3::LiveGpuProf::kFxNative ? ProfBegin({.kind = Gow3::LiveGpuProf::kFx}) : ~0u;
     const FxRun& r = fx_run;
     StageBarrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -204,8 +205,12 @@ void Renderer::Impl::ResolveFx() {
     if (caps.depth_bounds) vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
     SetBlendEquation(cmd, 0, r.count, r.eq);
     SetWriteMask(cmd, 0, r.count, r.mask);
-    vkCmdDraw(cmd, 4, 1, 0, 0);
+#ifdef GOW3_OFFLINE
+    if (fx_ablate != "resolve")
+#endif
+        vkCmdDraw(cmd, 4, 1, 0, 0);
     vkCmdEndRendering(cmd);
+    ProfEnd(pair);
     fx_run.resolve = VK_NULL_HANDLE;
     dyn = {};
 }

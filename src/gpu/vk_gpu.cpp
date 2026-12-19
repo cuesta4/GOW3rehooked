@@ -263,7 +263,9 @@ bool Renderer::Impl::Setup(std::string& error, bool upload_on_main) {
         vkGetPhysicalDeviceProperties(pd, &pp);
         tick_ms = pp.limits.timestampPeriod * 1e-6;
     }
-    if (Gow3::DebugEnabled()) {
+    // Allow GoWscope to request timestamps without enabling the other debug collectors.
+    const char* timestamps = std::getenv("GOW3_GPU_TIMESTAMPS");
+    if (Gow3::DebugEnabled() || (timestamps && std::strcmp(timestamps, "1") == 0)) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2 * kProfQueries};
         vkCreateQueryPool(dev, &qi, nullptr, &prof_pool);
         prof_rec.resize(kProfQueries / 2), flight.prof_rec.resize(kProfQueries / 2);
@@ -1051,6 +1053,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
                        ? Shader(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], unused, rect, ps_table, blend_mode)
                        : ShaderRef{};
     const_patches = nullptr;
+#ifdef GOW3_OFFLINE
+    if (ps && ((prep.distortion && fx_ablate == "distortion") || (prep.particle && fx_ablate == "all"))) return;
+#endif
     if (ps) collect_stored();
     const Target* color0_eff = blend_mode && color[0] ? Redirected(color[0]->base) : nullptr;
     if (blend_mode && std::any_of(draw_rts.begin(), draw_rts.end(), [&](const auto& use) { return use.first == (color0_eff ? color0_eff->t.img : color[0]->t.img); })) {
@@ -1196,7 +1201,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         }
         for (u32 n = bs.unsupported; n; --n) Note("scaled MIN/MAX blend not representable");
     }
-    if (ps && prep.particle && samples == 1 && mode == 1 && !z_write && !stencil_eff && !db_clear && !clear_apart &&
+    if (ps && prep.particle && particle_vrs && samples == 1 && mode == 1 && !z_write && !stencil_eff && !db_clear && !clear_apart &&
         !blend_mode && !bs.square && !(ctx[0x2DC] & 1) && !pred && query_next == ~0u && query_on == ~0u && !query_open &&
         !stats.trace && !boom_on && !object_motion && draw_stored.empty()) {
         static thread_local FxRun candidate;
@@ -1307,7 +1312,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     auto changed = [&](auto& last, const auto& now) { return changed_n(&last, &now, 1); };
     const bool first = !dyn.valid;
     decltype(dyn) prof_before;  // profile: state groups this draw changes
-    if (prof >= 2) prof_before = dyn;
+    if (prof == 2) prof_before = dyn;
     if (first) {  // fixed for every draw
         RenderProbe::Cmd(RenderProbe::Fixed, caps.path == ShaderPath::Objects ? 4 : 1);
         dyn.valid = true;
@@ -1533,7 +1538,9 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     if (probe_px) vkCmdBeginQuery(cmd, q_occ, si, VK_QUERY_CONTROL_PRECISE_BIT);
     u32 prof_draw = ~0u;
     if (prof && prof_pass != ~0u) ++prof_rec[prof_pass / 2].x;
-    if (prof >= 2) {
+    if (prof >= Gow3::LiveGpuProf::kFxNative && ps && prep.particle) {
+        prof_draw = ProfBegin({.a = prep.orb_hash, .x = u16(fx != nullptr), .kind = Gow3::LiveGpuProf::kFx});
+    } else if (prof == 2) {
         u16 ch = 0, bit = 1;
 #define PROF_CH(f) ch |= std::memcmp(&prof_before.f, &dyn.f, sizeof(dyn.f)) ? bit : 0, bit <<= 1;
         PROF_CH(pipeline) PROF_CH(shaders) PROF_CH(vp) PROF_CH(sc) PROF_CH(raster) PROF_CH(bias) PROF_CH(depth) PROF_CH(stencil) PROF_CH(blend) PROF_CH(eq) PROF_CH(mask)
@@ -1921,7 +1928,7 @@ void Renderer::Impl::Retire() {
         static thread_local std::vector<u64> ts;
         ts.resize(3 + n);
         const bool ok = vkGetQueryPoolResults(dev, prof_pool, flight.prof_base, (u32)ts.size(), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
-        Gow3::LiveGpuProf::Publish(flight.frame, ok, ts.data(), flight.prof_rec.data(), n / 2, tick_ms);
+        Gow3::LiveGpuProf::Publish(flight.frame, ok, ts.data(), flight.prof_rec.data(), n / 2, tick_ms, flight.prof);
     }
 }
 
@@ -2000,6 +2007,12 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         return;
     }
     r.prof = r.prof_pool ? Gow3::LiveGpuProf::Level() : 0;
+    const int particles = Gow3::LiveGpuProf::ParticleMode();
+    r.particle_vrs = (particles & 1) != 0;
+#ifdef GOW3_OFFLINE
+    if (r.fx_ablate == "native") r.particle_vrs = false;
+#endif
+    if (particles >= 2 && r.prof_pool) r.prof = r.particle_vrs ? Gow3::LiveGpuProf::kFxVrs : Gow3::LiveGpuProf::kFxNative;
     r.skip_motion_blur = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::MotionBlur);
     r.skip_dof_spartan = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::DepthOfField);
     r.mb_seen_blur = false;

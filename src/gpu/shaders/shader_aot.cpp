@@ -95,6 +95,9 @@ bool LoadKept(const std::filesystem::path& path, u64 stamp, std::vector<Kept>& o
               v.recipe.h.code_hash == Gcn::ParticleDistortionCodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleSoft1CodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleDiffuse1CodeHash() ||
+              v.recipe.h.code_hash == Gcn::ParticleSoft0CodeHash() ||
+              v.recipe.h.code_hash == Gcn::ParticleDiffuse0CodeHash() ||
+              v.recipe.h.code_hash == Gcn::ParticleSpecularCodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleMotionBlurCodeHash() ||
               v.recipe.h.code_hash == Gcn::ParticleMotionBlurClipCodeHash())))
             v.key = v.recipe.Key();

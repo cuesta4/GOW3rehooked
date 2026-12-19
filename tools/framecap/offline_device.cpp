@@ -8,6 +8,10 @@
 
 // The host.cpp pieces the shared renderer code links against (the harness does not build host.cpp).
 namespace Gow3 {
+namespace Vulkan {
+static Device context{};
+const Device& Get() { return context; }
+} // namespace Vulkan
 std::filesystem::path ExecutableDirectory() {
     wchar_t path[MAX_PATH];
     return std::filesystem::path(std::wstring(path, GetModuleFileNameW(nullptr, path, MAX_PATH))).parent_path();
@@ -81,6 +85,7 @@ bool Renderer::Impl::Init(bool validation, std::string& error) {
     if (const auto m = MissingFeatures(pd); !m.empty()) return error = "missing Vulkan features:" + m, false;
     if (CreateDevice(pd, family, {}, &dev) != VK_SUCCESS) return error = "vkCreateDevice failed (features)", false;
     vkGetDeviceQueue(dev, family, 0, &queue);
+    Gow3::Vulkan::context = {.instance = inst, .physical = pd, .device = dev, .queue = queue, .family = family};
     return Setup(error);
 }
 } // namespace Gpu

@@ -536,7 +536,8 @@ bool Renderer::Impl::Identify(Gcn::Stage stage, u64 prog, const u32* user, const
     p.distortion = stage == Gcn::Stage::Pixel && pm.hash == Gcn::ParticleDistortionCodeHash();
     p.particle = SetFragmentShadingRate && stage == Gcn::Stage::Pixel &&
                  (p.distortion || pm.hash == Gcn::ParticleSoft1CodeHash() || pm.hash == Gcn::ParticleDiffuse1CodeHash() ||
-                  pm.hash == Gcn::ParticleSoft0CodeHash() || pm.hash == Gcn::ParticleDiffuse0CodeHash());
+                  pm.hash == Gcn::ParticleSoft0CodeHash() || pm.hash == Gcn::ParticleDiffuse0CodeHash() ||
+                  pm.hash == Gcn::ParticleSpecularCodeHash());
     p.stencil_resolve = stage == Gcn::Stage::Pixel && pm.hash == Gcn::MotionVectorResolveCodeHash();
     p.dof_composite = stage == Gcn::Stage::Pixel && pm.orb_hash == kDofCompositeOrbHash;
     p.linear_copy = stage == Gcn::Stage::Compute && pm.orb_hash == kLinearCopyCsOrbHash;
@@ -642,6 +643,8 @@ u64 ProgramKey(Gcn::Stage stage, u64 code_hash, u64 fetch_hash, u32 rsrc2, bool 
         else if (code_hash == Gcn::ParticleDistortionCodeHash()) code_hash ^= 0x7064697374303031ull;
         else if (code_hash == Gcn::ParticleSoft1CodeHash()) code_hash ^= 0x70736f6674303031ull;
         else if (code_hash == Gcn::ParticleDiffuse1CodeHash()) code_hash ^= 0x7064696666303031ull;
+        else if (code_hash == Gcn::ParticleSoft0CodeHash() || code_hash == Gcn::ParticleDiffuse0CodeHash() ||
+                 code_hash == Gcn::ParticleSpecularCodeHash()) code_hash ^= 0x70636c6970303031ull;
         else if (code_hash == Gcn::ParticleMotionBlurCodeHash() || code_hash == Gcn::ParticleMotionBlurClipCodeHash()) code_hash ^= 0x706d626c72303031ull;
     }
     if (stage == Gcn::Stage::Compute && code_hash == Gcn::SplitMulHiCodeHash()) code_hash ^= 0x6d756c6869303031ull;

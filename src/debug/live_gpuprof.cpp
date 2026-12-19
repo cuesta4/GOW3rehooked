@@ -67,6 +67,7 @@ struct Info {
 static_assert(offsetof(Info, live) == 16 && offsetof(Info, spikes) == 72 && offsetof(Info, lost) == 128 && offsetof(Info, spike_count) == 136 &&
               offsetof(Info, level) == 144 && offsetof(Info, k) == 148 && offsetof(Info, min_ms) == 152);
 Info info;
+std::atomic<int> particle_mode{1};  // bit 0: VRS enabled, bit 1: time particle draws
 
 // Retire thread only.
 float history[kHistory];
@@ -76,9 +77,10 @@ u64 normal_n = 0, archived = 0;  // archived: the last live seq copied to the sp
 } // namespace
 
 int Level() { return info.level.load(std::memory_order_relaxed); }
+int ParticleMode() { return particle_mode.load(std::memory_order_relaxed); }
 void SetLevel(int level) { info.level.store(level, std::memory_order_relaxed); }
 
-void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tick_ms) {
+void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tick_ms, int level) {
     if (!ok) return void(info.lost.fetch_add(1, std::memory_order_relaxed));
 #ifdef GOW3_OFFLINE
     if (offline_sink) offline_sink(ts, in, n, tick_ms);
@@ -95,7 +97,8 @@ void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tic
     }
     const u64 us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     Ring& live = info.live;
-    live.Put({0, frame, 0, us, copy, render, n, kRecords | (spike ? kSpike : 0u)}, [&](u32 i) {
+    const u32 fx = level == kFxNative ? 8u : level == kFxVrs ? 16u : 0u;
+    live.Put({0, frame, 0, us, copy, render, n, kRecords | fx | (spike ? kSpike : 0u)}, [&](u32 i) {
         return Out{in[i], float((ts[3 + 2 * i] - ts[0]) * tick_ms), float((ts[4 + 2 * i] - ts[3 + 2 * i]) * tick_ms)};
     });
     const Frame& now = live.frames[(live.head.load(std::memory_order_relaxed) - 1) % live.frame_cap];
@@ -115,6 +118,15 @@ void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tic
 #else
 #define GOW3_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
+
+GOW3_EXPORT int gow3_particle_vrs(int mode) {
+    using namespace Gow3::LiveGpuProf;
+    if (mode == 0) return particle_mode.fetch_and(~1, std::memory_order_relaxed);
+    if (mode == 1) return particle_mode.fetch_or(1, std::memory_order_relaxed);
+    if (mode == 2) return particle_mode.fetch_or(2, std::memory_order_relaxed);
+    if (mode == 3) return particle_mode.fetch_and(~2, std::memory_order_relaxed);
+    return ParticleMode();
+}
 
 // The tools' entry: level < 0, k <= 0, min_ms < 0 keep the current value. Returns the Info.
 GOW3_EXPORT const void* gow3_gpuprof_set(s32 level, float k, float min_ms) {

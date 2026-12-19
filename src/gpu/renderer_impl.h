@@ -1250,6 +1250,13 @@ struct Renderer::Impl {
     // Queries per frame: copy start, copy end, frame end, then begin/end pairs.
     static constexpr u32 kProfQueries = 16384;
     int prof = 0;  // this frame's level (Submit)
+    bool particle_vrs = true;
+#ifdef GOW3_OFFLINE
+    const std::string_view fx_ablate = [] {
+        const char* mode = std::getenv("GOW3_FX_ABLATE");
+        return std::string_view(mode ? mode : "");
+    }();
+#endif
     VkQueryPool prof_pool = VK_NULL_HANDLE;
     u32 prof_base = 0, prof_n = 0;  // prof_n: pairs claimed so far (atomic_ref, may pass the pool: Retire clamps)
     static inline thread_local u32 prof_pass = ~0u;  // pair of the open rendering pass

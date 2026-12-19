@@ -18,6 +18,7 @@ RING = struct.Struct('<IIQQQQ')      # Ring: frame_cap, rec_cap, frames, recs, h
 INFO = struct.Struct('<IIII56s56sQQiff')  # Info: version, sizes, live, spikes, lost, spike_count, level, k, min_ms
 LIVE, SPIKES = 16, 72                # Ring offsets in Info
 RECORDS, LAPPED, SPIKE = 1, 2, 4     # Frame.ok bits
+FX_NATIVE, FX_VRS = 8, 16
 CH = ('pipeline', 'shaders', 'vp', 'sc', 'raster', 'bias', 'depth', 'stencil', 'blend', 'eq', 'mask', 'constants', 'index')
 NEAR = 240                           # baseline frames: at most this many frames away from the spike
 
@@ -126,7 +127,7 @@ def items(mm, fr):
     out, seen, cur = {}, {}, {}
     for r in recs:
         a, b, n, m, order, x, kind, samples, _, ms = r
-        base = (kind, a, b, n, m, samples) if kind == 0 else (kind, a, b) if kind == 1 else (kind, a) if kind == 2 else (kind,)
+        base = (kind, a, b, n, m, samples) if kind == 0 else (kind, a, b) if kind == 1 else (kind, a) if kind in (2, 4) else (kind,)
         k = seen[base] = seen.get(base, -1) + 1
         key = base + (k,)
         if kind == 0: cur[order >> 16] = key
@@ -143,6 +144,7 @@ def describe(key, rec, ctx, names):
         where = f' in pass c0 {ctx[1]:x} z {ctx[2]:x} {ctx[3]}x{ctx[4]}' if ctx else ''
         return f'draw vs {nm(a)} ps {nm(b)} n {n} inst {m} s{samples} changes {ch}{where} #{key[-1]}'
     if kind == 2: return f'dispatch cs {nm(a)} groups {n}x{m}x{x} #{key[-1]}'
+    if kind == 4: return f'{FX.get(a, hex(a))} #{key[-1]}'
     return f'resync {n} uploads {m} write-backs #{key[-1]}'
 
 
@@ -241,6 +243,66 @@ def _report(io, live, path, opts, extra=None, flagged_only=False):
     io.out(f'report again: gowscope gpu report {path} [--frame N] [--top N]')
 
 
+FX = {0: 'resolve', 0xba9e2fbfe36df390: 'particleSoft0', 0x30e354c9fa8dbe71: 'particleDiffuse0',
+      0x6bb8b90042c89056: 'particleSpecular', 0x6641f8bcef756550: 'particleSoft1',
+      0xc0fc9fb7dde36e11: 'particleDiffuse1', 0x16e114da9da4908f: 'particleDistortion'}
+
+
+def particle_vrs(a, io, live, proc, info):
+    def switch(mode):
+        return live.call('const f = Process.getModuleByName("gow3.exe").findExportByName("gow3_particle_vrs"); '
+                         'if (!f) throw new Error("rebuild gow3.exe with particle VRS profiling"); '
+                         f'return new NativeFunction(f, "int", ["int"])({mode});')
+
+    if a.mode in ('on', 'off', 'status'):
+        previous = switch({'on': 1, 'off': 0, 'status': -1}[a.mode])
+        return io.json({'particle_vrs': ('on' if previous & 1 else 'off') if a.mode == 'status' else a.mode})
+    if not 0 < a.seconds < float('inf'): raise ValueError('--seconds must be positive and finite')
+    reader = RingReader(proc, info + LIVE)
+    reader.drain()
+    frames = []
+    previous = switch(2)
+    try:
+        start = time.monotonic()
+        end = start + 0.25 + a.seconds
+        while time.monotonic() < end:
+            time.sleep(0.025)
+            data = reader.drain()
+            if time.monotonic() - start < 0.25: continue
+            pos = 0
+            while pos < len(data):
+                _, _, _, _, copy, render, n, flags = FRAME.unpack_from(data, pos)
+                pos += FRAME.size
+                records = memoryview(data)[pos:pos + REC.size * n]
+                pos += len(records)
+                if not flags & (FX_NATIVE | FX_VRS) or not flags & RECORDS: continue
+                if bool(flags & FX_VRS) != bool(previous & 1): raise ValueError('VRS changed during capture')
+                draws = {}
+                for h, _, _, _, _, coarse, kind, _, _, ms in REC.iter_unpack(records):
+                    if kind != 4: continue
+                    row = draws.setdefault(h, [0., 0, 0])
+                    row[0] += ms
+                    row[1] += 1
+                    row[2] += coarse
+                frames.append((copy + render, draws))
+    finally:
+        if not previous & 2: switch(3)
+
+    def timings(values):
+        return {'mean_ms': round(statistics.fmean(values), 4), 'p95_ms': round(_pct(sorted(values), .95), 4),
+                'max_ms': round(max(values), 4)}
+
+    if not frames: raise ValueError('no GPU frames: start gow3.exe with GOW3_GPU_TIMESTAMPS=1 and keep rendering')
+    rows = {}
+    for h in {h for _, d in frames for h in d}:
+        counts = [d[h] for _, d in frames if h in d]
+        rows[FX.get(h, hex(h))] = dict(timings([r[0] for r in counts]), active_frames=len(counts),
+                                       draws=sum(r[1] for r in counts), vrs_draws=sum(r[2] for r in counts))
+    total = timings([sum(r[0] for r in d.values()) for _, d in frames])
+    io.json({'vrs': 'on' if previous & 1 else 'off', 'frames': len(frames), 'gpu_frame': timings([t for t, _ in frames]),
+             'particles_including_resolve': total, 'per_active_frame': rows, 'lapped': reader.lapped})
+
+
 def cmd_gpu(a, io, live):
     if a.action == 'report':
         caps = sorted((LOCAL / 'gpu').glob('*.gpuprof'), key=lambda p: p.stat().st_mtime)
@@ -258,6 +320,7 @@ def cmd_gpu(a, io, live):
         info = configure(live)
     proc = Proc(live.pid)
     try:
+        if a.action == 'vrs': return particle_vrs(a, io, live, proc, info)
         st = status(proc, info)
         if a.action in ('status', 'level'): return io.json(st)
         opts = dict(k=a.k, min_ms=a.min_ms, worst=a.worst, top=a.top, frame=a.frame)

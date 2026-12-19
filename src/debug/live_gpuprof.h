@@ -7,7 +7,9 @@
 // much larger ring.
 // Exported as gow3_gpuprof_set(level, k, min_ms), which also switches the level live.
 namespace Gow3::LiveGpuProf {
-enum : u8 { kPass, kDraw, kDispatch, kResync };
+enum : u8 { kPass, kDraw, kDispatch, kResync, kFx };  // kFx: a OrbShdr hash (0 = resolve), x actual 2x2
+enum : int { kFxNative = 3, kFxVrs = 4 };  // extra profiling levels for the particle benchmark
+int ParticleMode();
 // One begin/end timestamp pair.
 //   pass:     a, b color 0 and depth base; n x m extent; x draws in it
 //   draw:     a, b vs and ps address; n vertex/index count, m instances; x dynamic state groups it changed (bit per group,
@@ -28,7 +30,7 @@ int Level();
 void SetLevel(int level);
 // Retire thread, per retired frame: `ts` holds copy start, copy end, frame end, then `n` begin/end pairs (`ok` false: the
 // query results were not all available and the frame only counts as lost).
-void Publish(u64 frame, bool ok, const u64* ts, const Rec* recs, u32 n, double tick_ms);
+void Publish(u64 frame, bool ok, const u64* ts, const Rec* recs, u32 n, double tick_ms, int level);
 #ifdef GOW3_OFFLINE
 inline void (*offline_sink)(const u64* ts, const Rec* recs, u32 n, double tick_ms);  // framecap replay: every published frame
 #endif

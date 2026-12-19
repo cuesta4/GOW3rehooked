@@ -967,6 +967,9 @@ def parser():
         for args, kw in (*opts, *(gpu_opts if analysis else ())): p.add_argument(*args, **kw)
         p.set_defaults(fn=cmd_gpu)
     gcmd('status', 'level, spike detector thresholds and ring counters', analysis=False)
+    gcmd('vrs', 'particle VRS: switch manually or measure GPU milliseconds per frame at the current setting',
+         (['mode'], {'nargs': '?', 'choices': ['on', 'off', 'status', 'measure'], 'default': 'status'}),
+         (['--seconds'], {'type': float, 'default': 4.0, 'help': 'capture duration for measure'}), analysis=False)
     gcmd('level', 'switch live: 0 off, 1 passes/dispatches/uploads, 2 also every draw',
          (['level'], {'type': int, 'choices': [0, 1, 2]}),
          (['--k'], {'type': float, 'help': 'in-game spike detector: above k x median of the last 64 frames ...'}),
