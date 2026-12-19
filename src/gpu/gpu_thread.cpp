@@ -542,11 +542,12 @@ void SetSpareArenas(u64 half0, u64 small0, u64 half1, u64 small1) {
 }
 
 // A frame's cost from the game's start to the GPU's end, without its waits between threads: measured alike with and without
-// the reserve, so the choice follows the frames and never sticks.
+// the reserve, so the choice follows the frames and never sticks. The reserve goes after 64 frames with 1.5 ms to spare and
+// comes back at a missed flip or two frames in 64 with less than 0.75 ms: what a frame varies by, at any frame rate.
 void FrameCost(std::chrono::nanoseconds cost) {
     const s64 ns = cost.count(), period = FramePeriodNs(graphics.fps);
     const bool without = no_reserve.load(std::memory_order_relaxed);
-    u64 slow = slow_frames.load(std::memory_order_relaxed) << 1 | u64(ns > period * (without ? 85 : 70) / 100);
+    u64 slow = slow_frames.load(std::memory_order_relaxed) << 1 | u64(ns > period - (without ? 750'000 : 1'500'000));
     if (ns >= period) slow = slow << 1 | 1;  // one missed flip brings the reserve back, else two slow frames
     slow_frames.store(slow, std::memory_order_relaxed);
     no_reserve.store(without ? std::popcount(slow) < 2 : !slow, std::memory_order_relaxed);

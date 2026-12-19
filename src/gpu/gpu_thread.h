@@ -26,7 +26,7 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
 // already rewrote that arena; the real GPU has read it by then.
 void AwaitCopies();
 // Input latency: with frames finished ahead of their flips, the frame loop starts the next one only when one submit at most still
-// waits for its flip (the reserve), or none while the frames take well under a frame's time, from the game to the GPU. Without
+// waits for its flip (the reserve), or none while the frames fit in a frame's time, from the game to the GPU. Without
 // the wait every stage fills up, each queued frame a whole frame of lag.
 void AwaitQueue();
 bool QueueLimited();  // it does: the frames finish ahead of their flips
