@@ -41,6 +41,9 @@ public:
     explicit AddressSpace();
     ~AddressSpace();
 
+    /// Windows: placeholders the host reserved beforehand; the constructor takes them over.
+    static inline std::vector<VAddr> held_placeholders;
+
     struct Traits {
         using Entry = u8*;
         static constexpr size_t ADDRESS_SPACE_BITS = 40;

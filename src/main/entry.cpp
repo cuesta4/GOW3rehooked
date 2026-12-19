@@ -9,6 +9,7 @@
 #include "orbis/common/ntapi.h"
 #include "orbis/common/util.h"
 #include "orbis/core/cpu_patches.h"
+#include "orbis/core/address_space.h"
 #include "orbis/core/aerolib/stubs.h"
 #include "orbis/core/emulator_settings.h"
 #include "orbis/core/file_sys/fs.h"
@@ -298,22 +299,18 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
         early_window = flags == 0 && UsesNgx(config);
         if (early_window) {
             // Keep the video arena within the renderer's 32 GiB mirror. CUDA can otherwise reserve
-            // the low addresses before Orbis sees them. Reserve only this range during Vulkan startup,
-            // then release it for Orbis to take ownership with its own placeholders.
-            struct LowGuestAddresses {
-                std::vector<void*> reservations;
-                ~LowGuestAddresses() {
-                    for (void* base : reservations) VirtualFree(base, 0, MEM_RELEASE);
-                }
-            } low;
-            constexpr uintptr_t limit = 1ull << 35;
+            // the low addresses before Orbis sees them. Reserve only this range during Vulkan startup;
+            // Orbis then takes the placeholders over, never released: the driver's threads could
+            // take the range in between, and the GPU was lost a few frames into the game.
+            constexpr uintptr_t limit = 1ull << 35, granularity = 0x10000;
             for (uintptr_t addr = 0x80000000; addr < limit;) {
                 MEMORY_BASIC_INFORMATION region{};
                 if (!VirtualQuery(reinterpret_cast<const void*>(addr), &region, sizeof(region))) break;
                 const auto end = std::min(limit, reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize);
-                if (region.State == MEM_FREE) {
-                    if (void* base = VirtualAlloc(reinterpret_cast<void*>(addr), end - addr, MEM_RESERVE, PAGE_NOACCESS))
-                        low.reservations.push_back(base);
+                const auto lo = (addr + granularity - 1) & ~(granularity - 1), hi = end & ~(granularity - 1);
+                if (region.State == MEM_FREE && lo < hi) {
+                    if (void* base = VirtualAlloc2(nullptr, reinterpret_cast<void*>(lo), hi - lo, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0))
+                        Core::AddressSpace::held_placeholders.push_back(reinterpret_cast<VAddr>(base));
                 }
                 addr = end;
             }

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <iterator>
 #include <map>
 #include <span>
 #include <vector>
@@ -167,7 +169,9 @@ struct AddressSpace::Impl {
 
             // Check for free memory areas
             // Restrict region size to avoid overly fragmenting the virtual memory space.
-            if (info.State == MEM_FREE && info.RegionSize > 0x1000000) {
+            if ((info.State == MEM_FREE && info.RegionSize > 0x1000000) ||
+                std::ranges::contains(held_placeholders,
+                                      reinterpret_cast<VAddr>(info.BaseAddress))) {
                 VAddr addr = Common::AlignUp(reinterpret_cast<VAddr>(info.BaseAddress), alignment);
                 regions.emplace(addr,
                                 MemoryRegion{addr, PAddr(-1), size, PAGE_NOACCESS, -1, false});
@@ -176,12 +180,30 @@ struct AddressSpace::Impl {
 
         // Reserve all detected free regions.
         for (auto region : regions) {
+            if (std::ranges::contains(held_placeholders, region.first)) {
+                continue;
+            }
             auto addr = static_cast<u8*>(VirtualAlloc2(
                 process, reinterpret_cast<PVOID>(region.second.base), region.second.size,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0));
             // All marked regions should reserve fine since they're free.
             ASSERT_MSG(addr, "Unable to reserve virtual address space: {}",
                        Common::GetLastErrorMsg());
+        }
+
+        // A mapping needs a single placeholder: join the held ones with their neighbours.
+        for (auto it = regions.begin(); std::next(it) != regions.end();) {
+            auto& region = it->second;
+            const auto next = std::next(it);
+            if (region.base + region.size != next->first) {
+                it = next;
+                continue;
+            }
+            region.size += next->second.size;
+            ASSERT_MSG(VirtualFreeEx(process, reinterpret_cast<PVOID>(region.base), region.size,
+                                     MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS),
+                       "Unable to join placeholders: {}", Common::GetLastErrorMsg());
+            regions.erase(next);
         }
 
         // Set these constants to ensure code relying on them works.
