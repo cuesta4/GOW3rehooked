@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Sharpens the DLSS/DLAA output with AMD's RCAS (present/fsr/ffx_fsr1.h): NGX no longer sharpens, while FSR runs its
-// own RCAS. Strength 1 is RCAS's maximum; the denoise term matches the one inside FSR 3.
+// Sharpens the picture with AMD's RCAS (present/fsr/ffx_fsr1.h). Strength 1 is RCAS's maximum; the denoise term matches the one inside FSR 3.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;

@@ -388,6 +388,7 @@ Renderer::~Renderer() {
         if (p) vkDestroyPipeline(d->dev, p, nullptr);
     if (d->q_stat) vkDestroyQueryPool(d->dev, d->q_stat, nullptr), vkDestroyQueryPool(d->dev, d->q_occ, nullptr);
     d->DestroySmaa();
+    d->DestroyRcas();
     d->DestroyFx();
     d->DestroyDlaa();
     d->DestroyDisplayTargets();
@@ -1601,6 +1602,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         dlaa.mb_out_base = 0, RedirectChanged();
     if (scene_resolve) {
         SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
+        if (!dlaa.on) SharpenScene(*color[0]);
         // SR: publish this submission's scene bias for its parallel blocks (recorded after this walk) and cache the
         // render size for the next submission's pre-resolve draws. Only when a resolve was recorded (pending set):
         // without an evaluation there is no upscale to compensate.
@@ -2099,6 +2101,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     }
     if (r.regrow) Impl::Stalled(r.stall_evicts, r.stall_evict_ns, [&] { r.Regrow(); });
     if (r.smaa.want.load(std::memory_order_relaxed) != r.smaa.size) r.ResizeSmaa();
+    if (const u32 want = Gow3::Extras::Sharpness() ? r.rcas.want.load(std::memory_order_relaxed) : 0; want != r.rcas.size) r.ResizeRcas(want);
     r.sr_serial = r.threads.empty() || r.stats.trace;
     if (r.dlaa.on) r.BeginDlaaFrame();
     if (r.sr_possible) {

@@ -1530,6 +1530,23 @@ struct Renderer::Impl {
     bool SetupSmaa();
     void ResizeSmaa();  // a frame's start
     void DestroySmaa();
+    // ---- Sharpening before the HUD (rcas.cpp) ----
+    struct Rcas {
+        bool tried = false;
+        VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        Tex image;                      // DLSS's output before sharpening, or the sharpened scene before its copy back
+        u32 size = 0;                   // width | height << 16 of it (0: sharpening is off)
+        std::atomic<u32> want{0};       // the last picture's to sharpen: the next frame's start makes it that size
+    } rcas;
+    bool SetupRcas();
+    void ResizeRcas(u32 size);  // a frame's start
+    void DestroyRcas();
+    bool SharpenReady(u32 w, u32 h);  // sharpening is on and its image has this size (else from the next frame)
+    void Sharpen(VkImageView from, VkImageView to, u32 w, u32 h);
+    void SharpenScene(const Target& scene);  // in place, with no temporal upscaler
     // ---- Temporal AA after the scene resolve (dlaa.cpp, fsr.cpp) ----
     struct Fsr;
     struct Dlaa {
@@ -1548,9 +1565,6 @@ struct Renderer::Impl {
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
-        VkPipeline rcas = VK_NULL_HANDLE;            // dlaa/rcas.comp: sharpening after NGX
-        Tex unsharp;                                 // NGX's output while sharpening is on; RCAS writes the real one
-        u32 unsharp_size = 0;                        // width | height << 16
         VkSampler point = VK_NULL_HANDLE;
         Tex mv;                                      // RG16F motion
         Target output{};                             // native AA output, reusable as a color attachment for DLAA

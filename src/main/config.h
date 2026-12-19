@@ -118,7 +118,7 @@ struct Config {
     UpscaleQuality fsr_quality = UpscaleQuality::Quality;
     DlssPreset dlss_preset = DlssPreset::M;  // live (Extras): Preset K shows a grid in dark areas
     std::string fsr_version = "auto";        // live (Extras): an FSR SDK provider version name, or auto
-    unsigned sharpness = 0;                 // live (Extras): SharpnessLevels, on the DLSS or FSR output
+    unsigned sharpness = 0;                 // live (Extras): SharpnessLevels, on the 3D scene
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;

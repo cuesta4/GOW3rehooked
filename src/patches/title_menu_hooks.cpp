@@ -93,7 +93,7 @@ bool continue_available{};
 UI::GameLanguage menu_language{};
 
 // Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
-// quality mode and its preset (DLSS) or version (FSR) instead (RowOption). SharpeningOption's row exists only with one.
+// quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, PaperWhite, Msaa, Filtering, AntiAliasingOption, Scaler,
                     MotionBlur, DepthOfField, Bloom, LighterParticles, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
                     DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, SharpeningOption, OptionCount, Empty = OptionCount };
@@ -171,11 +171,8 @@ void SetResolutionChoices() {
 }
 
 Option RowOption(u32 row) {
-    const auto& options = pages[page];
+    const Option option = pages[page][row];
     const u32 upscaler = settings[UpscalerOption].index;
-    // Without an upscaler, the rows from Sharpening on move up one.
-    if (upscaler == kNoUpscaler && std::find(options, options + row + 1, SharpeningOption) != options + row + 1) ++row;
-    const Option option = row < std::size(options) ? options[row] : Empty;
     if (upscaler != kNoUpscaler && option == Msaa) return upscaler == kDlss ? DlssQualityOption : FsrQualityOption;
     if (upscaler != kNoUpscaler && option == AntiAliasingOption) return upscaler == kDlss ? DlssPresetOption : FsrVersionOption;
     return option;
@@ -1142,7 +1139,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             setting.index = (setting.index + (forward ? 1 : u32(setting.values.size()) - 1)) % u32(setting.values.size());
             if (option == Aspect) SetResolutionChoices();
             if (option == Resolution) resolution_choices[settings[Aspect].index] = setting.index;
-            // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows and adds Sharpening.
+            // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows.
             if (option == Aspect || option == Mechanism || option == DisplayModeOption || option == Hdr || option == UpscalerOption) WriteRows();
             else WriteRow(row);
             // Applied live: no restart.

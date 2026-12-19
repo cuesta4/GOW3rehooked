@@ -44,7 +44,7 @@ void SetPreset(DlssPreset preset);
 std::string FsrVersion();
 void SetFsrVersion(std::string_view name);
 u32 FsrVersionGeneration();
-// Sharpening of the DLSS or FSR output in percent (SharpnessLevels, 0 is off), applied live.
+// Sharpening of the 3D scene in percent (SharpnessLevels, 0 is off), applied live.
 u32 Sharpness();
 void SetSharpness(u32 percent);
 

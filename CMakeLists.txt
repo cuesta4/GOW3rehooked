@@ -155,10 +155,10 @@ set(fsr_spv ${CMAKE_CURRENT_BINARY_DIR}/fsr_motion_spv.inc)
 add_custom_command(OUTPUT ${fsr_spv}
     COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -DFSR_REACTIVE ${SRC}/gpu/dlaa/motion.comp -o ${fsr_spv}
     DEPENDS ${SRC}/gpu/dlaa/motion.comp VERBATIM)
-set(rcas_spv ${CMAKE_CURRENT_BINARY_DIR}/dlaa_rcas_spv.inc)  # DLSS/DLAA: sharpening of the output (gpu/dlaa/rcas.comp)
+set(rcas_spv ${CMAKE_CURRENT_BINARY_DIR}/rcas_spv.inc)  # Sharpening (gpu/rcas.cpp)
 add_custom_command(OUTPUT ${rcas_spv}
-    COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -I ${easu_dir} ${SRC}/gpu/dlaa/rcas.comp -o ${rcas_spv}
-    DEPENDS ${SRC}/gpu/dlaa/rcas.comp ${easu_dir}/ffx_a.h ${easu_dir}/ffx_fsr1.h VERBATIM)
+    COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -I ${easu_dir} ${SRC}/gpu/rcas/rcas.comp -o ${rcas_spv}
+    DEPENDS ${SRC}/gpu/rcas/rcas.comp ${easu_dir}/ffx_a.h ${easu_dir}/ffx_fsr1.h VERBATIM)
 target_sources(gow3 PRIVATE ${dlaa_spv} ${fsr_spv} ${rcas_spv})
 foreach(lut area_tex search_tex)
     set(lut_file ${SRC}/gpu/smaa/${lut}.bin)

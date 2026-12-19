@@ -136,7 +136,7 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Choice(value, config.dlss_preset, DlssPresets);
         } else if (key == "fsr_version") {
             if ((valid = !value.empty())) config.fsr_version = value;
-        } else if (key == "upscaler_sharpness") {
+        } else if (key == "sharpness") {
             unsigned parsed{};
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
             if ((valid = error == std::errc{} && end == value.data() + value.size() &&
@@ -256,7 +256,7 @@ auto ExtrasValues(const Config& config) {
         {"controller_in_background", flag(config.controller_in_background)},
         {"dlss_preset", std::string(DlssPresets[size_t(config.dlss_preset)])},
         {"fsr_version", config.fsr_version},
-        {"upscaler_sharpness", std::to_string(config.sharpness)},
+        {"sharpness", std::to_string(config.sharpness)},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
         {"bloom", flag(config.bloom)},
