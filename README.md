@@ -127,7 +127,7 @@ Performance is the main goal of the project. Both screenshots show the same scen
 
 ### Resolution and frame rate
 
-The game can render at resolutions from 480p up to 5120x2880, with 1080p as the PS4 original. The higher, the heavier. The frame rate can be 30, 40, 60, 120, 240 or 480 FPS, with deltatime.
+The game can render at resolutions from 480p up to 5120x2880, with 1080p as the PS4 original. The higher, the heavier. The frame rate can be 30, 40, 60, 120, 144, 180, 240 or 480 FPS, with deltatime.
 
 The game supports 16:9, 16:10, 21:9, 32:9, 4:3 and 5:4. Wider screens show more of the scene. On ultrawide, menus and HUD elements such as the combo rating and the Photo Mode HUD stay near the screen edges.
 
@@ -275,7 +275,7 @@ Defaults are in bold.
 | Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest. |
 | HDR10 | **Off**, On | Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display. |
 | Paper White | **Auto** (Windows), 80–500 nits | How bright the game's white is in HDR10. Auto follows the SDR content brightness set in Windows. Higher values make the whole picture brighter; highlights still stop at the display's peak. |
-| Frame Rate | 30, 40, **60**, 120, 240, 480 FPS | The game runs at 30, 40, 60, 120, 240 or 480 FPS with deltatime. Higher FPS needs more CPU and GPU power. |
+| Frame Rate | 30, 40, **60**, 120, 144, 180, 240, 480 FPS | The game runs at any of these rates with deltatime. Higher FPS needs more CPU and GPU power. |
 | VRR | **Off**, On | For G-SYNC and FreeSync displays, in full screen. The display runs at its highest refresh rate and follows the game FPS. |
 | VSync | **FIFO**, Mailbox, Off | FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless. |
 | NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex. |

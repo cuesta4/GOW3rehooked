@@ -111,7 +111,7 @@ constexpr auto resolution_names = [] {
         names[i] = Resolutions[i].name;
     return names;
 }();
-constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
+constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "144 FPS", "180 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
     msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, post_aa[]{"Off", "CMAA2", "Fast Adaptive AA", "SMAA", "SMAA + FAAA"},
     upscalers[]{"Off", "DLSS", "FSR"},
@@ -204,7 +204,7 @@ bool Selectable(u32 row) {
 }
 float ValueWidth(std::string_view value) {
     constexpr std::pair<std::string_view, float> widths[]{
-        {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
+        {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"144 FPS", 135}, {"180 FPS", 134}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
         {"Trilinear", 178}, {"CMAA2", 129}, {"Fast Adaptive AA", 324}, {"SMAA", 110}, {"SMAA + FAAA", 270}, {"DLAA", 110}, {"DLSS", 110}, {"FSR", 80}, {"Native AA", 173},

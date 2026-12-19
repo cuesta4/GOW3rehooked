@@ -86,8 +86,9 @@ struct FrameRate {
     int nominal;
     std::string_view name;
 };
-inline constexpr std::array<FrameRate, 6> FrameRates{{
-    {30, "29.97"}, {40, "39.96"}, {60, "59.94"}, {120, "119.88"}, {240, "239.76"}, {480, "479.52"},
+inline constexpr std::array<FrameRate, 8> FrameRates{{
+    {30, "29.97"}, {40, "39.96"}, {60, "59.94"}, {120, "119.88"},
+    {144, "143.86"}, {180, "179.82"}, {240, "239.76"}, {480, "479.52"},
 }};
 // Match the eboot's original 0x426fc28f float, including its rounding.
 inline constexpr float GameFrameRate(int nominal) { return 59.94f * (static_cast<float>(nominal) / 60.f); }
