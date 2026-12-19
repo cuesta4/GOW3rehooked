@@ -43,7 +43,16 @@ jobs:
           Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
           # C:\dl is the download staging area; it stays excluded until hashes are taken, then the copy to C:\scan is
           # what Defender judges.
-          Add-MpPreference -ExclusionPath C:\dl
+          for ($attempt = 1; ; $attempt++) {
+            try {
+              Add-MpPreference -ExclusionPath C:\dl -ErrorAction Stop
+              break
+            } catch {
+              if ($attempt -ge 4 -or "$_" -notmatch '0x800106(ba|b5)') { throw }
+              Write-Warning "Defender configuration failed, retrying in 10 seconds: $_"
+              Start-Sleep 10
+            }
+          }
           & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Out-Host
           (Get-CimInstance Win32_OperatingSystem).Caption
           Get-MpComputerStatus | Format-List AMRunningMode, AMProductVersion, AntivirusSignatureVersion, RealTimeProtectionEnabled, IoavProtectionEnabled, IsTamperProtected
@@ -151,9 +160,17 @@ jobs:
                 continue
               }
               "$(Get-Date -Format T)   scanning $($f.Name)"
-              $out = & $mp -Scan -ScanType 3 -File $f.Path -DisableRemediation 2>&1 | Out-String
-              $result = switch ($LASTEXITCODE) { 0 { 'clean' } 2 { 'detected' } default { "scan error $_" } }
-              if ($LASTEXITCODE -ne 0) { $out | Out-Host }
+              for ($attempt = 1; ; $attempt++) {
+                $out = & $mp -Scan -ScanType 3 -File $f.Path -DisableRemediation 2>&1 | Out-String
+                $code = $LASTEXITCODE
+                if ($code -eq 0) { $result = 'clean'; break }
+                $out | Out-Host
+                $result = "scan error $code"
+                if ($out -notmatch 'Failed with hr = (0x[0-9a-f]+)') { break }
+                $result = "scan error $($Matches[1])"
+                if ($attempt -ge 4 -or $Matches[1] -notin '0x800106ba', '0x800106b5') { break }
+                Start-Sleep 10
+              }
               & $row $group $f.Name $sha $f.Path $result
             }
           }
@@ -162,9 +179,9 @@ jobs:
           foreach ($r in $rows) { if ($r.Result -eq 'clean' -and -not (Test-Path -LiteralPath $r.Path -PathType Leaf)) { $r.Result = 'removed' } }
           $names = @{}; Get-MpThreat | ForEach-Object { $names[$_.ThreatID] = $_.ThreatName }
           $detections = @(Get-MpThreatDetection)
-          foreach ($r in $rows | Where-Object Result -ne 'clean') {
-            $hit = $detections | Where-Object { $_.Resources -like "*$($r.Path)*" } | Select-Object -First 1
-            if ($hit) { $r.Threat = $names[$hit.ThreatID] }
+          foreach ($r in $rows) {
+            $hit = $detections | Where-Object { $_.Resources -like "*$([WildcardPattern]::Escape($r.Path))*" } | Select-Object -First 1
+            if ($hit) { $r.Result = 'detected'; $r.Threat = $names[$hit.ThreatID] }
           }
           $rows | Format-Table Group, File, Result, Threat, Sha256 -AutoSize | Out-String -Width 400
           Get-MpThreatDetection | Format-List InitialDetectionTime, ThreatID, Resources, ActionSuccess, DetectionSourceTypeID
