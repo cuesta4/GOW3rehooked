@@ -7,8 +7,8 @@
 // much larger ring.
 // Exported as gow3_gpuprof_set(level, k, min_ms), which also switches the level live.
 namespace Gow3::LiveGpuProf {
-enum : u8 { kPass, kDraw, kDispatch, kResync, kFx };  // kFx: a OrbShdr hash (0 = resolve), x actual 2x2
-enum : int { kFxNative = 3, kFxVrs = 4 };  // extra profiling levels for the particle benchmark
+enum : u8 { kPass, kDraw, kDispatch, kResync, kFx };  // kFx: a OrbShdr hash (0 = resolve, 1 = depth reduction), x half resolution
+enum : int { kFxNative = 3, kFxHalf = 4 };  // extra profiling levels for the particle benchmark
 int ParticleMode();
 // One begin/end timestamp pair.
 //   pass:     a, b color 0 and depth base; n x m extent; x draws in it

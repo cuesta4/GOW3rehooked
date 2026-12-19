@@ -403,15 +403,6 @@ DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionPro
     }
 
     if (c.path == ShaderPath::Objects) {
-        if (HasExtension(available, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
-            VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
-            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rate};
-            vkGetPhysicalDeviceFeatures2(pd, &features);
-            VkPhysicalDeviceFragmentShadingRatePropertiesKHR limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
-            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
-            vkGetPhysicalDeviceProperties2(pd, &properties);
-            c.fragment_shading_rate = rate.pipelineFragmentShadingRate && limits.maxFragmentSize.width >= 2 && limits.maxFragmentSize.height >= 2;
-        }
         c.gpl_fast_link = false;
         c.unrestricted_topology = true;
         c.depth_clip_negative_one_to_one = true;
@@ -658,7 +649,6 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
 
     std::vector<const char*> ext(std::begin(kRequiredExtensions), std::end(kRequiredExtensions));
     VkPhysicalDeviceShaderObjectFeaturesEXT so{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, nullptr, VK_TRUE};
-    VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR, nullptr, VK_TRUE};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, nullptr, VK_TRUE};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
 
@@ -680,11 +670,6 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
         ext.push_back(VK_EXT_SHADER_OBJECT_EXTENSION_NAME);
         so.pNext = f13_next;
         f13_next = &so;
-        if (dc.fragment_shading_rate) {
-            ext.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
-            rate.pNext = f13_next;
-            f13_next = &rate;
-        }
     } else {
         if (dc.cache_control) f13.pipelineCreationCacheControl = VK_TRUE;
         if (dc.path == ShaderPath::Gpl) {
@@ -989,7 +974,6 @@ void Renderer::Impl::LoadDeviceFunctions() {
         LOAD(SetPolygonMode, vkCmdSetPolygonModeEXT);
         LOAD(SetSampleMask, vkCmdSetSampleMaskEXT);
         LOAD(SetLogicOpEnable, vkCmdSetLogicOpEnableEXT);
-        if (caps.fragment_shading_rate) LOAD(SetFragmentShadingRate, vkCmdSetFragmentShadingRateKHR);
     }
     if (caps.rasterization_samples) LOAD(SetSamples, vkCmdSetRasterizationSamplesEXT);
     if (caps.alpha_to_coverage_enable) LOAD(SetAlphaToCoverage, vkCmdSetAlphaToCoverageEnableEXT);

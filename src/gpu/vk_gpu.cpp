@@ -779,7 +779,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             if (k == 0 && color_clear_pending) ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca[k].clearValue.color = clear_color;
         }
         const VkImageAspectFlags load_clear = depth && full_depth_clear ? clear_pending : 0;
-        const auto da = depth_attachments(depth, load_clear);
+        auto da = depth_attachments(depth, load_clear);
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {rw, rh}}, ri.layerCount = 1, ri.colorAttachmentCount = color_count, ri.pColorAttachments = color_count ? ca : nullptr;
         if (fx) {
@@ -798,12 +798,17 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             }
             const VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, color_count, barriers};
             vkCmdPipelineBarrier2(cmd, &dependency);
-            ri.renderArea = fx->rect;
+            if (depth) {
+                ReduceFxDepth(*fx, *depth);
+                da[0].imageView = fx->depth_view;
+                da[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            }
+            ri.renderArea = fx->half_rect;
             fx_run = *fx;
             if (block_now) block_now->started = true;
         }
         ri.pDepthAttachment = depth ? &da[0] : nullptr;
-        ri.pStencilAttachment = depth && depth->stencil ? &da[1] : nullptr;
+        ri.pStencilAttachment = !fx && depth && depth->stencil ? &da[1] : nullptr;
         if (prof)
             prof_pass = ProfBegin({.a = color[0] ? color[0]->base : 0, .b = depth ? depth->base : 0, .n = rw, .m = rh, .kind = Gow3::LiveGpuProf::kPass, .samples = (u8)samples});
         if (block_now && !block_now->started) {
@@ -1201,13 +1206,15 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         }
         for (u32 n = bs.unsupported; n; --n) Note("scaled MIN/MAX blend not representable");
     }
-    if (ps && prep.particle && particle_vrs && samples == 1 && mode == 1 && !z_write && !stencil_eff && !db_clear && !clear_apart &&
+    if (ps && prep.particle && particle_half && samples == 1 && mode == 1 && !z_write && !stencil_eff && !db_clear && !clear_apart &&
         !blend_mode && !bs.square && !(ctx[0x2DC] & 1) && !pred && query_next == ~0u && query_on == ~0u && !query_open &&
         !stats.trace && !boom_on && !object_motion && draw_stored.empty()) {
         static thread_local FxRun candidate;
         candidate = {};
-        if (PrepareFx(candidate, cpu, ps, rw, rh, color_count, color_view, sc)) {
+        if (PrepareFx(candidate, cpu, ps, rw, rh, color_count, color_view, sc, depth)) {
             fx = &candidate;
+            vp.x *= 0.5f, vp.y *= 0.5f, vp.width *= 0.5f, vp.height *= 0.5f;
+            sc = fx->half_rect;
             bs.key[0] = ~0u;  // rebuild the guest blend state for the next draw
             for (u32 k = 0; k < color_count; ++k) {
                 bs.mask[k] = 15;
@@ -1318,14 +1325,11 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         dyn.valid = true;
         vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
         if (caps.path == ShaderPath::Objects) {
-            if (SetFragmentShadingRate) ShadingRate(fx != nullptr);
             SetPolygonMode(cmd, VK_POLYGON_MODE_FILL);
             SetLogicOpEnable(cmd, VK_FALSE);
             SetVertexInput(cmd, 0, nullptr, 0, nullptr);
         }
     }
-    if (fx && !first && !dyn.coarse_fx) ShadingRate(true);
-    dyn.coarse_fx = fx != nullptr;
     if (caps.path == ShaderPath::Objects) {
         const VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
                                              VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
@@ -2008,11 +2012,11 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     }
     r.prof = r.prof_pool ? Gow3::LiveGpuProf::Level() : 0;
     const int particles = Gow3::LiveGpuProf::ParticleMode();
-    r.particle_vrs = (particles & 1) != 0;
+    r.particle_half = (particles & 1) != 0;
 #ifdef GOW3_OFFLINE
-    if (r.fx_ablate == "native") r.particle_vrs = false;
+    if (r.fx_ablate == "native") r.particle_half = false;
 #endif
-    if (particles >= 2 && r.prof_pool) r.prof = r.particle_vrs ? Gow3::LiveGpuProf::kFxVrs : Gow3::LiveGpuProf::kFxNative;
+    if (particles >= 2 && r.prof_pool) r.prof = r.particle_half ? Gow3::LiveGpuProf::kFxHalf : Gow3::LiveGpuProf::kFxNative;
     r.skip_motion_blur = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::MotionBlur);
     r.skip_dof_spartan = !Gow3::Extras::Enabled(Gow3::Extras::Toggle::DepthOfField);
     r.mb_seen_blur = false;

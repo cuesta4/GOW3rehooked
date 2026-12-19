@@ -234,7 +234,6 @@ struct Renderer::Impl {
     PFN_vkCmdSetColorWriteMaskEXT SetWriteMask = nullptr;
     PFN_vkCmdSetDepthClampEnableEXT SetDepthClamp = nullptr;
     PFN_vkCmdSetLogicOpEnableEXT SetLogicOpEnable = nullptr;
-    PFN_vkCmdSetFragmentShadingRateKHR SetFragmentShadingRate = nullptr;
     PFN_vkCmdSetDepthClipNegativeOneToOneEXT SetNegativeOneToOne = nullptr;
     PFN_vkCmdBeginConditionalRenderingEXT BeginConditional = nullptr;
     PFN_vkCmdEndConditionalRenderingEXT EndConditional = nullptr;
@@ -1250,7 +1249,7 @@ struct Renderer::Impl {
     // Queries per frame: copy start, copy end, frame end, then begin/end pairs.
     static constexpr u32 kProfQueries = 16384;
     int prof = 0;  // this frame's level (Submit)
-    bool particle_vrs = true;
+    bool particle_half = true;
 #ifdef GOW3_OFFLINE
     const std::string_view fx_ablate = [] {
         const char* mode = std::getenv("GOW3_FX_ABLATE");
@@ -1325,7 +1324,6 @@ struct Renderer::Impl {
 
     // Graphics dynamic state recorded in the current command buffer: Draw emits only what changed (reset per Submit).
     struct DynState {
-        bool coarse_fx = false;
         bool valid = false, neg_one = false, bias_set = false, stencil_set = false;
         bool pushed = false;  // `push` holds the push constants (another layout's push clears it)
         Push push{};
@@ -1369,6 +1367,9 @@ struct Renderer::Impl {
         u32 count = 0;
         VkImageView view[2]{};
         VkImage field[2]{};
+        VkRect2D half_rect{};
+        VkImage depth = VK_NULL_HANDLE;
+        VkImageView depth_view = VK_NULL_HANDLE;
         VkColorComponentFlags mask[2]{};
         VkColorBlendEquationEXT eq[2]{};
         struct Params {
@@ -1380,12 +1381,13 @@ struct Renderer::Impl {
     };
     static thread_local FxRun fx_run;
     std::unordered_map<u64, FxField> fx_fields;
+    std::unordered_map<u64, Tex> fx_depths;
     VkSampler fx_linear = VK_NULL_HANDLE;
     u32 fx_sampler = 0;
     VkShaderEXT fx_resolve[2]{};
-    bool PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc);
+    bool PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc, const Target* depth);
     void ResolveFx();
-    void ShadingRate(bool coarse) const;
+    void ReduceFxDepth(const FxRun& run, const Target& depth);
     void DestroyFx();
     // Current dynamic rendering: color attachment views, depth target.
     static inline thread_local VkImageView bound_color[8]{};

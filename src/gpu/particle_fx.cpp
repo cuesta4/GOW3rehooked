@@ -3,8 +3,7 @@
 
 namespace Gpu {
 namespace {
-// VRS writes four copies at full resolution. Moving each pixel a quarter texel outwards gives
-// the bilinear weights of a half-size image. Filter coverage and premultiplied values together.
+// Filter premultiplied color or displacement together with coverage.
 constexpr char kFxResolve[] = R"(#version 460
 #extension GL_EXT_nonuniform_qualifier : require
 layout(set = 0, binding = 0) uniform texture2D tex[];
@@ -22,8 +21,7 @@ layout(location = 1) out vec4 other;
 #endif
 void main() {
     vec2 p = gl_FragCoord.xy;
-    vec2 offset = (vec2(ivec2(p) & 1) - 0.5) * 0.5;
-    vec2 uv = clamp(p + offset, pc.bounds.xy, pc.bounds.zw) / vec2(textureSize(SOURCE(pc.layers.x, pc.linearSampler), 0));
+    vec2 uv = clamp(p * 0.5, pc.bounds.xy, pc.bounds.zw) / vec2(textureSize(SOURCE(pc.layers.x, pc.linearSampler), 0));
     vec4 f = textureLod(SOURCE(pc.layers.x, pc.linearSampler), uv, 0.0);
 #if TWO_TARGETS
     other = textureLod(SOURCE(pc.layers.y, pc.linearSampler), uv, 0.0);
@@ -60,19 +58,13 @@ thread_local Renderer::Impl::FxRun Renderer::Impl::fx_run;
 
 bool Renderer::Impl::FxRun::Matches(const FxRun& other) const {
     if (!resolve || !other.resolve) return resolve == other.resolve;
-    return count == other.count && !std::memcmp(&pc, &other.pc, sizeof(pc)) &&
+    return count == other.count && !std::memcmp(&rect, &other.rect, sizeof(rect)) && !std::memcmp(&pc, &other.pc, sizeof(pc)) &&
            !std::memcmp(mask, other.mask, count * sizeof(*mask)) && !std::memcmp(eq, other.eq, count * sizeof(*eq));
 }
 
-void Renderer::Impl::ShadingRate(bool coarse) const {
-    const VkExtent2D rate = coarse ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
-    constexpr VkFragmentShadingRateCombinerOpKHR keep[]{VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-                                                       VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
-    SetFragmentShadingRate(cmd, &rate, keep);
-}
-
-bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc) {
-    if (!HasClearRectVs() || !count || count > 2 || (prep.distortion && count != 1) || !sc.extent.width || !sc.extent.height ||
+bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc, const Target* depth) {
+    if (caps.path != ShaderPath::Objects || !HasClearRectVs() || !count || count > 2 || (prep.distortion && count != 1) || !sc.extent.width || !sc.extent.height ||
+        (depth && (depth->display || !(depth->t.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) ||
         prep.in.frag_scale || prep.in.object_motion || !ps_const_patches.empty() || !stores.empty()) return false;
     for (u32 i = 0; i < count; ++i) {
         const auto& e = blend_memo.eq[i];
@@ -89,10 +81,16 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
     run.rect = sc;
     run.count = count;
     auto& pc = run.pc;
-    pc.bounds[0] = float(sc.offset.x) + 0.5f;
-    pc.bounds[1] = float(sc.offset.y) + 0.5f;
-    pc.bounds[2] = pc.bounds[0] + float(sc.extent.width - 1);
-    pc.bounds[3] = pc.bounds[1] + float(sc.extent.height - 1);
+    // Round the scissor outwards. Clamp the bilinear footprint to texels cleared by this pass.
+    const int x = sc.offset.x / 2, y = sc.offset.y / 2;
+    const u32 end_x = (sc.offset.x + sc.extent.width + 1) / 2, end_y = (sc.offset.y + sc.extent.height + 1) / 2;
+    run.half_rect = {{x, y}, {end_x - x, end_y - y}};
+    pc.bounds[0] = float(x) + 0.5f;
+    pc.bounds[1] = float(y) + 0.5f;
+    pc.bounds[2] = float(end_x) - 0.5f;
+    pc.bounds[3] = float(end_y) - 0.5f;
+    if (depth && (end_x * 2 > depth->w || end_y * 2 > depth->h)) return false;
+    w = (w + 1) / 2, h = (h + 1) / 2;
     if (prep.distortion) {
         // particleDistortion: T# in s4..11, sampler in s12..15, grab UV scale and origin in cb0[0..3].
         const auto& slots = *prep.slots;
@@ -126,7 +124,8 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
         std::memcpy(pc.transform, scale, sizeof(pc.transform));
     }
 
-    prep.in.coarse_fx = true;
+    prep.in.half_fx = true;
+    prep.in.frag_scale = std::bit_cast<u64>(std::array{2.f, 2.f});
     prep.key = TranslationKey(prep.pkey, prep.in, prep.spec);
     u64 unused = 0;
     const ShaderRef producer = Translated(Gcn::Stage::Pixel, draw_ps_addr, cpu, prep, unused);
@@ -147,6 +146,21 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
     }
     if (!fx_sampler && !(fx_sampler = Bindless(kSamplerBinding, VK_NULL_HANDLE, fx_linear))) return false;
     pc.linear = fx_sampler;
+    if (depth) {
+        auto& z = fx_depths[u64(w) | (u64(h) << 16) | (u64(depth->fmt) << 32)];
+        if (!z.img) {
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(pd, depth->fmt, &props);
+            constexpr auto blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+            if ((props.optimalTilingFeatures & blit) != blit) return false;
+            z = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, depth->fmt, w, h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, 1, 0, true);
+            if (!z.img) return false;
+        }
+        run.depth = z.img;
+        run.depth_view = z.view;
+    }
     for (u32 i = 0; i < count; ++i) {
         auto& f = fx_fields[u64(w) | u64(h) << 32 | u64(i) << 63];
         if (!f.image.img) {
@@ -164,6 +178,29 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
     ps = producer;
     run.resolve = resolve;
     return true;
+}
+
+void Renderer::Impl::ReduceFxDepth(const FxRun& run, const Target& depth) {
+    const u32 pair = prof >= Gow3::LiveGpuProf::kFxNative ? ProfBegin({.a = 1, .kind = Gow3::LiveGpuProf::kFx}) : ~0u;
+    constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    constexpr auto transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    // The original depth stays untouched. Reuse one scratch attachment across compatible particle draws.
+    const VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (depth.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    const VkImageMemoryBarrier2 discard{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr, tests | transfer,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, run.depth, {aspects, 0, 1, 0, 1}};
+    const VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, tests | transfer,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, transfer, VK_ACCESS_2_TRANSFER_READ_BIT};
+    const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &ready, 0, nullptr, 1, &discard};
+    vkCmdPipelineBarrier2(cmd, &dep);
+    const auto [x, y] = run.half_rect.offset;
+    const int ex = x + int(run.half_rect.extent.width), ey = y + int(run.half_rect.extent.height);
+    constexpr VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    const VkImageBlit blit{layer, {{2 * x, 2 * y, 0}, {2 * ex, 2 * ey, 1}}, layer, {{x, y, 0}, {ex, ey, 1}}};
+    vkCmdBlitImage(cmd, depth.t.img, VK_IMAGE_LAYOUT_GENERAL, run.depth, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+    StageBarrier(cmd, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, tests,
+                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    ProfEnd(pair);
 }
 
 void Renderer::Impl::ResolveFx() {
@@ -189,7 +226,6 @@ void Renderer::Impl::ResolveFx() {
     const VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
     const VkShaderEXT shaders[]{clear_rect_ref.obj, VK_NULL_HANDLE, r.resolve};
     BindShaders(cmd, 3, stages, shaders);
-    ShadingRate(false);
     static_assert(sizeof(r.pc) == 64);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, sizeof(r.pc), &r.pc);
     const VkViewport vp{float(r.rect.offset.x), float(r.rect.offset.y), float(r.rect.extent.width), float(r.rect.extent.height), 0, 1};
@@ -218,6 +254,8 @@ void Renderer::Impl::ResolveFx() {
 void Renderer::Impl::DestroyFx() {
     for (auto& [_, f] : fx_fields)
         if (f.image.img) FreeImage(f.image);
+    for (auto& [_, z] : fx_depths)
+        if (z.img) FreeImage(z);
     for (auto s : fx_resolve)
         if (s) DestroyShader(dev, s, nullptr);
     if (fx_linear) vkDestroySampler(dev, fx_linear, nullptr);

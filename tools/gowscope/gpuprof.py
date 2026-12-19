@@ -18,7 +18,7 @@ RING = struct.Struct('<IIQQQQ')      # Ring: frame_cap, rec_cap, frames, recs, h
 INFO = struct.Struct('<IIII56s56sQQiff')  # Info: version, sizes, live, spikes, lost, spike_count, level, k, min_ms
 LIVE, SPIKES = 16, 72                # Ring offsets in Info
 RECORDS, LAPPED, SPIKE = 1, 2, 4     # Frame.ok bits
-FX_NATIVE, FX_VRS = 8, 16
+FX_NATIVE, FX_HALF = 8, 16
 CH = ('pipeline', 'shaders', 'vp', 'sc', 'raster', 'bias', 'depth', 'stencil', 'blend', 'eq', 'mask', 'constants', 'index')
 NEAR = 240                           # baseline frames: at most this many frames away from the spike
 
@@ -243,20 +243,20 @@ def _report(io, live, path, opts, extra=None, flagged_only=False):
     io.out(f'report again: gowscope gpu report {path} [--frame N] [--top N]')
 
 
-FX = {0: 'resolve', 0xba9e2fbfe36df390: 'particleSoft0', 0x30e354c9fa8dbe71: 'particleDiffuse0',
+FX = {0: 'resolve', 1: 'depth_reduction', 0xba9e2fbfe36df390: 'particleSoft0', 0x30e354c9fa8dbe71: 'particleDiffuse0',
       0x6bb8b90042c89056: 'particleSpecular', 0x6641f8bcef756550: 'particleSoft1',
       0xc0fc9fb7dde36e11: 'particleDiffuse1', 0x16e114da9da4908f: 'particleDistortion'}
 
 
-def particle_vrs(a, io, live, proc, info):
+def particle_half(a, io, live, proc, info):
     def switch(mode):
-        return live.call('const f = Process.getModuleByName("gow3.exe").findExportByName("gow3_particle_vrs"); '
-                         'if (!f) throw new Error("rebuild gow3.exe with particle VRS profiling"); '
+        return live.call('const f = Process.getModuleByName("gow3.exe").findExportByName("gow3_particle_half"); '
+                         'if (!f) throw new Error("rebuild gow3.exe with half-resolution particle profiling"); '
                          f'return new NativeFunction(f, "int", ["int"])({mode});')
 
     if a.mode in ('on', 'off', 'status'):
         previous = switch({'on': 1, 'off': 0, 'status': -1}[a.mode])
-        return io.json({'particle_vrs': ('on' if previous & 1 else 'off') if a.mode == 'status' else a.mode})
+        return io.json({'particle_half': ('on' if previous & 1 else 'off') if a.mode == 'status' else a.mode})
     if not 0 < a.seconds < float('inf'): raise ValueError('--seconds must be positive and finite')
     reader = RingReader(proc, info + LIVE)
     reader.drain()
@@ -275,15 +275,15 @@ def particle_vrs(a, io, live, proc, info):
                 pos += FRAME.size
                 records = memoryview(data)[pos:pos + REC.size * n]
                 pos += len(records)
-                if not flags & (FX_NATIVE | FX_VRS) or not flags & RECORDS: continue
-                if bool(flags & FX_VRS) != bool(previous & 1): raise ValueError('VRS changed during capture')
+                if not flags & (FX_NATIVE | FX_HALF) or not flags & RECORDS: continue
+                if bool(flags & FX_HALF) != bool(previous & 1): raise ValueError('Particle resolution changed during capture')
                 draws = {}
-                for h, _, _, _, _, coarse, kind, _, _, ms in REC.iter_unpack(records):
+                for h, _, _, _, _, half, kind, _, _, ms in REC.iter_unpack(records):
                     if kind != 4: continue
                     row = draws.setdefault(h, [0., 0, 0])
                     row[0] += ms
                     row[1] += 1
-                    row[2] += coarse
+                    row[2] += half
                 frames.append((copy + render, draws))
     finally:
         if not previous & 2: switch(3)
@@ -297,9 +297,9 @@ def particle_vrs(a, io, live, proc, info):
     for h in {h for _, d in frames for h in d}:
         counts = [d[h] for _, d in frames if h in d]
         rows[FX.get(h, hex(h))] = dict(timings([r[0] for r in counts]), active_frames=len(counts),
-                                       draws=sum(r[1] for r in counts), vrs_draws=sum(r[2] for r in counts))
+                                       draws=sum(r[1] for r in counts), half_draws=sum(r[2] for r in counts))
     total = timings([sum(r[0] for r in d.values()) for _, d in frames])
-    io.json({'vrs': 'on' if previous & 1 else 'off', 'frames': len(frames), 'gpu_frame': timings([t for t, _ in frames]),
+    io.json({'half': 'on' if previous & 1 else 'off', 'frames': len(frames), 'gpu_frame': timings([t for t, _ in frames]),
              'particles_including_resolve': total, 'per_active_frame': rows, 'lapped': reader.lapped})
 
 
@@ -320,7 +320,7 @@ def cmd_gpu(a, io, live):
         info = configure(live)
     proc = Proc(live.pid)
     try:
-        if a.action == 'vrs': return particle_vrs(a, io, live, proc, info)
+        if a.action == 'half': return particle_half(a, io, live, proc, info)
         st = status(proc, info)
         if a.action in ('status', 'level'): return io.json(st)
         opts = dict(k=a.k, min_ms=a.min_ms, worst=a.worst, top=a.top, frame=a.frame)

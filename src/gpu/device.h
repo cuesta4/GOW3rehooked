@@ -38,7 +38,6 @@ struct DynamicCaps {
     bool color_blend_enable = false;
     bool color_blend_equation = false;
     bool color_write_mask = false;
-    bool fragment_shading_rate = false;
     bool depth_bounds = false;                       // VkPhysicalDeviceFeatures::depthBounds
     bool storage_image_read_without_format = false;  // VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat
     bool signed_zero_inf_nan_preserve = false;       // VkPhysicalDeviceFloatControlsProperties::shaderSignedZeroInfNanPreserveFloat32

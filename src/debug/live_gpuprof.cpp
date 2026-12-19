@@ -67,7 +67,7 @@ struct Info {
 static_assert(offsetof(Info, live) == 16 && offsetof(Info, spikes) == 72 && offsetof(Info, lost) == 128 && offsetof(Info, spike_count) == 136 &&
               offsetof(Info, level) == 144 && offsetof(Info, k) == 148 && offsetof(Info, min_ms) == 152);
 Info info;
-std::atomic<int> particle_mode{1};  // bit 0: VRS enabled, bit 1: time particle draws
+std::atomic<int> particle_mode{1};  // bit 0: half resolution enabled, bit 1: time particle draws
 
 // Retire thread only.
 float history[kHistory];
@@ -97,7 +97,7 @@ void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tic
     }
     const u64 us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     Ring& live = info.live;
-    const u32 fx = level == kFxNative ? 8u : level == kFxVrs ? 16u : 0u;
+    const u32 fx = level == kFxNative ? 8u : level == kFxHalf ? 16u : 0u;
     live.Put({0, frame, 0, us, copy, render, n, kRecords | fx | (spike ? kSpike : 0u)}, [&](u32 i) {
         return Out{in[i], float((ts[3 + 2 * i] - ts[0]) * tick_ms), float((ts[4 + 2 * i] - ts[3 + 2 * i]) * tick_ms)};
     });
@@ -119,7 +119,7 @@ void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tic
 #define GOW3_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
-GOW3_EXPORT int gow3_particle_vrs(int mode) {
+GOW3_EXPORT int gow3_particle_half(int mode) {
     using namespace Gow3::LiveGpuProf;
     if (mode == 0) return particle_mode.fetch_and(~1, std::memory_order_relaxed);
     if (mode == 1) return particle_mode.fetch_or(1, std::memory_order_relaxed);
