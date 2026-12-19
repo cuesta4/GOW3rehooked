@@ -82,6 +82,7 @@ inline constexpr unsigned NativeResolution =
     unsigned(std::ranges::find(Resolutions, std::string_view("1920x1080"), &Resolution::name) - Resolutions.begin());
 inline constexpr std::array<unsigned, 3> MsaaLevels{1, 2, 4};
 inline constexpr std::array<unsigned, 4> AnisotropyLevels{0, 4, 8, 16}; // 0 keeps the game's samplers
+inline constexpr std::array<unsigned, 7> SharpnessLevels{0, 25, 40, 55, 70, 85, 100}; // percent of RCAS's maximum; FSR's own scale starts at 25
 struct FrameRate {
     int nominal;
     std::string_view name;
@@ -117,6 +118,7 @@ struct Config {
     UpscaleQuality fsr_quality = UpscaleQuality::Quality;
     DlssPreset dlss_preset = DlssPreset::M;  // live (Extras): Preset K shows a grid in dark areas
     std::string fsr_version = "auto";        // live (Extras): an FSR SDK provider version name, or auto
+    unsigned sharpness = 0;                 // live (Extras): SharpnessLevels, on the DLSS or FSR output
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;

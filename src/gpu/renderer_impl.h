@@ -1548,6 +1548,9 @@ struct Renderer::Impl {
         VkDescriptorSetLayout set = VK_NULL_HANDLE;  // push descriptors
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline motion = VK_NULL_HANDLE;          // dlaa/motion.comp: depth reprojection to render-pixel motion
+        VkPipeline rcas = VK_NULL_HANDLE;            // dlaa/rcas.comp: sharpening after NGX
+        Tex unsharp;                                 // NGX's output while sharpening is on; RCAS writes the real one
+        u32 unsharp_size = 0;                        // width | height << 16
         VkSampler point = VK_NULL_HANDLE;
         Tex mv;                                      // RG16F motion
         Target output{};                             // native AA output, reusable as a color attachment for DLAA

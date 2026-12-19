@@ -136,6 +136,11 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Choice(value, config.dlss_preset, DlssPresets);
         } else if (key == "fsr_version") {
             if ((valid = !value.empty())) config.fsr_version = value;
+        } else if (key == "upscaler_sharpness") {
+            unsigned parsed{};
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if ((valid = error == std::errc{} && end == value.data() + value.size() &&
+                         std::ranges::find(SharpnessLevels, parsed) != SharpnessLevels.end())) config.sharpness = parsed;
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
@@ -251,6 +256,7 @@ auto ExtrasValues(const Config& config) {
         {"controller_in_background", flag(config.controller_in_background)},
         {"dlss_preset", std::string(DlssPresets[size_t(config.dlss_preset)])},
         {"fsr_version", config.fsr_version},
+        {"upscaler_sharpness", std::to_string(config.sharpness)},
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
         {"bloom", flag(config.bloom)},
@@ -278,7 +284,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         unsigned(config.shader_recompilation) >= ShaderModes.size() ||
         unsigned(config.shader_mechanism) >= ShaderMechanisms.size() ||
         unsigned(config.controller_prompts) >= PromptStyles.size() || unsigned(config.dlss_preset) >= DlssPresets.size() ||
-        config.vibration > 100)
+        config.vibration > 100 || std::ranges::find(SharpnessLevels, config.sharpness) == SharpnessLevels.end())
         throw std::runtime_error("Invalid menu configuration");
     const auto flag = [](bool value) { return value ? "true" : "false"; };
     std::vector<std::pair<std::string_view, std::string>> values{
@@ -302,7 +308,8 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
 }
 
 void SaveExtrasConfig(const std::filesystem::path& path, const Config& config) {
-    if (config.vibration > 100 || unsigned(config.controller_prompts) >= PromptStyles.size() || unsigned(config.dlss_preset) >= DlssPresets.size())
+    if (config.vibration > 100 || unsigned(config.controller_prompts) >= PromptStyles.size() || unsigned(config.dlss_preset) >= DlssPresets.size() ||
+        std::ranges::find(SharpnessLevels, config.sharpness) == SharpnessLevels.end())
         throw std::runtime_error("Invalid extras configuration");
     const auto values = ExtrasValues(config);
     WriteConfigValues(path, values);

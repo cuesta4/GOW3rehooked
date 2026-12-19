@@ -28,6 +28,7 @@ constexpr size_t kStubSlotBytes = 128;
 constexpr size_t kSignatureMax = 64;
 
 std::atomic<u32> g_vibration{100};
+std::atomic<u32> g_sharpness{0};
 std::atomic<bool> g_controller_in_background{};
 std::atomic<DlssPreset> g_preset{Config{}.dlss_preset};
 std::mutex g_fsr_version_lock;
@@ -407,6 +408,7 @@ void LoadFromConfig(const Config& config) {
     SetVibration(config.vibration);
     SetPreset(config.dlss_preset);
     SetFsrVersion(config.fsr_version);
+    SetSharpness(config.sharpness);
     Libraries::AudioOut::SetMuteInBackground(config.mute_in_background);
     SetControllerInBackground(config.controller_in_background);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
@@ -420,6 +422,7 @@ void WriteToConfig(Config& config) {
     config.vibration = Vibration();
     config.dlss_preset = Preset();
     config.fsr_version = FsrVersion();
+    config.sharpness = Sharpness();
     config.mute_in_background = Libraries::AudioOut::MuteInBackground();
     config.controller_in_background = ControllerInBackground();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
@@ -464,6 +467,14 @@ void SetFsrVersion(std::string_view name) {
     std::scoped_lock lock(g_fsr_version_lock);
     g_fsr_version = name;
     g_fsr_version_gen.fetch_add(1, std::memory_order_release);
+}
+
+u32 Sharpness() {
+    return g_sharpness.load(std::memory_order_relaxed);
+}
+
+void SetSharpness(u32 percent) {
+    g_sharpness.store(percent, std::memory_order_relaxed);
 }
 
 u32 FsrVersionGeneration() {

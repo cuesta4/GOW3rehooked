@@ -25,6 +25,7 @@ bool Enabled(Toggle) { return true; }
 DlssPreset Preset() { return Config{}.dlss_preset; }
 std::string FsrVersion() { return Config{}.fsr_version; }
 u32 FsrVersionGeneration() { return 0; }
+u32 Sharpness() { return Config{}.sharpness; }
 } // namespace Extras
 bool AotBuildAllowed() { return true; }  // the launch breaker is the game's
 void BeginAotBuild() {}

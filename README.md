@@ -137,7 +137,7 @@ The game's default is 2x MSAA and trilinear texture filtering. You can go up to 
 
 From the title menu, open **Rehooked → Rendering → Anti-Aliasing** to choose SMAA for the 3D scene, CMAA2 or Fast Adaptive AA for the finished image, or SMAA + FAAA to apply both SMAA and Fast Adaptive AA.
 
-**Rendering → Upscaler** replaces MSAA and Anti-Aliasing with a temporal upscaler, and those two rows then show its **Quality Mode** and its **Preset** (DLSS) or **Version** (FSR):
+**Rendering → Upscaler** replaces MSAA and Anti-Aliasing with a temporal upscaler, and those two rows then show its **Quality Mode** and its **Preset** (DLSS) or **Version** (FSR). A **Sharpening** row appears below them:
 
 - **DLSS** (NVIDIA RTX) renders the 3D scene below the selected resolution and reconstructs it up to it; its **DLAA** mode stays at the selected resolution.
 - **FSR** uses AMD's Vulkan upscaler. On Windows, with Version on Auto, the SDK picks FSR 4 on supported hardware and FSR 3.1 elsewhere. AMD ships no Linux library, so the Linux build has FSR 3.1.4 compiled in from the [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4) source. Check `_rehooked_/gow3.log` for the active version.
@@ -296,6 +296,7 @@ A Paper White value other than Auto keeps the reported peak and sets `hdr_auto_p
 | Quality Mode | DLSS: DLAA, **Quality**, Balanced, Performance, Ultra Performance<br>FSR: Native AA, **Quality**, Balanced, Performance, Ultra Performance | With an upscaler, in place of MSAA. DLAA and Native AA keep the selected resolution. The others render each dimension at about 67%, 58%, 50% or 33% of it. |
 | Preset | DLSS: Default, Preset E (CNN), J, K, L, **M** | With DLSS, in place of Anti-Aliasing; applies immediately. M and L are the newest and the most stable, and cost much more GPU time on RTX 20 and 30 series cards. K is lighter but can show a faint grid in dark areas. E is the older, lightest model. |
 | Version | FSR: **Auto**, then the versions the SDK offers your GPU | With FSR, in place of Anti-Aliasing; applies immediately. Auto lets the SDK pick the best your GPU supports. |
+| Sharpening | **Off**, 25%, 40%, 55%, 70%, 85%, 100% | With an upscaler; applies immediately. Sharpens the 3D scene after the upscaler and leaves the HUD as it is. High values can bring out noise and light outlines around edges. |
 | Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost. |
 | Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail. |
 

@@ -406,6 +406,9 @@ bool Renderer::Impl::SetupMotion() {
     constexpr u32 kReactiveSpv[]{
 #include "fsr_motion_spv.inc"
     };
+    constexpr u32 kRcasSpv[]{
+#include "dlaa_rcas_spv.inc"
+    };
     const auto make = [&](std::span<const u32> spv, VkPipeline& pipeline) {
         const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size_bytes(), spv.data()};
         VkShaderModule mod = VK_NULL_HANDLE;
@@ -419,6 +422,7 @@ bool Renderer::Impl::SetupMotion() {
     };
     if (!make(kMotionSpv, dlaa.motion)) return fail("Temporal AA disabled: motion pipeline creation failed");
     if (dlaa.fsr && !make(kReactiveSpv, dlaa.motion_reactive)) Gow3::Log("FSR: reactive mask pipeline unavailable");
+    if (dlaa.ngx && !make(kRcasSpv, dlaa.rcas)) Gow3::Log("DLSS: sharpening pipeline unavailable");
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
@@ -430,6 +434,7 @@ void Renderer::Impl::DestroyDlaa() {
     Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     if (dlaa.fsr) DestroyFsr();
     if (dlaa.mv.img) FreeImage(dlaa.mv);
+    if (dlaa.unsharp.img) FreeImage(dlaa.unsharp);
     if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
     for (Target* m : {&dlaa.output, &dlaa.mb_src, &dlaa.mb_out}) {
         for (auto v : m->owned_views) vkDestroyImageView(dev, v, nullptr);
@@ -440,6 +445,7 @@ void Renderer::Impl::DestroyDlaa() {
     }
     dlaa.mb_src_base = dlaa.mb_out_base = 0;
     vkDestroyImageView(dev, dlaa.depth_view, nullptr);
+    vkDestroyPipeline(dev, dlaa.rcas, nullptr);
     vkDestroyPipeline(dev, dlaa.motion_reactive, nullptr);
     vkDestroyPipeline(dev, dlaa.motion, nullptr);
     vkDestroySampler(dev, dlaa.point, nullptr);
@@ -804,10 +810,20 @@ void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
             Barrier(cmd, true);
             return;
         }
+        // NGX ignores its own Sharpness: with sharpening on it writes `unsharp`, and RCAS writes the output from it.
+        const u32 sharpness = dlaa.rcas ? Gow3::Extras::Sharpness() : 0;
+        if (dlaa.unsharp.img && (!sharpness || dlaa.unsharp_size != (out_w | out_h << 16))) graves.own.push_back(std::exchange(dlaa.unsharp, {}));
+        if (sharpness && !dlaa.unsharp.img) {
+            dlaa.unsharp = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+            dlaa.unsharp_size = out_w | out_h << 16;
+            if (dlaa.unsharp.img) ToGeneral(cmd, dlaa.unsharp.img, VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+        const bool sharpen = dlaa.unsharp.img != VK_NULL_HANDLE;
         NgxResource color = NgxImageResource(color_view, scene.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, scene.w, scene.h, false);
         NgxResource depth = NgxImageResource(dlaa.depth_view, z->t.img, VK_IMAGE_ASPECT_DEPTH_BIT, z->fmt, z->w, z->h, false);
         NgxResource motion = NgxImageResource(dlaa.mv.view, dlaa.mv.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16_SFLOAT, scene.w, scene.h, false);
-        NgxResource result = NgxImageResource(output_view, dst.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h, true);
+        NgxResource result = NgxImageResource(sharpen ? dlaa.unsharp.view : output_view, sharpen ? dlaa.unsharp.img : dst.t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h, true);
         NgxSetP(ngx->params, "Color", &color);
         NgxSetP(ngx->params, "Depth", &depth);
         NgxSetP(ngx->params, "MotionVectors", &motion);
@@ -835,6 +851,20 @@ void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
         }
         dlaa.eval_fails = 0, ngx->problem.clear();
         TempLabelEnd(cmd);
+        if (sharpen) {
+            Barrier(cmd);  // NGX's writes before RCAS reads them
+            const float strength = float(sharpness) * 0.01f;
+            vkCmdPushConstants(cmd, dlaa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(strength), &strength), dyn.pushed = false;
+            const VkDescriptorImageInfo in{dlaa.point, dlaa.unsharp.view, VK_IMAGE_LAYOUT_GENERAL}, out{VK_NULL_HANDLE, output_view, VK_IMAGE_LAYOUT_GENERAL};
+            const VkWriteDescriptorSet w[]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out}};
+            TempLabel(cmd, "DLSS sharpening (RCAS)");
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.rcas);
+            PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, u32(std::size(w)), w);
+            vkCmdDispatch(cmd, (out_w + 7) / 8, (out_h + 7) / 8, 1);
+            TempLabelEnd(cmd);
+        }
     }
     bool rotate = native && can_rotate && scene.samples == 1 && (scene.t.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
                   (output.t.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);

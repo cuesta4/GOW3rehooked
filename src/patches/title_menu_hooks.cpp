@@ -93,10 +93,10 @@ bool continue_available{};
 UI::GameLanguage menu_language{};
 
 // Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
-// quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
+// quality mode and its preset (DLSS) or version (FSR) instead (RowOption). SharpeningOption's row exists only with one.
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, PaperWhite, Msaa, Filtering, AntiAliasingOption, Scaler,
                     MotionBlur, DepthOfField, Bloom, LighterParticles, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
-                    DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, OptionCount, Empty = OptionCount };
+                    DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, SharpeningOption, OptionCount, Empty = OptionCount };
 enum Upscaler : u32 { kNoUpscaler, kDlss, kFsr };
 constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom, Extras::Toggle::LighterParticles};
 struct Setting {
@@ -126,7 +126,9 @@ constexpr std::string_view frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS"
         "80 nits", "100 nits", "120 nits", "140 nits", "160 nits", "180 nits", "200 nits", "220 nits", "240 nits", "260 nits", "280 nits",
         "300 nits", "320 nits", "340 nits", "360 nits", "380 nits", "400 nits", "420 nits", "440 nits", "460 nits", "480 nits", "500 nits"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2"},
+    sharpening[]{"Off", "25%", "40%", "55%", "70%", "85%", "100%"},  // SharpnessLevels
     compilation[]{"Sync", "Async"}, mechanisms[]{"JIT", "AOT"};
+static_assert(std::size(sharpening) == SharpnessLevels.size());
 constexpr u32 kPaperWhiteAuto = std::size(paper_whites) - 22;  // 1 with the Auto entry
 Setting settings[OptionCount]{
     {"Aspect Ratio", AspectRatioNames, 0, 236}, {"Resolution", {}, 0, 201}, {"Frame Rate", frame_rates, 2, 206},
@@ -140,11 +142,12 @@ Setting settings[OptionCount]{
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
     {"Upscaler", upscalers, 0, 156},
-    {"Quality Mode", dlss_quality, 1, 236}, {"Preset", dlss_presets, 0, 109}, {"Quality Mode", fsr_quality, 1, 236}, {"Version", auto_only, 0, 130}
+    {"Quality Mode", dlss_quality, 1, 236}, {"Preset", dlss_presets, 0, 109}, {"Quality Mode", fsr_quality, 1, 236}, {"Version", auto_only, 0, 130},
+    {"Sharpening", sharpening, 0, 198}  // width estimated from the font
 };
 constexpr Option pages[][kRows - 1]{
     {DisplayModeOption, Hdr, PaperWhite, Fps, Vrr, Vsync, Reflex, Empty, Empty},  // the display, then its timing
-    {Aspect, Resolution, UpscalerOption, Msaa, AntiAliasingOption, Filtering, Scaler, Empty, Empty},
+    {Aspect, Resolution, UpscalerOption, Msaa, AntiAliasingOption, SharpeningOption, Filtering, Scaler, Empty},
     {MotionBlur, DepthOfField, Bloom, LighterParticles, Empty, Empty, Empty, Empty, Empty},  // applied live
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
@@ -168,8 +171,11 @@ void SetResolutionChoices() {
 }
 
 Option RowOption(u32 row) {
-    const Option option = pages[page][row];
+    const auto& options = pages[page];
     const u32 upscaler = settings[UpscalerOption].index;
+    // Without an upscaler, the rows from Sharpening on move up one.
+    if (upscaler == kNoUpscaler && std::find(options, options + row + 1, SharpeningOption) != options + row + 1) ++row;
+    const Option option = row < std::size(options) ? options[row] : Empty;
     if (upscaler != kNoUpscaler && option == Msaa) return upscaler == kDlss ? DlssQualityOption : FsrQualityOption;
     if (upscaler != kNoUpscaler && option == AntiAliasingOption) return upscaler == kDlss ? DlssPresetOption : FsrVersionOption;
     return option;
@@ -215,6 +221,7 @@ float ValueWidth(std::string_view value) {
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);
     if (it != std::end(widths)) return it->second;
+    if (value.ends_with('%')) return 19.f * (value.size() - 1) + 28.f;  // digits + an estimated 28 for "%"
     if (value.ends_with(" nits")) return 19.f * (value.size() - 5) + 70.f;  // digits + an estimated 70 for " nits"
     if (value.starts_with("FSR ")) return 76.f + 17.f * (value.size() - 4);  // FSR versions: digits and dots
     return value.find_first_not_of("0123456789:x") == std::string_view::npos ? 19.f * value.size() : kMaxValueWidth;
@@ -326,6 +333,7 @@ void Configure(const Config& config) {
     settings[FsrQualityOption].index = config.fsr_quality == UpscaleQuality::NativeAA ? 0 : u32(config.fsr_quality) + 1;
     settings[DlssPresetOption].index = u32(config.dlss_preset);
     settings[FsrVersionOption].index = FsrVersionIndex(config.fsr_version);
+    settings[SharpeningOption].index = u32(std::ranges::find(SharpnessLevels, config.sharpness) - SharpnessLevels.begin());
     settings[Scaler].index = u32(config.scaling_filter);
     settings[MotionBlur].index = config.motion_blur;
     settings[DepthOfField].index = config.depth_of_field;
@@ -1134,7 +1142,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             setting.index = (setting.index + (forward ? 1 : u32(setting.values.size()) - 1)) % u32(setting.values.size());
             if (option == Aspect) SetResolutionChoices();
             if (option == Resolution) resolution_choices[settings[Aspect].index] = setting.index;
-            // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows.
+            // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows and adds Sharpening.
             if (option == Aspect || option == Mechanism || option == DisplayModeOption || option == Hdr || option == UpscalerOption) WriteRows();
             else WriteRow(row);
             // Applied live: no restart.
@@ -1142,7 +1150,9 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             if (toggle) Extras::SetEnabled(graphics_toggles[option - MotionBlur], setting.index != 0);
             if (option == DlssPresetOption) Extras::SetPreset(DlssPreset(setting.index));
             if (option == FsrVersionOption) Extras::SetFsrVersion(setting.index ? Gpu::Renderer::FsrVersions()[setting.index - 1].name : "auto");
-            if (toggle || option == DlssPresetOption || option == FsrVersionOption) initial_indices[option] = setting.index, Extras::Save();
+            if (option == SharpeningOption) Extras::SetSharpness(SharpnessLevels[setting.index]);
+            if (toggle || option == DlssPresetOption || option == FsrVersionOption || option == SharpeningOption)
+                initial_indices[option] = setting.index, Extras::Save();
             if (DebugEnabled()) Log(std::format("Title menu: {} = {}", setting.label, setting.values[setting.index]));
         }
         return;

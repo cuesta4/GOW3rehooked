@@ -221,6 +221,10 @@ bool Renderer::Impl::FsrEvaluate(const Target& scene, const Target& depth, const
     up.cameraNear = f.near_plane, up.cameraFar = f.far_plane, up.cameraFovAngleVertical = f.fov;
     up.viewSpaceToMetersFactor = 1.f;
     up.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+    if (const u32 percent = Gow3::Extras::Sharpness()) {
+        // FSR runs RCAS at 2^(2 * sharpness - 2) of its maximum: invert it, so a percentage is the same strength as under DLSS.
+        up.enableSharpening = true, up.sharpness = std::clamp(1.f + .5f * std::log2(percent * .01f), 0.f, 1.f);
+    }
 
     VkImageMemoryBarrier2 inputs[4]{};
     u32 n = 0;
