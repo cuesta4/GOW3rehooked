@@ -50,16 +50,16 @@ struct DynamicCaps {
 std::optional<ShaderPath> RequestedShaderPath(std::string* invalid = nullptr);
 DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd);
 
-// Same family as graphics. The render and presentation submits share a timeline
-// under the graphics queue lock. Present itself can block independently.
+// Same family as graphics. The render and presentation submits each signal a timeline of their own, under the graphics
+// queue lock. Present itself can block independently.
 struct PresentationQueue {
     VkQueue queue{};
     bool upload_on_main = false;
-    VkSemaphore timeline{};
-    VkQueue last{};
-    u64 value{};
+    VkSemaphore timelines[2]{};  // 0: the renderer's submits, 1: the presenter's
+    u64 values[2]{};             // the last submit of each
     std::mutex present_mutex;
-    VkResult Submit(VkQueue target, VkSubmitInfo submit, VkFence fence);
+    // `work`, for the presenter: the renderer's submit that drew the buffer shown (0: unknown, its last one).
+    VkResult Submit(VkQueue target, VkSubmitInfo submit, VkFence fence, u64 work = 0);
 };
 
 // ---- Physical device queries and Vulkan 1.3 device creation ----

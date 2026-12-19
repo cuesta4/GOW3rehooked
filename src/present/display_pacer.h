@@ -45,7 +45,7 @@ public:
     /// Refresh period the window system reports for the display; 0 when unknown.
     void SetNominalDisplayPeriod(s64 period_ns);
 
-    Result AddSample(s64 latch_ns, s64 ready_ns, s64 submitted_ns, s64 display_ns);
+    Result AddSample(s64 latch_ns, s64 ready_ns, s64 submitted_ns, s64 display_ns, bool reserve = false);
 
     void Reset();
 

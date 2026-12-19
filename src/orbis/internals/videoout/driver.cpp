@@ -16,6 +16,7 @@
 #include "present/presenter.h"
 #include "gpu/gpu_thread.h"
 #include "debug/debug.h"
+#include "debug/latency_probe.h"
 
 namespace Libraries::VideoOut {
 
@@ -301,6 +302,8 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
     ASSERT_MSG(index == -1 || port->buffer_slots[index].group_index >= 0, "Trying to flip an unregistered buffer!");
+    const u64 submit = index >= 0 ? Gow3::GpuThread::FlipSubmit() : 0;
+    if (submit) Gow3::LatencyProbe::FlipSubmitted(port->buffer_slots[index].address_left, submit);
     {
         std::scoped_lock lock{mutex};
         requests.push({
@@ -310,6 +313,9 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .eop = is_eop,
             .cinematic = Gow3::GpuThread::CinematicActive(),
             .frame_id = Gow3::Presenter::FrameForFlip(),
+            .submit = submit,
+            .work = submit ? Gow3::GpuThread::FlipWork() : 0,  // read after `submit`: never older
+            .at = std::chrono::steady_clock::now(),
         });
 #ifndef _WIN32
         flip_notifications.fetch_add(1, std::memory_order_release);
@@ -404,6 +410,7 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
                 const u32 pending = u32(requests.size());
                 lock.unlock();
                 flipped = interval;
+                if (request.submit) Gow3::GpuThread::FlipTaken(request.submit, now - request.at > 1ms);
                 due = locked || now - due > period / 2 ? now + period : due + period;
                 Gow3::GpuThread::RecordFlip(duration_cast<nanoseconds>(now - wake).count(), pending, planned > wake ? us(wake, planned) : 0, flip_us, event_us);
                 temp_vblank_flips.fetch_add(1, std::memory_order_relaxed);  // TEMP perf
@@ -417,9 +424,9 @@ void VideoOutDriver::VblankThread(const std::stop_token& token) {
                     // A8R8G8B8: bytes B, G, R, A in memory, the order the renderer's image holds.
                     Gow3::Presenter::Flipped(slot.address_left, slot.group_index >= 0 &&
                         request.port->groups[slot.group_index].attrib.pixel_format == PixelFormat::A8R8G8B8Srgb,
-                        request.frame_id, request.cinematic, std::move(complete));
+                        request.frame_id, request.cinematic, request.work, std::move(complete));
                 } else {
-                    Gow3::Presenter::Flipped(0, false, request.frame_id, false, std::move(complete));
+                    Gow3::Presenter::Flipped(0, false, request.frame_id, false, 0, std::move(complete));
                 }
                 FRAME_END;
                 flip_us = us(flip_start, Gow3::DiagNow());

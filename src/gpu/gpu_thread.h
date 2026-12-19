@@ -25,6 +25,16 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
 // submits a frame during the next one and checks the GPU's progress only mid-frame (label F−2), after its first updates
 // already rewrote that arena; the real GPU has read it by then.
 void AwaitCopies();
+// Input latency: with frames finished ahead of their flips, the frame loop starts the next one only when one submit at most still
+// waits for its flip (the reserve), or none while the frames take well under a frame's time, from the game to the GPU. Without
+// the wait every stage fills up, each queued frame a whole frame of lag.
+void AwaitQueue();
+bool QueueLimited();  // it does: the frames finish ahead of their flips
+bool SustainedReserve();  // the whole frame cost history required the reserve
+void ExcludeFromCost(std::chrono::nanoseconds wait);  // a wait of the game main thread (Reflex), no work of the frame
+u64 FlipSubmit();                      // the submit whose end-of-pipe interrupt the guest last got: the one it flips
+u64 FlipWork();                        // PresentationQueue::Submit's `work` for that flip
+void FlipTaken(u64 submit, bool early);  // its flip took effect; early: it had waited for its time
 // Wakes any GPU thread WaitRegMem waiting on `address`.
 void NotifyWaitRegMem(u64 address);
 // The resting spare arena descriptors FlipArenas holds aside (up to 2 pairs: half, 1 MB), from the game's main thread.

@@ -21,7 +21,7 @@ constexpr s64 PeriodFilter = 32;
 /// display that follows the frames takes them within a fraction of this.
 constexpr s64 HeldSlackNs = 1'000'000;
 /// Time a frame should be ready before the display takes it.
-constexpr s64 MarginNs = 1'500'000;
+constexpr s64 MarginNs = 2'500'000;
 constexpr s64 MinTargetNs = 2'000'000;
 /// A frame that finished after its target missed its scanout; the target backs off.
 constexpr s64 MissBoostStepNs = 500'000;
@@ -29,6 +29,8 @@ constexpr s64 MaxMissBoostNs = 3'000'000;
 constexpr s64 MissBoostDecayNs = 1'000;
 constexpr s64 MaxSlewNs = 500'000;
 constexpr s64 DeadbandNs = 50'000;
+/// Draining a frame queued in the display, outside the budget of the usual corrections.
+constexpr s64 DrainSlewNs = 250'000;
 constexpr u64 HistoryMask = (u64{1} << 32) - 1;
 /// The guest vblank can only lock to a display whose period is within this many parts per
 /// thousand of a multiple or a divisor of its own.
@@ -111,7 +113,7 @@ DisplayPacer::Stats DisplayPacer::TakeStats() {
 }
 
 DisplayPacer::Result DisplayPacer::AddSample(const s64 latch_ns, const s64 ready_ns,
-                                             const s64 submitted_ns, const s64 display_ns) {
+                                             const s64 submitted_ns, const s64 display_ns, const bool reserve) {
     ++stat_samples;
     const s64 frame_production = std::max<s64>(ready_ns - latch_ns, 0);
     const s64 frame_slack = std::max<s64>(display_ns - submitted_ns, 0);
@@ -175,22 +177,37 @@ DisplayPacer::Result DisplayPacer::AddSample(const s64 latch_ns, const s64 ready
     } else {
         miss_boost_ns = std::max<s64>(miss_boost_ns - MissBoostDecayNs, 0);
     }
-    const s64 needed = ProductionPercentile95() + MarginNs + miss_boost_ns;
+    const bool one_to_one = display_period_ns * 4 >= vblank_period_ns * 3 && display_period_ns * 3 <= vblank_period_ns * 4;
+    // The present fence covers only the final pass. When the next render consistently overlaps it,
+    // keep the full safety margin instead of decaying it after each fast pass.
+    const s64 boost = reserve && one_to_one ? MaxMissBoostNs : miss_boost_ns;
+    const s64 production_ns = ProductionPercentile95();
     const s64 max_target = display_period_ns * 9 / 10;
-    target_ns = std::clamp(needed, std::min(MinTargetNs, max_target), max_target);
-    if (needed > max_target) {
+    target_ns = std::clamp(production_ns + MarginNs + boost, std::min(MinTargetNs, max_target), max_target);
+    if (production_ns + MarginNs + miss_boost_ns > max_target) {
         // The GPU cannot finish frames within a refresh, so the phase makes no difference.
         return {.locked = true, .correction_ns = 0};
     }
 
-    // Only the phase within the shorter period is steered: a frame shown whole refreshes later
-    // sits behind another frame, which the vblank thread resolves by holding a flip.
+    // With refreshes to spare, only the phase within the shorter period is steered: the display's queue drains by itself.
     const s64 phase_period = std::min(display_period_ns, vblank_period_ns);
-    s64 error = (latency - target_ns) % phase_period;
-    if (error > phase_period / 2) {
-        error -= phase_period;
-    } else if (error < -phase_period / 2) {
-        error += phase_period;
+    s64 error = latency - target_ns;
+    if (one_to_one) {
+        // One frame a refresh: an earlier vblank only lengthens the display's queue, so the phase moves later, past the whole
+        // refresh a late frame left queued. The display shows the queued frames meanwhile.
+        // Gently, as a correction takes some ten frames to show in the display times: past the target, frames miss a refresh.
+        if (error > DeadbandNs) {
+            const s64 drain = std::min(error / 32, DrainSlewNs);
+            stat_corrections_ns += drain;
+            return {.locked = true, .correction_ns = drain};
+        }
+    } else {
+        error %= phase_period;
+        if (error > phase_period / 2) {
+            error -= phase_period;
+        } else if (error < -phase_period / 2) {
+            error += phase_period;
+        }
     }
     if (std::abs(error) < DeadbandNs) {
         return {.locked = true, .correction_ns = 0};

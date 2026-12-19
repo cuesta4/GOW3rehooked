@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/hooks_internal.h"
+#include "debug/latency_probe.h"
 #include "debug/live_boom.h"
 #include "debug/live_frame.h"
 #include "gpu/device.h"
@@ -30,7 +31,15 @@ float configured_frame_rate;
 
 using InputUpdate = void(PS4_SYSV_ABI*)();
 InputUpdate original_input_update;
-void PS4_SYSV_ABI UpdateInput() { Presenter::BeforeInput(); original_input_update(); }
+void PS4_SYSV_ABI UpdateInput() {
+    const auto start = std::chrono::steady_clock::now();
+    Presenter::BeforeInput();
+    const auto slept = std::chrono::steady_clock::now() - start;
+    GpuThread::ExcludeFromCost(slept);
+    LatencyProbe::Trace('Z', slept.count());
+    LatencyProbe::Input();
+    original_input_update();
+}
 // FUN_011ea670, the frame loop: its early step (011F0F00, FlipArenas) waits via GpuThread::AwaitCopies before resetting
 // arenas earlier submits drew.
 // Each start is an ETW event (provider E5B7A118-EAA4-4971-BCA2-413393ACFA70, id 1, the frame number as u64) that
@@ -52,6 +61,7 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
         EventWrite(frame_events, &kFrameEvent, 1, &data);
     }
 #endif
+    GpuThread::AwaitQueue();
     HoldSlowMotionOnset();
     GuardPlayerStalls();
     PromptModels::Update();
@@ -694,7 +704,7 @@ void AddFrameHooks(Detours& detours, const Config& config) {
         detours.emplace_back(0x1cbf10, reinterpret_cast<const void*>(OnBuildProjection));
         detours.emplace_back(0x16c030, reinterpret_cast<const void*>(OnPrepareMotion));
     }
-    if (config.nvidia_reflex) {
+    if (config.nvidia_reflex || LatencyProbe::enabled) {
         constexpr u8 input[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
         original_input_update = reinterpret_cast<InputUpdate>(PrepareTrampoline(0x1eec40, input));
         detours.emplace_back(0x1eec40, reinterpret_cast<const void*>(UpdateInput));

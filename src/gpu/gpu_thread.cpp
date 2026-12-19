@@ -2,6 +2,7 @@
 #include "gpu/gpu_thread.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "debug/cpu_probe.h"
 #include "debug/frame_dump.h"
 #include "debug/frame_recorder.h"
+#include "debug/latency_probe.h"
 #include "debug/live_boom.h"
 #include "debug/live_frame.h"
 #include "debug/render_probe.h"
@@ -60,6 +62,14 @@ std::jthread gpu_thread;
 std::atomic<u64> submitted{0};
 std::atomic<u64> copied{0};  // the last submit whose memory the renderer has staged (BeginFrame)
 std::atomic<bool> gpu_stopped{false};
+u64 processing = 0;                // the submit the GPU thread is on
+std::atomic<u64> eop_submit{0};    // FlipSubmit
+std::atomic<u64> eop_work{0};      // FlipWork
+std::atomic<u64> flipped{0};       // the last submit whose flip took effect
+std::atomic<u32> early_flips{0};   // the last 32 flips, 1: finished before its time
+std::chrono::steady_clock::time_point frame_start{};  // AwaitQueue's return (game main thread)
+std::atomic<u64> slow_frames{~0ull};  // the last 64 frames, 1: too slow to go without the reserve (FrameCost)
+std::atomic<bool> no_reserve{false};
 u64 resting[4]{};            // SetSpareArenas (game main thread, like Submit and AwaitCopies)
 std::atomic<bool> cinematic_active{false};
 std::atomic<bool> retire_pending{false};
@@ -127,6 +137,10 @@ void Fence(u64 address, u32 data_sel, u32 int_sel, u64 data) {
     case 2: Store<u64>(address, data); break;
     case 3: case 4: Store<u64>(address, Clock()); break;
     default: break;
+    }
+    if (int_sel) {  // the frame is on the GPU, maybe not finished
+        if (const auto* p = Vulkan::Get().presentation) eop_work.store(p->values[0], std::memory_order_relaxed);  // this thread's submits
+        eop_submit.store(processing, std::memory_order_release);
     }
     if (int_sel) Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
     Common::NotifyGpuWrite();
@@ -527,6 +541,18 @@ void SetSpareArenas(u64 half0, u64 small0, u64 half1, u64 small1) {
     resting[0] = half0, resting[1] = small0, resting[2] = half1, resting[3] = small1;
 }
 
+// A frame's cost from the game's start to the GPU's end, without its waits between threads: measured alike with and without
+// the reserve, so the choice follows the frames and never sticks.
+void FrameCost(std::chrono::nanoseconds cost) {
+    const s64 ns = cost.count(), period = FramePeriodNs(graphics.fps);
+    const bool without = no_reserve.load(std::memory_order_relaxed);
+    u64 slow = slow_frames.load(std::memory_order_relaxed) << 1 | u64(ns > period * (without ? 85 : 70) / 100);
+    if (ns >= period) slow = slow << 1 | 1;  // one missed flip brings the reserve back, else two slow frames
+    slow_frames.store(slow, std::memory_order_relaxed);
+    no_reserve.store(without ? std::popcount(slow) < 2 : !slow, std::memory_order_relaxed);
+    LatencyProbe::Cost(ns, without);
+}
+
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     CpuProbe::Register(0);
     // The game submits one frame per iteration. Pace a movie's frames so it does not render hundreds of copies of the
@@ -586,10 +612,13 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
     }
     const u64 reflex_frame = Presenter::EndSimulation();
     const u64 n = submitted.fetch_add(1, std::memory_order_relaxed) + 1, t_submit = DebugEnabled() ? Clock() : 0;
+    LatencyProbe::Submit(n);
+    const auto game_cost = std::chrono::steady_clock::now() - frame_start;
     const Recorder::GameThread game = DebugEnabled() ? Recorder::SampleGameThread() : Recorder::GameThread{};
     const u64 t_captured = DebugEnabled() ? Clock() : 0;
     { std::scoped_lock lock(queue_mutex);
-      submits.emplace_back([copy = std::move(copy), mem = std::move(mem), n, t_submit, t_captured, game, reflex_frame, dump_requested] {
+      submits.emplace_back([copy = std::move(copy), mem = std::move(mem), n, t_submit, t_captured, game, reflex_frame, dump_requested, game_cost] {
+          const auto render_start = std::chrono::steady_clock::now();
           const auto t0 = DiagNow();
           static Recorder::Frame unrecorded;  // the frame recorder's record, outside a debug run: written only in one
           Recorder::Frame& rec = DebugEnabled() ? Recorder::frames.Next() : unrecorded;
@@ -597,11 +626,13 @@ void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords) {
               rec.n = n, rec.submit = t_submit, rec.captured = t_captured, rec.game = game, rec.start = Clock();
               if (submitted.load(std::memory_order_relaxed) > n) temp_late.fetch_add(1, std::memory_order_relaxed);
           }
+          processing = n;
           Presenter::BeginRender(reflex_frame);
           Gpu::Renderer* const r = Renderer();
           const std::vector<const u32*>* effects = nullptr;  // the renderer's walk collected the packets Process executes
           if (r) {
               Render(*r, copy, mem, rec, n, false, dump_requested);
+              r->DeferRetirement([game_cost, render_start] { FrameCost(game_cost + (std::chrono::steady_clock::now() - render_start)); });
               effects = S4::enabled ? nullptr : r->Effects();
               GOW3_DIAG {
                   const auto& s = r->GetStats();
@@ -691,6 +722,40 @@ void AwaitCopies() {
     }
     GOW3_DIAG temp_held.fetch_add(1, std::memory_order_relaxed),
         temp_held_us.fetch_add(u64(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+}
+
+bool QueueLimited() { return std::popcount(early_flips.load(std::memory_order_relaxed)) >= 30; }
+bool SustainedReserve() { return slow_frames.load(std::memory_order_relaxed) == ~0ull && QueueLimited(); }
+static void LimitQueue() {
+    if (CinematicActive()) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);  // a submit without a flip
+    const u64 reserve = no_reserve.load(std::memory_order_relaxed) ? 0 : 1;
+    for (u64 done; (done = flipped.load(std::memory_order_acquire)) && submitted.load(std::memory_order_acquire) > done + reserve;) {
+        if (reserve && !QueueLimited()) return;  // the CPU or the GPU is the limit: keep them busy
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            slow_frames.store(~0ull, std::memory_order_relaxed), no_reserve.store(false, std::memory_order_relaxed);
+            return;
+        }
+#ifdef _WIN32
+        WaitOnAddress(&flipped, &done, sizeof(done), DWORD(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()));
+#else
+        Common::FutexWait(flipped, done, remaining);
+#endif
+    }
+}
+void AwaitQueue() { LimitQueue(); frame_start = std::chrono::steady_clock::now(); }
+void ExcludeFromCost(std::chrono::nanoseconds wait) { frame_start += wait; }
+u64 FlipSubmit() { return eop_submit.load(std::memory_order_acquire); }
+u64 FlipWork() { return eop_work.load(std::memory_order_acquire); }
+void FlipTaken(u64 submit, bool early) {
+    early_flips.store(early_flips.load(std::memory_order_relaxed) << 1 | u32(early), std::memory_order_relaxed);
+    flipped.store(submit, std::memory_order_release);
+#ifdef _WIN32
+    WakeByAddressAll(&flipped);
+#else
+    Common::FutexWakeAll(&flipped);
+#endif
 }
 
 // ---- Display ----

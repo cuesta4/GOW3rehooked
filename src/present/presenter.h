@@ -9,8 +9,9 @@ struct SDL_Window;
 // Presents once per completed VideoOut flip, and continuously while a dialog is open.
 namespace Gow3::Presenter {
 void Initialize(SDL_Window* window, const Config& config);
-// Guest address of the display buffer now on screen (0: none); `bgra` when its memory order is B, G, R, A.
-void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function<void()> on_submitted = {});
+// Guest address of the display buffer now on screen (0: none); `bgra` when its memory order is B, G, R, A; `work`: the
+// renderer's submit that drew it (GpuThread::FlipWork).
+void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, u64 work, std::function<void()> on_submitted = {});
 // VideoOut gamma (sceVideoOutAdjustColor, 0.1 to 2; 1: none), applied from the next presented frame.
 void SetGamma(float gamma);
 void BeforeInput();

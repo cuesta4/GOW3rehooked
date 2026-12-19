@@ -12,11 +12,32 @@
 #include <mutex>
 #include "orbis/common/thread.h"
 #include "main/host.h"
+#include "debug/latency_probe.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 namespace Gow3::Presenter {
+#ifdef _WIN32
+// G-Sync can be on in the NVIDIA driver with the game's VRR option off. Takes some 7 ms.
+static bool InVrrMode(const WCHAR* gdi_device) {
+    struct VrrInfo { u32 version = sizeof(VrrInfo) | 1u << 16, flags{}, reserved[4]{}; };  // NV_GET_VRR_INFO_V1
+    const HMODULE nvapi = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto query = nvapi ? reinterpret_cast<void* (*)(u32)>(GetProcAddress(nvapi, "nvapi_QueryInterface")) : nullptr;
+    if (!query) return false;
+    const auto initialize = reinterpret_cast<int (*)()>(query(0x0150E828));                          // NvAPI_Initialize
+    const auto display_id = reinterpret_cast<int (*)(const char*, u32*)>(query(0xAE457190));         // NvAPI_DISP_GetDisplayIdByDisplayName
+    const auto vrr_info = reinterpret_cast<int (*)(u32, VrrInfo*)>(query(0xDF8FDA57));               // NvAPI_Disp_GetVRRInfo
+    if (!initialize || !display_id || !vrr_info || initialize() != 0) return false;
+    char name[CCHDEVICENAME]{};
+    std::copy_n(gdi_device, CCHDEVICENAME - 1, name);  // ASCII: \\.\DISPLAY1
+    u32 id{};
+    VrrInfo info;
+    if (display_id(name, &id) != 0 || vrr_info(id, &info) != 0) return false;
+    Log("Display: NVIDIA variable refresh flags " + std::to_string(info.flags));
+    return info.flags >> 4 & 1;  // bIsDisplayInVRRMode
+}
+#endif
 s64 PresentationTiming::Now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -36,9 +57,9 @@ PresentationTiming::PresentationTiming(VkDevice d, SDL_Window* window, s64 perio
             Log("NVIDIA Reflex: initialization failed; using normal presentation pacing");
     }
 #ifdef _WIN32
-    // A fixed refresh rate without VK_KHR_present_wait (AMD): the display's refreshes come from the kernel display driver
-    // while the swapchain lacks VK_KHR_present_wait2 (older drivers, or a surface without it).
-    if (!wait_present && !vrr && synced &&
+    // A fixed refresh rate: the display's refreshes from the kernel display driver. They time the frames a present wait sees
+    // shown (NVIDIA reports one 1 to 3 ms late), and estimate them without one (older AMD drivers).
+    if (!vrr && synced &&
         (hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)))
         vblank_monitor = std::jthread([this](const std::stop_token& token) { VblankMonitor(token); });
 #endif
@@ -60,6 +81,12 @@ VkResult PresentationTiming::WaitPresent(u64 id) const {
 #endif
     return wait_present ? wait_present(device, swapchain, id, 0) : VK_SUCCESS;
 }
+s64 PresentationTiming::NearestVblank(s64 time) const {
+    const s64 phase = vblank_phase.load(std::memory_order_acquire), p = vblank_period.load(std::memory_order_acquire);
+    if (!phase || p <= 0) return time;
+    const s64 offset = time - phase + p / 2;
+    return phase + (offset >= 0 ? offset / p : -((p - 1 - offset) / p)) * p;
+}
 s64 PresentationTiming::NextVblank(s64 after) const {
     const s64 phase = vblank_phase.load(std::memory_order_acquire), p = vblank_period.load(std::memory_order_acquire);
     if (!phase || p <= 0) return 0;
@@ -78,19 +105,17 @@ void PresentationTiming::VblankMonitor(const std::stop_token& token) {
     const auto close = reinterpret_cast<LONG(APIENTRY*)(const UINT*)>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
     if (!open || !wait || !close) return Log("Display vblank monitor unavailable: no D3DKMT entry points");
     OpenAdapter adapter{};
-    u32 epoch = ~0u, late = 0;
-    s64 phase = 0, p = 0;
+    u32 epoch = ~0u, late = 0, steady = 0;  // steady: which of the last 32 wake-ups came one refresh after the one before
+    s64 phase = 0, p = 0, last = 0, opened = 0;
+    bool asked = false;
     const auto reset = [&] {
         if (adapter.adapter) close(&adapter.adapter);
-        adapter = {}; phase = 0;
+        adapter = {}; phase = 0; last = 0; steady = 0;
         vblank_phase.store(0, std::memory_order_release);
     };
     while (!token.stop_requested()) {
-        if (swapchain_wait2.load(std::memory_order_relaxed)) {  // the swapchain's own wait times its presents
-            reset(); std::this_thread::sleep_for(std::chrono::milliseconds(250)); continue;
-        }
         if (const u32 e = display_epoch.load(std::memory_order_acquire); e != epoch || !adapter.adapter) {
-            reset(); epoch = e;
+            reset(); epoch = e; opened = Now();
             MONITORINFOEXW info{};
             info.cbSize = sizeof(info);
             if (GetMonitorInfoW(MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST), &info)) {
@@ -103,6 +128,9 @@ void PresentationTiming::VblankMonitor(const std::stop_token& token) {
         if (wait(&request) != 0) { reset(); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
         const s64 now = Now(), nominal_p = nominal.load(std::memory_order_acquire);
         if (nominal_p <= 0) continue;
+        const s64 gap = now - std::exchange(last, now);
+        if (gap < nominal_p / 4) continue;  // the event can wake twice for one refresh
+        steady = steady << 1 | u32(std::abs(gap - nominal_p) <= nominal_p / 8);
         // Phase and period locked to the wake-ups, which are a few microseconds late: skip a much later one, start over
         // after several, missed vblanks or a mode change.
         const s64 n = phase ? (now - phase + p / 2) / p : 0, error = n ? now - (phase + n * p) : 0;
@@ -115,7 +143,15 @@ void PresentationTiming::VblankMonitor(const std::stop_token& token) {
         }
         late = 0;
         vblank_period.store(p, std::memory_order_release);
-        vblank_phase.store(phase, std::memory_order_release);
+        // With variable refresh on in the driver the vblanks follow the frames: there is no grid to lock to.
+        vblank_phase.store(std::popcount(steady) >= 28 && !variable ? phase : 0, std::memory_order_release);
+        if (asked || std::popcount(steady) >= 28 || now - opened < 1'000'000'000) continue;
+        asked = true;  // once a run
+        if (InVrrMode(adapter.device)) {
+            std::scoped_lock lock(handle_mutex);
+            variable = true; locked = false; congested = false; correction = 0;
+            Log("Display: variable refresh is on in the driver; frames no longer wait for the display");
+        }
     }
     reset();
 #else
@@ -165,13 +201,17 @@ void PresentationTiming::DisableReflex() {
     }
     Log("NVIDIA Reflex sleep failed; using normal presentation pacing");
 }
-void PresentationTiming::BeginInput() {
+void PresentationTiming::BeginInput(bool paced) {
     if (!ReflexActive()) return;
     std::scoped_lock input_guard(input_mutex);
     const u64 present = present_count.load(std::memory_order_acquire);
-    if (present == slept_present) return;
-    u64 epoch, value;
-    {
+    // Reflex sleeps once a present. The input can come again before one: for the next frame, which still needs its id (the
+    // display's feedback follows the ids), or polled twice for the same frame.
+    // Locked to the display with the frame loop waiting for the flips, its sleep has no queue to avoid.
+    const bool sleep = present != slept_present && !(paced && Locked());
+    if (!sleep && frame_id.load(std::memory_order_acquire)) return;
+    u64 epoch{}, value{};
+    if (sleep) {
         std::scoped_lock guard(handle_mutex);
         if (!swapchain || !ReflexActive()) return;
         epoch = generation;
@@ -185,17 +225,18 @@ void PresentationTiming::BeginInput() {
         if (sleep_result != VK_SUCCESS) value = 0;
         slept_present = present;
     }
-    if (!value) return DisableReflex();
+    if (sleep && !value) return DisableReflex();
     const VkSemaphoreWaitInfo wait{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &sleep_semaphore, .pValues = &value};
-    if (const VkResult wait_result = vkWaitSemaphores(device, &wait, 100'000'000); wait_result != VK_SUCCESS) {
+    if (const VkResult wait_result = sleep ? vkWaitSemaphores(device, &wait, 100'000'000) : VK_SUCCESS; wait_result != VK_SUCCESS) {
         if (wait_result == VK_ERROR_DEVICE_LOST) {
             Window::CloseOnDeviceLost("vkWaitSemaphores (Reflex) failed: -4");
             return;
         }
         return DisableReflex();
     }
+    if (sleep) LatencyProbe::Trace('R', 0, paced);
     std::scoped_lock guard(handle_mutex);
-    if (!swapchain || !ReflexActive() || generation != epoch) return;
+    if (!swapchain || !ReflexActive() || (sleep && generation != epoch)) return;
     const u64 id = ++next_frame;
     const VkSetLatencyMarkerInfoNV start{.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV, .presentID = id, .marker = VK_LATENCY_MARKER_SIMULATION_START_NV};
     const VkSetLatencyMarkerInfoNV input{.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV, .presentID = id, .marker = VK_LATENCY_MARKER_INPUT_SAMPLE_NV};
@@ -208,13 +249,25 @@ u64 PresentationTiming::EndSimulation() {
     Marker(id, VK_LATENCY_MARKER_SIMULATION_END_NV);
     return id;
 }
+void PresentationTiming::AwaitDisplayed() {
+    if (variable || !feedback.joinable()) return;
+    const s64 limit = 2 * std::max(period, nominal.load(std::memory_order_acquire));
+    s64 shown;
+    {
+        std::unique_lock lock(mutex);
+        if (stalled) return;
+        stalled = !displayed.wait_for(lock, std::chrono::nanoseconds(limit), [&] { return !awaiting; });
+        shown = shown_at;
+    }
+    if (const s64 left = shown - Now(); left > 0 && left < limit) Common::AccurateSleep(std::chrono::nanoseconds(left), nullptr, false);
+}
 VkResult PresentationTiming::Acquire(VkSemaphore semaphore, VkFence available, u32* index) {
     std::scoped_lock guard(handle_mutex);
     return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semaphore, available, index);
 }
 VkResult PresentationTiming::PaceAndPresent(VkQueue queue, VkFence fence, const VkPresentInfoKHR& present,
-                                            u64 id, s64 latch, s64 acquire_ns, std::mutex& queue_mutex) {
-    const bool reflex = ReflexActive();
+                                            u64 id, s64 latch, s64 acquire_ns, s64 acquired, bool reserve, std::mutex& queue_mutex) {
+    const bool reflex = ReflexPaces();
     const s64 ready = reflex ? 0 : Pace(fence, latch, acquire_ns);
     Marker(id, VK_LATENCY_MARKER_PRESENT_START_NV);
     VkResult result;
@@ -233,7 +286,8 @@ VkResult PresentationTiming::PaceAndPresent(VkQueue queue, VkFence fence, const 
                 if (feedback.joinable() && id) {
                     // Only the newest pending request matters after a stall.
                     std::scoped_lock lock(mutex);
-                    pending = {generation, id, latch, ready, submitted};
+                    pending = {generation, id, latch, ready ? latch + std::max<s64>(ready - acquired, 1) : 0, submitted, reserve};
+                    awaiting = true;
                     cv.notify_one();
                 }
             }
@@ -244,7 +298,9 @@ VkResult PresentationTiming::PaceAndPresent(VkQueue queue, VkFence fence, const 
 }
 s64 PresentationTiming::Pace(VkFence fence, s64 latch, s64 acquire_ns) {
     if (!latch) { pacer.Reset(); return 0; }
-    if (acquire_ns >= period / 2 || congested.load(std::memory_order_acquire)) return 0;
+    if (acquire_ns >= period / 2 || congested.load(std::memory_order_acquire))
+        // Frames queue in the display. One the GPU finishes soon tells the feedback so, which then drains the queue.
+        return vkWaitForFences(device, 1, &fence, VK_TRUE, u64(period * 3 / 4)) == VK_SUCCESS ? Now() : 0;
     if (locked.load(std::memory_order_acquire)) {
         pacer.Reset();
         if (vkWaitForFences(device, 1, &fence, VK_TRUE, u64(period)) == VK_SUCCESS) return Now();
@@ -264,18 +320,26 @@ s64 PresentationTiming::Pace(VkFence fence, s64 latch, s64 acquire_ns) {
 }
 void PresentationTiming::Feedback(const std::stop_token& token) {
     Common::SetCurrentThreadName("GOW3 display timing");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);  // the poll that sees a frame shown is its timestamp
     u64 epoch{}; s64 last{}; u32 backlog{};
     while (!token.stop_requested()) {
         Sample sample;
         { std::unique_lock lock(mutex); if (!cv.wait(lock, token, [&] { return pending.id != 0; })) return;
           sample = std::exchange(pending, {}); }
         const s64 timeout = Now() + 50'000'000;
+        s64 displayed_ns = 0;
         while (!token.stop_requested()) {
+            // No refresh can have shown the frame before the first one after its present. A poll holds the swapchain's lock, and
+            // one right after the present kept the next frame's input waiting for it, about 1 ms.
+            if (const s64 now = Now(), next = NextVblank(now), previous = next - vblank_period.load(std::memory_order_acquire);
+                next && (wait_present || swapchain_wait2) && (previous < sample.submitted || now - previous > 2'500'000))
+                Common::AccurateSleep(std::chrono::nanoseconds(next + 50'000 - now), nullptr, false);
             {
                 std::scoped_lock guard(handle_mutex);
-                if (!swapchain || sample.generation != generation || ReflexActive()) break;
+                if (!swapchain || sample.generation != generation || ReflexPaces()) break;
                 if (epoch != generation) { display.Reset(); epoch = generation; last = 0; backlog = 0; }
                 display.SetNominalDisplayPeriod(nominal.load(std::memory_order_acquire));
+                const s64 polled = Now();
                 auto result = WaitPresent(sample.id);
                 if (result == VK_ERROR_DEVICE_LOST) {
                     // Mesa on X11 can report a zero-timeout poll as device loss. Submits still catch a real loss.
@@ -286,22 +350,29 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                     result = VK_TIMEOUT;
                 }
                 // Without a present wait, the frame shows at the display's first refresh after its present (FIFO).
-                const s64 shown = wait_present || swapchain_wait2 ? Now() : NextVblank(sample.submitted + 300'000);
-                if (!shown) break;
-                if (result != VK_TIMEOUT || shown >= timeout) {
+                const s64 seen = Now(), shown = wait_present || swapchain_wait2 ? NearestVblank(seen) : NextVblank(sample.submitted + 300'000);
+                if (result != VK_TIMEOUT || seen - polled > 100'000) LatencyProbe::Trace('W', seen - polled, result == VK_TIMEOUT);
+                if (result != VK_TIMEOUT) LatencyProbe::Trace('L', seen - shown);
+                if (!shown) {  // no steady vblanks: the flips keep their own schedule
+                    display.Reset(); locked = false; correction = 0; congested = false; backlog = 0; last = 0;
+                    break;
+                }
+                if (result != VK_TIMEOUT || seen >= timeout) {
                     if (result != VK_SUCCESS || shown - sample.latch > 250'000'000) {
                         display.Reset(); locked = false; correction = 0; congested = false; backlog = 0; last = 0;
                     } else {
                         if (last && shown - last > 250'000'000) {
                             display.Reset(); locked = false; correction = 0; backlog = 0;
                         }
-                        last = shown;
+                        last = displayed_ns = shown;
+                        LatencyProbe::Displayed(shown - sample.submitted);
                         // Even an unpaced frame can show that the queue has drained.
                         backlog = (backlog << 1) | u32(shown - sample.submitted >= period);
                         const bool behind = std::popcount(backlog & 15u) >= 2;
                         congested.store(behind, std::memory_order_release);
-                        if (!variable && sample.ready && !behind) {
-                            const auto adjustment = display.AddSample(sample.latch, sample.ready, sample.submitted, shown);
+                        // Behind with the GPU on time: only the display's queue is late, and the pacer drains it.
+                        if (!variable && sample.ready) {
+                            const auto adjustment = display.AddSample(sample.latch, sample.ready, sample.submitted, shown, sample.reserve);
                             locked.store(adjustment.locked, std::memory_order_release);
                             correction.fetch_add(adjustment.correction_ns, std::memory_order_acq_rel);
                         }
@@ -309,8 +380,14 @@ void PresentationTiming::Feedback(const std::stop_token& token) {
                     break;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            Common::AccurateSleep(std::chrono::microseconds(200), nullptr, false);
         }
+        {
+            std::scoped_lock lock(mutex);
+            if (!pending.id) awaiting = false;
+            if (displayed_ns) stalled = false, shown_at = displayed_ns;
+        }
+        displayed.notify_one();
     }
 }
 }

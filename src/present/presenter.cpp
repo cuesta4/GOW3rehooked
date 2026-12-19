@@ -24,6 +24,7 @@
 #include "gpu/vk_gpu.h"
 #include "main/host.h"
 #include "debug/debug.h"
+#include "debug/latency_probe.h"
 #include "debug/live_frame.h"
 #include "gpu/device.h"
 #include "gpu/shaders/gcn_translator.h"
@@ -66,6 +67,7 @@ struct PendingFlip {
     bool bgra{};
     u64 frame_id{};
     bool cinematic{};
+    u64 work{};
     s64 flip_time{};
     std::function<void()> on_submitted;
 };
@@ -102,6 +104,7 @@ thread_local u64 render_frame{};
 u64 display; // guest address of the flipped display buffer
 bool display_bgra; // its memory order (VideoOut A8R8G8B8), held as is by the renderer's RGBA image
 bool display_cinematic;
+u64 display_work; // the renderer's submit that drew it
 std::jthread thread;
 // The scaling pass: the display buffer's image is sampled through a view and drawn as a full-screen triangle into the
 // letterboxed area of the swapchain image (no blit, no copies, one barrier).
@@ -722,6 +725,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     const bool take_latest = !offscreen && !cinematic && latch && fifo_available && t->DisplaySlowerThanGuest();
     const auto acquire_start = std::chrono::steady_clock::now();
     if (!offscreen) {
+        if (latch) t->AwaitDisplayed();
         const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
         if (Remake(acquired)) {
             const bool remade = CreateSwapchain(RemakeReason("acquire", acquired));
@@ -757,6 +761,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
                 address = display = latest.address;
                 bgra = display_bgra = latest.bgra;
                 cinematic = display_cinematic = latest.cinematic;
+                display_work = latest.work;
                 guest_frame = latest.frame_id;
                 complete.fn = std::move(latest.on_submitted);
             }
@@ -902,7 +907,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
         .pCommandBuffers = &frame.cmd, .signalSemaphoreCount = offscreen ? 0u : 1u, .pSignalSemaphores = offscreen ? nullptr : &rendered[index]};
     {
         std::scoped_lock lock(Vulkan::QueueMutex());
-        Check(presentation ? presentation->Submit(queue, submit, frame.fence) : vkQueueSubmit(queue, 1, &submit, frame.fence),
+        Check(presentation ? presentation->Submit(queue, submit, frame.fence, display_work) : vkQueueSubmit(queue, 1, &submit, frame.fence),
               "Submit presentation frame");
     }
     complete.Fire();
@@ -922,7 +927,11 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = ids, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
     const auto acquire_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_acquired - acquire_start).count();
-    const VkResult presented = t->PaceAndPresent(queue, frame.fence, present, id, latch, acquire_ns, PresentMutex());
+    const bool reserve = present_mode == VK_PRESENT_MODE_FIFO_KHR && !cinematic && GpuThread::SustainedReserve();
+    const VkResult presented = t->PaceAndPresent(queue, frame.fence, present, id, latch, acquire_ns,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t_acquired.time_since_epoch()).count(), reserve, PresentMutex());
+    LatencyProbe::Trace('A', acquire_ns);
+    LatencyProbe::Presented(address, t->ReflexActive(), t->Locked());
     if (do_screen_copy && screen_stage.ptr) {
         Check(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "Wait for screen capture");
         capture_screen(screen_texel);
@@ -1182,6 +1191,7 @@ void Run(const std::stop_token& token) {
                     address = display = cur.address;
                     bgra = display_bgra = cur.bgra;
                     cinematic = display_cinematic = cur.cinematic;
+                    display_work = cur.work;
                     complete.fn = std::move(cur.on_submitted);
                 } else {
                     const bool was_redraw = std::exchange(redraw, false);
@@ -1222,10 +1232,11 @@ void Redraw() {
     flip_cv.notify_one();
 }
 
-void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function<void()> on_submitted) {
+void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, u64 work, std::function<void()> on_submitted) {
     auto* const t = timing.load(std::memory_order_acquire);
     const bool take_latest = !cinematic && fifo_available && t && t->DisplaySlowerThanGuest();
     const s64 now = PresentationTiming::Now();
+    LatencyProbe::Flipped(address);
     std::vector<std::function<void()>> complete_now;
     bool notify = false;
     {
@@ -1237,7 +1248,7 @@ void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function
                 if (f.on_submitted) complete_now.push_back(std::move(f.on_submitted));
             flip_queue.clear();
             if (on_submitted) complete_now.push_back(std::move(on_submitted));
-            flip_queue.push_back({address, bgra, frame_id, cinematic, now, {}});
+            flip_queue.push_back({address, bgra, frame_id, cinematic, work, now, {}});
             notify = true;
         } else {
             while (flip_queue.size() >= 2) {
@@ -1246,9 +1257,10 @@ void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function
                 display = dropped.address;
                 display_bgra = dropped.bgra;
                 display_cinematic = dropped.cinematic;
+                display_work = dropped.work;
                 if (dropped.on_submitted) complete_now.push_back(std::move(dropped.on_submitted));
             }
-            flip_queue.push_back({address, bgra, frame_id, cinematic, now, std::move(on_submitted)});
+            flip_queue.push_back({address, bgra, frame_id, cinematic, work, now, std::move(on_submitted)});
             notify = true;
         }
     }
@@ -1258,7 +1270,7 @@ void Flipped(u64 address, bool bgra, u64 frame_id, bool cinematic, std::function
 
 void SetGamma(float value) { output_gamma.store(value, std::memory_order_relaxed); }
 
-void BeforeInput() { if (auto* t = timing.load(std::memory_order_acquire)) t->BeginInput(); }
+void BeforeInput() { if (auto* t = timing.load(std::memory_order_acquire)) t->BeginInput(GpuThread::QueueLimited()); }
 u64 EndSimulation() { if (auto* t = timing.load(std::memory_order_acquire)) return t->EndSimulation(); return 0; }
 void BeginRender(u64 id) {
     render_frame = id;

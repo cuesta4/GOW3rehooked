@@ -103,6 +103,9 @@ private:
         bool eop;
         bool cinematic;
         u64 frame_id;
+        u64 submit{};  // GpuThread::FlipSubmit
+        u64 work{};    // GpuThread::FlipWork
+        std::chrono::steady_clock::time_point at{};
     };
 
     void CompleteFlip(const Request& req); // flip status, events and labels

@@ -499,11 +499,14 @@ std::optional<ShaderPath> RequestedShaderPath(std::string* invalid) {
 
 DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd) { return QueryDynamicCaps(pd, DeviceExtensions(pd)); }
 
-// Keep the display buffer alive across the read on the other queue. Each switch
-// waits for the preceding signal. Consecutive signals on one queue are ordered.
+// Keep the display buffer alive across the read on the other queue: the renderer waits for the presenter's last submit, as
+// any later frame can draw that buffer again. The presenter waits for the frame it shows alone: the next one is often on
+// the GPU already, and waiting for it too held each present until that frame's end.
 // Renderer: up to two binary waits and one retirement signal. Presenter: the
 // acquired image and a binary signal for the swapchain (neither for a capture).
-VkResult PresentationQueue::Submit(VkQueue target, VkSubmitInfo submit, VkFence fence) {
+VkResult PresentationQueue::Submit(VkQueue target, VkSubmitInfo submit, VkFence fence, u64 work) {
+    const u32 self = target == queue;
+    const u64 needed = self && work ? work : values[!self];
     VkSemaphore waits[3], signals[2]{};
     VkPipelineStageFlags stages[3];
     u64 wait_values[3]{}, signal_values[2]{};
@@ -511,18 +514,18 @@ VkResult PresentationQueue::Submit(VkQueue target, VkSubmitInfo submit, VkFence 
         waits[i] = submit.pWaitSemaphores[i];
         stages[i] = submit.pWaitDstStageMask[i];
     }
-    if (last && last != target) {
+    if (needed) {
         const u32 i = submit.waitSemaphoreCount++;
-        waits[i] = timeline;
+        waits[i] = timelines[!self];
         stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        wait_values[i] = value;
+        wait_values[i] = needed;
     }
     if (submit.signalSemaphoreCount) {
         signals[0] = submit.pSignalSemaphores[0];
         if (submit.pNext) signal_values[0] = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit.pNext)->pSignalSemaphoreValues[0];
     }
-    signals[submit.signalSemaphoreCount] = timeline;
-    signal_values[submit.signalSemaphoreCount++] = value + 1;
+    signals[submit.signalSemaphoreCount] = timelines[self];
+    signal_values[submit.signalSemaphoreCount++] = values[self] + 1;
     const VkTimelineSemaphoreSubmitInfo sync{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
         submit.waitSemaphoreCount, wait_values, submit.signalSemaphoreCount, signal_values};
     submit.pNext = &sync;
@@ -530,10 +533,7 @@ VkResult PresentationQueue::Submit(VkQueue target, VkSubmitInfo submit, VkFence 
     submit.pWaitDstStageMask = stages;
     submit.pSignalSemaphores = signals;
     const VkResult result = vkQueueSubmit(target, 1, &submit, fence);
-    if (result == VK_SUCCESS) {
-        ++value;
-        last = target;
-    }
+    if (result == VK_SUCCESS) ++values[self];
     return result;
 }
 
@@ -921,7 +921,8 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     if (result == VK_SUCCESS && dedicated) {
         const VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
         const VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
-        if (vkCreateSemaphore(*device, &info, nullptr, &presentation->timeline) == VK_SUCCESS)
+        if (vkCreateSemaphore(*device, &info, nullptr, &presentation->timelines[0]) == VK_SUCCESS &&
+            vkCreateSemaphore(*device, &info, nullptr, &presentation->timelines[1]) == VK_SUCCESS)
             vkGetDeviceQueue(*device, family, present_index, &presentation->queue);
     }
     if (result == VK_SUCCESS && presentation)
