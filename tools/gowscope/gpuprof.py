@@ -255,12 +255,13 @@ def particle_half(a, io, live, proc, info):
                          f'return new NativeFunction(f, "int", ["int"])({mode});')
 
     if a.mode in ('on', 'off', 'status'):
-        previous = switch({'on': 1, 'off': 0, 'status': -1}[a.mode])
-        return io.json({'particle_half': ('on' if previous & 1 else 'off') if a.mode == 'status' else a.mode})
+        if a.mode != 'status': switch(int(a.mode == 'on'))
+        return io.json({'particle_half': 'on' if switch(-1) & 1 else 'off'})
     if not 0 < a.seconds < float('inf'): raise ValueError('--seconds must be positive and finite')
     reader = RingReader(proc, info + LIVE)
     reader.drain()
     frames = []
+    depth_passes = regional = pixels = available = 0
     previous = switch(2)
     try:
         start = time.monotonic()
@@ -278,8 +279,13 @@ def particle_half(a, io, live, proc, info):
                 if not flags & (FX_NATIVE | FX_HALF) or not flags & RECORDS: continue
                 if bool(flags & FX_HALF) != bool(previous & 1): raise ValueError('Particle resolution changed during capture')
                 draws = {}
-                for h, _, _, _, _, half, kind, _, _, ms in REC.iter_unpack(records):
+                for h, area, width, height, _, half, kind, depth, _, ms in REC.iter_unpack(records):
                     if kind != 4: continue
+                    if h == 0 and area:
+                        depth_passes += depth
+                        regional += width * height < area
+                        pixels += width * height
+                        available += area
                     row = draws.setdefault(h, [0., 0, 0])
                     row[0] += ms
                     row[1] += 1
@@ -299,7 +305,12 @@ def particle_half(a, io, live, proc, info):
         rows[FX.get(h, hex(h))] = dict(timings([r[0] for r in counts]), active_frames=len(counts),
                                        draws=sum(r[1] for r in counts), half_draws=sum(r[2] for r in counts))
     total = timings([sum(r[0] for r in d.values()) for _, d in frames])
-    io.json({'half': 'on' if previous & 1 else 'off', 'frames': len(frames), 'gpu_frame': timings([t for t, _ in frames]),
+    coverage = {}
+    if available:
+        reductions = sum(d[1][1] for _, d in frames if 1 in d)
+        coverage = dict(depth_passes=depth_passes, depth_reuses=depth_passes - reductions,
+                        regional_resolves=regional, resolve_area_pct=round(100 * pixels / available, 2))
+    io.json({'half': 'on' if previous & 1 else 'off', 'frames': len(frames), 'gpu_frame': timings([t for t, _ in frames]), **coverage,
              'particles_including_resolve': total, 'per_active_frame': rows, 'lapped': reader.lapped})
 
 

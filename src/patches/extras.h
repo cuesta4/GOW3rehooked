@@ -23,6 +23,7 @@ enum class Toggle : size_t {
     MotionBlur,
     DepthOfField,
     Bloom,
+    LighterParticles,
     Count
 };
 

@@ -158,6 +158,7 @@ constexpr Help help[]{
     {"Effects", "Motion Blur", "The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU."},
     {"Effects", "Depth of Field", "Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU."},
     {"Effects", "Bloom", "Adds a glow around bright areas. Off costs a little less GPU. The game's menus keep bloom so their text stays legible."},
+    {"Effects", "Lighter Particles", "Renders some particles at half the internal resolution to reduce GPU load. They may look softer, especially with DLSS or FSR."},
     {"Other", "Skip Opening Logos", "Skips the opening logos."},
     {"Other", "Skip Videos with X", "Skips any game cutscene when pressing Cross, A or the equivalent keyboard key."},
     {"Other", "Shader Mechanism", "AOT prepares the shaders before you play, so stutter is rare; JIT translates each shader the first time it is used, which can stutter. With AOT, JIT still covers what the preparation missed. On the preparation screen, hold Esc or Circle to skip compilation."},

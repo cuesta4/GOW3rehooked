@@ -1364,7 +1364,7 @@ struct Renderer::Impl {
     struct FxRun {
         VkShaderEXT resolve = VK_NULL_HANDLE;
         VkRect2D rect{};
-        u32 count = 0;
+        u32 count = 0, scissor_pixels = 0;
         VkImageView view[2]{};
         VkImage field[2]{};
         VkRect2D half_rect{};
@@ -1380,12 +1380,23 @@ struct Renderer::Impl {
         bool Matches(const FxRun& other) const;
     };
     static thread_local FxRun fx_run;
+    struct FxGrab {
+        u32 src, dst, x, y, w, h, dx, dy;
+        bool Matches(u32 color, u32 texture) const { return dst && src == color && dst == texture; }
+    };
+    static inline thread_local FxGrab fx_grab{};
+    struct FxDepth {
+        VkImage source, reduced;
+        VkRect2D area;
+    };
+    static inline thread_local FxDepth fx_depth{};
+
     std::unordered_map<u64, FxField> fx_fields;
     std::unordered_map<u64, Tex> fx_depths;
     VkSampler fx_linear = VK_NULL_HANDLE;
     u32 fx_sampler = 0;
     VkShaderEXT fx_resolve[2]{};
-    bool PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc, const Target* depth);
+    bool PrepareFx(FxRun& run, const FxGrab& grab, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc, const Target* depth);
     void ResolveFx();
     void ReduceFxDepth(const FxRun& run, const Target& depth);
     void DestroyFx();

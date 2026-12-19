@@ -183,6 +183,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = (legacy && seen.contains("depth_of_field")) || Boolean(value, config.depth_of_field, legacy);
         } else if (key == "bloom") {
             valid = Boolean(value, config.bloom);
+        } else if (key == "lighter_particles") {
+            valid = Boolean(value, config.lighter_particles);
         }
         if (!valid) Log(std::format("Invalid or unsupported config option: {}={}; using default", key, value));
     }
@@ -252,6 +254,7 @@ auto ExtrasValues(const Config& config) {
         {"motion_blur", flag(config.motion_blur)},
         {"depth_of_field", flag(config.depth_of_field)},
         {"bloom", flag(config.bloom)},
+        {"lighter_particles", flag(config.lighter_particles)},
         {"cheat_infinite_health", flag(config.cheat_infinite_health)},
         {"cheat_infinite_magic", flag(config.cheat_infinite_magic)},
         {"cheat_infinite_item", flag(config.cheat_infinite_item)},

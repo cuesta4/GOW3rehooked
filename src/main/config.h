@@ -136,6 +136,7 @@ struct Config {
     bool motion_blur = true;
     bool depth_of_field = true;
     bool bloom = true;
+    bool lighter_particles = true;
 };
 // Temporal AA takes a single-sampled scene. Keep the saved MSAA choice for other modes.
 inline constexpr bool UsesNgx(const Config& c) { return c.anti_aliasing == AntiAliasing::Dlaa || c.anti_aliasing == AntiAliasing::Dlss; }

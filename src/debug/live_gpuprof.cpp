@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <memory>
 #include "orbis/common/slot_vector.h"
+#include "patches/extras.h"
 
 namespace Gow3::LiveGpuProf {
 namespace {
@@ -77,7 +78,11 @@ u64 normal_n = 0, archived = 0;  // archived: the last live seq copied to the sp
 } // namespace
 
 int Level() { return info.level.load(std::memory_order_relaxed); }
-int ParticleMode() { return particle_mode.load(std::memory_order_relaxed); }
+// The profiler can temporarily disable half resolution without changing the saved menu setting.
+static int EffectiveParticleMode(int mode) {
+    return Extras::Enabled(Extras::Toggle::LighterParticles) ? mode : mode & ~1;
+}
+int ParticleMode() { return EffectiveParticleMode(particle_mode.load(std::memory_order_relaxed)); }
 void SetLevel(int level) { info.level.store(level, std::memory_order_relaxed); }
 
 void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tick_ms, int level) {
@@ -121,10 +126,10 @@ void Publish(u64 frame, bool ok, const u64* ts, const Rec* in, u32 n, double tic
 
 GOW3_EXPORT int gow3_particle_half(int mode) {
     using namespace Gow3::LiveGpuProf;
-    if (mode == 0) return particle_mode.fetch_and(~1, std::memory_order_relaxed);
-    if (mode == 1) return particle_mode.fetch_or(1, std::memory_order_relaxed);
-    if (mode == 2) return particle_mode.fetch_or(2, std::memory_order_relaxed);
-    if (mode == 3) return particle_mode.fetch_and(~2, std::memory_order_relaxed);
+    if (mode == 0) return EffectiveParticleMode(particle_mode.fetch_and(~1, std::memory_order_relaxed));
+    if (mode == 1) return EffectiveParticleMode(particle_mode.fetch_or(1, std::memory_order_relaxed));
+    if (mode == 2) return EffectiveParticleMode(particle_mode.fetch_or(2, std::memory_order_relaxed));
+    if (mode == 3) return EffectiveParticleMode(particle_mode.fetch_and(~2, std::memory_order_relaxed));
     return ParticleMode();
 }
 

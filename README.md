@@ -144,7 +144,7 @@ From the title menu, open **Rehooked → Rendering → Anti-Aliasing** to choose
 
 The releases ship the upscaler libraries in `_rehooked_/dlls`: NVIDIA's DLSS library from the [DLSS SDK](https://github.com/NVIDIA/DLSS) (`nvngx_dlss.dll` on Windows, `libnvidia-ngx-dlss.so` on Linux) and, on Windows, AMD's signed `amd_fidelityfx_upscaler_vk.dll` from the [FSR SDK 2.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0). To try another DLSS version, replace the file there. Without its library, an upscaler turns off and the game keeps the selected resolution and MSAA setting.
 
-**Rehooked → Effects** toggles **Motion Blur**, **Depth of Field**, and **Bloom**. All three are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
+**Rehooked → Effects** toggles **Motion Blur**, **Depth of Field**, **Bloom**, and **Lighter Particles**. All four are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
 
 When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1 to enlarge and Lanczos 2 to shrink (better).
 
@@ -308,6 +308,7 @@ These apply immediately.
 | Motion Blur | **On**, Off | The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU. |
 | Depth of Field | **On**, Off | Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU. |
 | Bloom | **On**, Off | Adds a glow around bright areas. Off costs a little less GPU. The game's menus keep bloom so their text stays legible. |
+| Lighter Particles | **On**, Off | Renders some particles at half the internal resolution to reduce GPU load. They may look softer, especially with DLSS or FSR. Off uses the full internal resolution. Set `lighter_particles` in `config.cfg` to `true` or `false`. |
 
 ### Other
 

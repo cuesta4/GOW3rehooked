@@ -398,6 +398,7 @@ constexpr ToggleBinding kBindings[]{
     {Toggle::MotionBlur, &Config::motion_blur},
     {Toggle::DepthOfField, &Config::depth_of_field},
     {Toggle::Bloom, &Config::bloom},
+    {Toggle::LighterParticles, &Config::lighter_particles},
 };
 
 } // namespace
@@ -507,6 +508,7 @@ void InstallHooks(Core::Module& eboot) {
     // Renderer-backed toggles are always available.
     g_available[size_t(Toggle::MotionBlur)].store(true, std::memory_order_relaxed);
     g_available[size_t(Toggle::DepthOfField)].store(true, std::memory_order_relaxed);
+    g_available[size_t(Toggle::LighterParticles)].store(true, std::memory_order_relaxed);
 
     if (!eboot.memory) return;
     void* stub_mem = nullptr;

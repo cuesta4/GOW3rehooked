@@ -95,10 +95,10 @@ UI::GameLanguage menu_language{};
 // Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
 // quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, PaperWhite, Msaa, Filtering, AntiAliasingOption, Scaler,
-                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
+                    MotionBlur, DepthOfField, Bloom, LighterParticles, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
                     DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, OptionCount, Empty = OptionCount };
 enum Upscaler : u32 { kNoUpscaler, kDlss, kFsr };
-constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom};
+constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom, Extras::Toggle::LighterParticles};
 struct Setting {
     std::string_view label;
     std::span<const std::string_view> values;
@@ -136,6 +136,7 @@ Setting settings[OptionCount]{
     {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 307}, {"Anti-Aliasing", post_aa, 0, 232},
     {"Scaler", scalers, 0, 116},
     {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
+    {"Lighter Particles", on_off, 1, 300},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
     {"Upscaler", upscalers, 0, 156},
@@ -144,7 +145,7 @@ Setting settings[OptionCount]{
 constexpr Option pages[][kRows - 1]{
     {DisplayModeOption, Hdr, PaperWhite, Fps, Vrr, Vsync, Reflex, Empty, Empty},  // the display, then its timing
     {Aspect, Resolution, UpscalerOption, Msaa, AntiAliasingOption, Filtering, Scaler, Empty, Empty},
-    {MotionBlur, DepthOfField, Bloom, Empty, Empty, Empty, Empty, Empty, Empty},  // applied live
+    {MotionBlur, DepthOfField, Bloom, LighterParticles, Empty, Empty, Empty, Empty, Empty},  // applied live
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
 constexpr std::string_view page_names[]{"Display", "Rendering", "Effects", "Other"};
@@ -329,6 +330,7 @@ void Configure(const Config& config) {
     settings[MotionBlur].index = config.motion_blur;
     settings[DepthOfField].index = config.depth_of_field;
     settings[Bloom].index = config.bloom;
+    settings[LighterParticles].index = config.lighter_particles;
     settings[SkipIntro].index = config.skip_intro;
     settings[SkipVideos].index = config.skip_videos;
     settings[Cinematics4K].index = config.cinematics_4k;
@@ -1136,7 +1138,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             if (option == Aspect || option == Mechanism || option == DisplayModeOption || option == Hdr || option == UpscalerOption) WriteRows();
             else WriteRow(row);
             // Applied live: no restart.
-            const bool toggle = option >= MotionBlur && option <= Bloom;
+            const bool toggle = option >= MotionBlur && option <= LighterParticles;
             if (toggle) Extras::SetEnabled(graphics_toggles[option - MotionBlur], setting.index != 0);
             if (option == DlssPresetOption) Extras::SetPreset(DlssPreset(setting.index));
             if (option == FsrVersionOption) Extras::SetFsrVersion(setting.index ? Gpu::Renderer::FsrVersions()[setting.index - 1].name : "auto");

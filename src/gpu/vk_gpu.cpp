@@ -524,6 +524,8 @@ void Renderer::Impl::ApplyConstPatches(std::span<const ConstPatch> a, u64 a_off,
 
 void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     RenderProbe::DrawScope draw_time;
+    const FxGrab grab = fx_grab;
+    fx_grab.dst = 0;
     FlushStores();
     const u32 prim = uc[0x242], color_control = ctx[0x202], mode = color_control >> 4 & 7, depth_control = ctx[0x200];
     if (stats.trace)
@@ -611,6 +613,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const Target* clear_apart = nullptr;  // depth cleared in its own pass: its sample count differs from the color's
     // DB_RENDER_CONTROL depth/stencil clear: the clear value lands under the draw; color is still written by the PS.
     const bool db_clear = ctx[0x000] & 3;
+    if (db_clear || z_write) fx_depth.source = VK_NULL_HANDLE;
     const u32 st_ctl = ctx[0x10B], st_ref_f = ctx[0x10C], st_ref_b = (depth_control >> 7 & 1) ? ctx[0x10D] : st_ref_f;
     const u32 st_fn_f = depth_control >> 8 & 7, st_fn_b = (depth_control >> 7 & 1) ? (depth_control >> 20 & 7) : st_fn_f;
     const auto st_op_writes = [](u32 fn, u32 op_fail, u32 op_zpass, u32 op_zfail, u32 wmask) {
@@ -795,13 +798,14 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
                 ca[k].imageView = fx->view[k];
                 ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 ca[k].clearValue = {};
+                if (fx->pc.grab) ca[k].clearValue.color.float32[3] = 1.f;
             }
             const VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, color_count, barriers};
             vkCmdPipelineBarrier2(cmd, &dependency);
             if (depth) {
                 ReduceFxDepth(*fx, *depth);
                 da[0].imageView = fx->depth_view;
-                da[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                da[0].storeOp = VK_ATTACHMENT_STORE_OP_NONE;  // read-only, keep the reduced depth
             }
             ri.renderArea = fx->half_rect;
             fx_run = *fx;
@@ -1211,7 +1215,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         !stats.trace && !boom_on && !object_motion && draw_stored.empty()) {
         static thread_local FxRun candidate;
         candidate = {};
-        if (PrepareFx(candidate, cpu, ps, rw, rh, color_count, color_view, sc, depth)) {
+        if (PrepareFx(candidate, grab, cpu, ps, rw, rh, color_count, color_view, sc, depth)) {
             fx = &candidate;
             vp.x *= 0.5f, vp.y *= 0.5f, vp.width *= 0.5f, vp.height *= 0.5f;
             sc = fx->half_rect;
@@ -1219,7 +1223,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
             for (u32 k = 0; k < color_count; ++k) {
                 bs.mask[k] = 15;
                 bs.eq[k] = {VK_BLEND_FACTOR_SRC_ALPHA, fx->eq[k].dstColorBlendFactor, VK_BLEND_OP_ADD,
-                            VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+                            fx->pc.grab ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
             }
         }
     }
@@ -1543,7 +1547,8 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     u32 prof_draw = ~0u;
     if (prof && prof_pass != ~0u) ++prof_rec[prof_pass / 2].x;
     if (prof >= Gow3::LiveGpuProf::kFxNative && ps && prep.particle) {
-        prof_draw = ProfBegin({.a = prep.orb_hash, .x = u16(fx != nullptr), .kind = Gow3::LiveGpuProf::kFx});
+        prof_draw = ProfBegin({.a = prep.orb_hash, .n = op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2], .m = inst,
+                               .x = u16(fx != nullptr), .kind = Gow3::LiveGpuProf::kFx});
     } else if (prof == 2) {
         u16 ch = 0, bit = 1;
 #define PROF_CH(f) ch |= std::memcmp(&prof_before.f, &dyn.f, sizeof(dyn.f)) ? bit : 0, bit <<= 1;
@@ -1622,6 +1627,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
 #ifdef GOW3_OFFLINE  // framecap A/B: GOW3_SKIP_CS=<cs address hex> drops that compute shader's dispatches
     if (static const u64 skip_cs = std::getenv("GOW3_SKIP_CS") ? std::strtoull(std::getenv("GOW3_SKIP_CS"), nullptr, 16) : 0; skip_cs && addr == skip_cs) return;
 #endif
+    fx_grab.dst = 0;
     draw_rts.clear(), reads.clear(), twins.clear(), sr_cs.clear();
     if (!Identify(Gcn::Stage::Compute, addr, &sh[0x240], cpu, sh[0x212], sh[0x213], false, prep))
         return stores.clear(), Count(stats.skipped), Note("dispatch without CS skipped");
@@ -1707,6 +1713,15 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
     const u32 prof_cs = prof ? ProfBegin({.a = addr, .n = b[0], .m = b[1], .x = (u16)b[2], .kind = Gow3::LiveGpuProf::kDispatch}) : ~0u;
     vkCmdDispatch(cmd, b[0], b[1], b[2]);
     ProfEnd(prof_cs);
+    // Use the constants actually sent to the copy shader. GPU-patched constants have no reliable CPU bounds.
+    if (particle_half && prep.linear_copy && cs_const_patches.empty() && prep.desc.size() == 2 && prep.desc[0] && prep.desc[1] &&
+        (*prep.slots)[0].kind == Gcn::SlotKind::Texture && (*prep.slots)[1].kind == Gcn::SlotKind::Storage &&
+        !prep.consts->empty() && prep.consts->front().buffer && !prep.consts->front().lo && prep.consts->front().hi >= 24 &&
+        b[2] == 1 && sh[0x207] == 8 && sh[0x208] == 8 && sh[0x209] == 1) {
+        const u32* c = cs_table.data();
+        if (c[4] && c[5] && c[4] <= 16384 && c[5] <= 16384 && (c[4] + 7) / 8 == b[0] && (c[5] + 7) / 8 == b[1])
+            fx_grab = {prep.desc[0][0], prep.desc[1][0], c[2], c[3], c[4], c[5], c[0], c[1]};
+    }
     if (stored) Barrier(cmd);
     if (!twins.empty()) twin_copies(true);
     if (!sr_cs.empty()) sr_sync(true);
@@ -1736,6 +1751,7 @@ void Renderer::Impl::Dispatch(const u32* b, const CpuRead& cpu) {
 // ---- Parallel recording, retirement and submission ----
 
 VkCommandBuffer Renderer::Impl::BeginSecondary(u32 rec) {
+    fx_depth.source = VK_NULL_HANDLE, fx_grab.dst = 0;
     Recorder& w = recorders[rec];
     if (w.used[slot] == w.cbs[slot].size()) {
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, w.pool[slot], VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1};
@@ -2040,6 +2056,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkResetCommandBuffer(r.primary, 0);
     vkBeginCommandBuffer(r.primary, &bi);
+    r.fx_depth.source = VK_NULL_HANDLE, r.fx_grab.dst = 0;
     r.cmd = r.primary, r.tables_used = 0, r.draw_seq = 0, r.dyn = {}, r.lin_syncs.clear(), r.stage_sends.clear(), Impl::hz.Reset(), Impl::pass_w.clear();
     Impl::cmd_had_depth = false, Impl::split_block = nullptr, Impl::split_rec = 0;
     for (auto& w : r.recorders) vkResetCommandPool(r.dev, w.pool[r.slot], 0), w.used[r.slot] = 0;
@@ -2261,12 +2278,15 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             if (op == 0x46 && r.MeshDump(b)) return r.MeshQuery(b, !r.blocks.empty() && r.blocks.back().serial);
             if (!draw && op != 0x15 && !query) return;
             const auto copy = draw ? r.CopyRange() : std::pair<u32, u32>{};  // a predicated draw's queries, before it
-            if (op == 0x15 || query || r.query_open || linear() || storage_draw() || (draw && r.DlaaResolveDraw(cpu))) {
+            // Keep consecutive grab/draw pairs in the dispatch block so they share one read-only depth reduction.
+            const bool grab_draw = draw && r.fx_grab.Matches(r.ctx[0x318], r.sh[0x10]);
+            if (op == 0x15 || query || r.query_open || linear() || storage_draw() || (draw && r.DlaaResolveDraw(cpu)) || grab_draw) {
                 if (r.blocks.empty() || !r.blocks.back().serial) open({si, i}, true);
                 if (copy.second) r.CopyQueries(copy);
                 r.walk_seg = si, r.walk_pos = i;
                 return query ? r.Query(query) : op == 0x15 ? r.Dispatch(b, cpu) : r.Draw(op, b, cpu);
             }
+            r.fx_grab.dst = 0;
             while (ci + 1 < r.last_cost.size() && r.last_cost[ci + 1].first <= parallel) ++ci;
             const u64 key = (u64)r.ctx[0x318] << 32 | r.ctx[0x014];
             if (const Impl::Block* cur = r.blocks.empty() ? nullptr : &r.blocks.back();

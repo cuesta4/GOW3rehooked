@@ -28,14 +28,18 @@ void main() {
     if (max(f.a, other.a) <= 0.0) discard;
     color = f;
 #else
-    if (f.a <= 0.0) discard;
     if (pc.grab == 0u) {
+        if (f.a <= 0.0) discard;
         color = f;
         return;
     }
+    // Front2 stores transmittance to the fourth power. Undo it only for the final coverage.
+    if (f.a >= 1.0) discard;
+    float weight = 1.0 - f.a;
+    f.a = 1.0 - sqrt(sqrt(f.a));
     vec2 base = pc.transform.xy * p + pc.transform.zw;
     base.y = 1.0 - base.y;
-    vec2 g = base + f.xy / f.a;
+    vec2 g = base + f.xy / weight;
     // A grab may occupy only the top left of a larger backing image.
     if (pc.extent.x != 0u) {
         vec2 size = vec2(textureSize(SOURCE(pc.grab, pc.grabSampler), 0));
@@ -62,7 +66,7 @@ bool Renderer::Impl::FxRun::Matches(const FxRun& other) const {
            !std::memcmp(mask, other.mask, count * sizeof(*mask)) && !std::memcmp(eq, other.eq, count * sizeof(*eq));
 }
 
-bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc, const Target* depth) {
+bool Renderer::Impl::PrepareFx(FxRun& run, const FxGrab& grab, const CpuRead& cpu, ShaderRef& ps, u32 w, u32 h, u32 count, const VkImageView* views, VkRect2D sc, const Target* depth) {
     if (caps.path != ShaderPath::Objects || !HasClearRectVs() || !count || count > 2 || (prep.distortion && count != 1) || !sc.extent.width || !sc.extent.height ||
         (depth && (depth->display || !(depth->t.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) ||
         prep.in.frag_scale || prep.in.object_motion || !ps_const_patches.empty() || !stores.empty()) return false;
@@ -79,6 +83,7 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
     }
 
     run.rect = sc;
+    run.scissor_pixels = sc.extent.width * sc.extent.height;
     run.count = count;
     auto& pc = run.pc;
     // Round the scissor outwards. Clamp the bilinear footprint to texels cleared by this pass.
@@ -95,6 +100,7 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
         // particleDistortion: T# in s4..11, sampler in s12..15, grab UV scale and origin in cb0[0..3].
         const auto& slots = *prep.slots;
         if (ps_table.size() < slots.size()) return false;
+        const u32* texture = nullptr;
         const u32* elements = ps_table.data() + ps_table.size() - slots.size();
         for (size_t i = 0; i < slots.size(); ++i) {
             if (slots[i].path.depth || !prep.desc[i]) continue;
@@ -103,6 +109,7 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
                 if (spec.dim != Gcn::Dim::D2 || spec.cls != Gcn::Class::Float) return false;
                 if (spec.srgb) pc.map |= 256;
                 pc.grab = elements[i];
+                texture = prep.desc[i];
                 if (spec.part) {
                     pc.width = (prep.desc[i][2] & 0x3fff) + 1;
                     pc.height = (prep.desc[i][2] >> 14 & 0x3fff) + 1;
@@ -122,6 +129,24 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
         const void* scale = cb ? cpu(cb, sizeof(pc.transform)) : nullptr;
         if (!scale) return false;
         std::memcpy(pc.transform, scale, sizeof(pc.transform));
+        // A grab estimates screen coverage, not overdraw. Small grabs avoid both passes.
+        if (grab.Matches(ctx[0x318], texture[0]) && !(texture[1] & 0x3f) &&
+            u64(grab.x) + grab.w <= w * 2 && u64(grab.y) + grab.h <= h * 2) {
+            if (u64(grab.w) * grab.h <= u64(w) * h) return false;
+            // Only narrow the resolve for a 1:1 scene-to-grab transform. Leave the producer and depth
+            // on the original scissor so different grabs can reuse depth. Allow a border for filtering.
+            const float tw = float((texture[2] & 0x3fff) + 1), th = float((texture[2] >> 14 & 0x3fff) + 1);
+            const auto t = std::bit_cast<std::array<float, 4>>(pc.transform);
+            if (u64(grab.dx) + grab.w <= u32(tw) && u64(grab.dy) + grab.h <= u32(th) &&
+                std::abs(t[0] * tw - 1.f) < 0.0001f && std::abs(t[1] * th + 1.f) < 0.0001f &&
+                std::abs(t[2] * tw + grab.x - grab.dx) <= 1.f && std::abs((1.f - t[3]) * th + grab.y - grab.dy) <= 1.f) {
+                constexpr int border = 8;
+                const int left = std::max(sc.offset.x, int(grab.x) - border), top = std::max(sc.offset.y, int(grab.y) - border);
+                const int right = std::min(int(sc.offset.x + sc.extent.width), int(grab.x + grab.w) + border);
+                const int bottom = std::min(int(sc.offset.y + sc.extent.height), int(grab.y + grab.h) + border);
+                if (right > left && bottom > top) run.rect = {{left, top}, {u32(right - left), u32(bottom - top)}};
+            }
+        }
     }
 
     prep.in.half_fx = true;
@@ -181,6 +206,9 @@ bool Renderer::Impl::PrepareFx(FxRun& run, const CpuRead& cpu, ShaderRef& ps, u3
 }
 
 void Renderer::Impl::ReduceFxDepth(const FxRun& run, const Target& depth) {
+    if (fx_depth.source == depth.t.img && fx_depth.reduced == run.depth &&
+        !std::memcmp(&fx_depth.area, &run.half_rect, sizeof(run.half_rect))) return;
+    fx_depth = {depth.t.img, run.depth, run.half_rect};
     const u32 pair = prof >= Gow3::LiveGpuProf::kFxNative ? ProfBegin({.a = 1, .kind = Gow3::LiveGpuProf::kFx}) : ~0u;
     constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
@@ -204,8 +232,10 @@ void Renderer::Impl::ReduceFxDepth(const FxRun& run, const Target& depth) {
 }
 
 void Renderer::Impl::ResolveFx() {
-    const u32 pair = prof >= Gow3::LiveGpuProf::kFxNative ? ProfBegin({.kind = Gow3::LiveGpuProf::kFx}) : ~0u;
     const FxRun& r = fx_run;
+    const u32 pair = prof >= Gow3::LiveGpuProf::kFxNative ?
+        ProfBegin({.b = r.scissor_pixels, .n = r.rect.extent.width,
+                   .m = r.rect.extent.height, .kind = Gow3::LiveGpuProf::kFx, .samples = u8(r.depth != VK_NULL_HANDLE)}) : ~0u;
     StageBarrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     VkRenderingAttachmentInfo colors[2]{};

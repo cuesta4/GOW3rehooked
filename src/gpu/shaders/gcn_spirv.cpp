@@ -1498,7 +1498,10 @@ void Gen::Mimg(const Inst& i) {
         const Id v = FSub(CF(1.f), FAdd(k(3), FMul(k(1), Extract(tF32, fc, 1))));
         const Id dx = FSub(Extract(tF32, coords, 0), u), dy = FSub(Extract(tF32, coords, 1), v);
         const Id alpha = E(tF32, GLSLstd450FClamp, Fu(LdU(Vr(0))), CF(0.f), CF(1.f));
-        b.Do(spv::OpStore, OutVar(gOut, 0, tV4F), R(spv::OpCompositeConstruct, tV4F, dx, dy, CF(0.f), alpha));
+        // Front2 weights later displacements more heavily. The attachment keeps the product of (1 - alpha)^4.
+        const Id trans = FSub(CF(1.f), alpha), t2 = FMul(trans, trans);
+        const Id weight = FSub(CF(1.f), FMul(t2, t2));
+        b.Do(spv::OpStore, OutVar(gOut, 0, tV4F), R(spv::OpCompositeConstruct, tV4F, dx, dy, CF(0.f), weight));
         mrt_mask |= 1;
         return;
     }
