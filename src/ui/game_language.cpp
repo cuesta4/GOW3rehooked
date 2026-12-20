@@ -28,6 +28,7 @@ std::optional<GameLanguage> ConsoleLanguage(int id) {
 }
 }
 
+std::string_view LanguageWadCode(GameLanguage lang) { return wad_codes.at(static_cast<size_t>(lang)); }
 GameLanguage TextLanguage() { return language.load(std::memory_order_relaxed); }
 GameLanguage StartupTextLanguage() { return launch_language; }
 

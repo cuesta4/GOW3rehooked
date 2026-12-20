@@ -314,6 +314,12 @@ jobs:
           args=(--release)
           if [[ "$VARIANT" == ivybridge ]]; then args+=(--ivy-bridge); fi
           bash ./build-fast.sh "${args[@]}"
+      - name: Test Discord Rich Presence
+        run: |
+          g++-14 -std=c++23 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -iquote src -Isrc/externals/fmt/include tools/test_discord.cpp src/ui/game_language.cpp \
+            src/ui/translation.cpp -pthread -o "$RUNNER_TEMP/test-discord"
+          "$RUNNER_TEMP/test-discord"
       - name: Install AppImage tools
         run: |
           tools="$RUNNER_TEMP/appimage-tools"

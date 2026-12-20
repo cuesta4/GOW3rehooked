@@ -11,6 +11,7 @@ enum class GameLanguage { English, BrazilianPortuguese, German, Spanish, French,
                           Chinese, Count };
 
 GameLanguage TextLanguage();
+std::string_view LanguageWadCode(GameLanguage language);
 GameLanguage StartupTextLanguage();
 void InitializeTextLanguage(const std::filesystem::path& game);
 void LanguageWadOpened(std::string_view path);

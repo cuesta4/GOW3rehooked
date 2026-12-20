@@ -4,6 +4,8 @@
 #include "gpu/vk_gpu.h"
 #include "input/controller.h"
 #include "main/host.h"
+#include "main/discord_rpc.h"
+#include "orbis/core/emulator_settings.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/audio/audioout.h"
 #include "orbis/internals/save_data/dialog/savedatadialog.h"
@@ -95,8 +97,8 @@ UI::GameLanguage menu_language{};
 // Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
 // quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
 enum Option : u32 { Aspect, Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Hdr, PaperWhite, Msaa, Filtering, AntiAliasingOption, Scaler,
-                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, UpscalerOption,
-                    DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, OptionCount, Empty = OptionCount };
+                    MotionBlur, DepthOfField, Bloom, SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot,
+                    DiscordRpc, DiscordImage, DiscordTime, DiscordDifficulty, UpscalerOption, DlssQualityOption, DlssPresetOption, FsrQualityOption, FsrVersionOption, OptionCount, Empty = OptionCount };
 enum Upscaler : u32 { kNoUpscaler, kDlss, kFsr };
 constexpr Extras::Toggle graphics_toggles[]{Extras::Toggle::MotionBlur, Extras::Toggle::DepthOfField, Extras::Toggle::Bloom};
 struct Setting {
@@ -138,6 +140,8 @@ Setting settings[OptionCount]{
     {"Motion Blur", on_off, 1, 217}, {"Depth of Field", on_off, 1, 255}, {"Bloom", on_off, 1, 105},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175},
+    {"Discord RPC", on_off, 1, 214}, {"Area Image", on_off, 0, 207}, {"Total Play Time", on_off, 1, 284},
+    {"Difficulty", on_off, 0, 185},
     {"Upscaler", upscalers, 0, 156},
     {"Quality Mode", dlss_quality, 1, 236}, {"Preset", dlss_presets, 0, 109}, {"Quality Mode", fsr_quality, 1, 236}, {"Version", auto_only, 0, 130}
 };
@@ -145,11 +149,13 @@ constexpr Option pages[][kRows - 1]{
     {DisplayModeOption, Hdr, PaperWhite, Fps, Vrr, Vsync, Reflex, Empty, Empty},  // the display, then its timing
     {Aspect, Resolution, UpscalerOption, Msaa, AntiAliasingOption, Filtering, Scaler, Empty, Empty},
     {MotionBlur, DepthOfField, Bloom, Empty, Empty, Empty, Empty, Empty, Empty},  // applied live
+    {DiscordRpc, DiscordImage, DiscordTime, DiscordDifficulty, Empty, Empty, Empty, Empty, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
-constexpr std::string_view page_names[]{"Display", "Rendering", "Effects", "Other"};
-constexpr float page_widths[]{198.f, 252.f, 196.f, 181.f};
+constexpr std::string_view page_names[]{"Display", "Rendering", "Effects", "Discord", "Other"};
+constexpr float page_widths[]{198.f, 252.f, 196.f, 156.f, 181.f};
 constexpr u32 kPageCount = std::size(pages);
+static_assert(kPageCount == std::size(page_names) && kPageCount == std::size(page_widths));
 u32 row_at[kRows], page{};
 std::array<u32, OptionCount> initial_indices{};
 std::array<u32, std::size(AspectRatioNames)> resolution_choices{};
@@ -335,6 +341,10 @@ void Configure(const Config& config) {
     settings[Recompilation].index = u32(config.shader_recompilation);
     settings[Mechanism].index = u32(config.shader_mechanism);
     settings[LazyAot].index = config.lazy_aot;
+    settings[DiscordRpc].index = config.discord_rpc_enabled;
+    settings[DiscordImage].index = config.discord_area_image;
+    settings[DiscordTime].index = config.discord_play_time;
+    settings[DiscordDifficulty].index = config.discord_difficulty;
     for (u32 i = 0; i < OptionCount; ++i) initial_indices[i] = settings[i].index;
 }
 
@@ -1130,6 +1140,15 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             const Option option = RowOption(row);
             Setting& setting = settings[option];
             setting.index = (setting.index + (forward ? 1 : u32(setting.values.size()) - 1)) % u32(setting.values.size());
+            if (option == DiscordRpc) {
+                if (Discord::SetEnabled(setting.index != 0))
+                    EmulatorSettings.SetDiscordRPCEnabled(setting.index != 0);
+                else
+                    setting.index = initial_indices[option];
+            }
+            if (option >= DiscordImage && option <= DiscordDifficulty)
+                Discord::SetDisplay(settings[DiscordImage].index != 0, settings[DiscordTime].index != 0,
+                                    settings[DiscordDifficulty].index != 0);
             if (option == Aspect) SetResolutionChoices();
             if (option == Resolution) resolution_choices[settings[Aspect].index] = setting.index;
             // Resolution follows Aspect; Lazy AOT, VRR and Paper White grey out; the upscaler swaps its two rows.
@@ -1140,7 +1159,10 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             if (toggle) Extras::SetEnabled(graphics_toggles[option - MotionBlur], setting.index != 0);
             if (option == DlssPresetOption) Extras::SetPreset(DlssPreset(setting.index));
             if (option == FsrVersionOption) Extras::SetFsrVersion(setting.index ? Gpu::Renderer::FsrVersions()[setting.index - 1].name : "auto");
-            if (toggle || option == DlssPresetOption || option == FsrVersionOption) initial_indices[option] = setting.index, Extras::Save();
+            if (toggle || (option >= DiscordRpc && option <= DiscordDifficulty) || option == DlssPresetOption || option == FsrVersionOption) {
+                initial_indices[option] = setting.index;
+                Extras::Save();
+            }
             if (DebugEnabled()) Log(std::format("Title menu: {} = {}", setting.label, setting.values[setting.index]));
         }
         return;

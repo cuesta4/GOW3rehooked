@@ -15,6 +15,8 @@
 
 #include <SDL3/SDL_hints.h>
 #include "main/host.h"
+#include "main/discord_rpc.h"
+#include "orbis/core/emulator_settings.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/error_codes.h"
 #include "patches/memory_patcher.h"
@@ -403,6 +405,8 @@ constexpr ToggleBinding kBindings[]{
 } // namespace
 
 void LoadFromConfig(const Config& config) {
+    EmulatorSettings.SetDiscordRPCEnabled(config.discord_rpc_enabled);
+    Discord::SetDisplay(config.discord_area_image, config.discord_play_time, config.discord_difficulty);
     SetVibration(config.vibration);
     SetPreset(config.dlss_preset);
     SetFsrVersion(config.fsr_version);
@@ -416,6 +420,10 @@ void LoadFromConfig(const Config& config) {
 }
 
 void WriteToConfig(Config& config) {
+    config.discord_rpc_enabled = EmulatorSettings.IsDiscordRPCEnabled();
+    config.discord_area_image = Discord::AreaImage();
+    config.discord_play_time = Discord::PlayTime();
+    config.discord_difficulty = Discord::Difficulty();
     config.vibration = Vibration();
     config.dlss_preset = Preset();
     config.fsr_version = FsrVersion();
