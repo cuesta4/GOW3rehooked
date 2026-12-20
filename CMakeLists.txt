@@ -42,6 +42,12 @@ endif()
 set(ARCHITECTURE x86_64)
 set(SRC ${CMAKE_SOURCE_DIR}/src)
 add_subdirectory(src/externals)
+set(zar_dir ${SRC}/externals/zarchive)
+add_library(zarchive STATIC ${zar_dir}/src/zarchivereader.cpp ${zar_dir}/src/zarchivewriter.cpp ${zar_dir}/src/sha_256.c)
+target_include_directories(zarchive PRIVATE ${zar_dir}/include)
+target_link_libraries(zarchive PRIVATE zstd)
+set_property(SOURCE src/main/zar.cpp src/main/zar_tools.cpp src/orbis/core/file_sys/backends/zar_fs.cpp
+    APPEND PROPERTY INCLUDE_DIRECTORIES ${zar_dir}/include ${zar_dir}/src)
 
 # The game runtime: main (launcher, bootstrap, game icon), orbis (emulated PS4: core and HLE libraries), gpu (Vulkan
 # renderer and shaders), present (window, swapchain, scalers), ui (ImGui screens), input, patches (EBOOT patches and hooks)
@@ -183,7 +189,7 @@ endif()
 target_compile_definitions(gow3 PRIVATE $<$<BOOL:${GOW3_IVY_BRIDGE}>:GOW3_IVY_BRIDGE>)
 target_link_libraries(gow3 PRIVATE fmt::fmt Zydis xbyak
     magic_enum::magic_enum SDL3::SDL3 LibAtrac9
-    ffmpeg Dear_ImGui Vulkan::Vulkan xxhash zstd runtime_headers)
+    ffmpeg Dear_ImGui Vulkan::Vulkan xxhash zstd zarchive runtime_headers)
 if(WIN32)
     file(GLOB clang_builtins "$ENV{LLVM_ROOT}/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
     list(SORT clang_builtins COMPARE NATURAL ORDER DESCENDING)

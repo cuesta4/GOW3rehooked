@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/zar.h"
 #include <algorithm>
 #include <cctype>
 #include "orbis/common/elf_info.h"
@@ -11,7 +12,7 @@
 namespace Common {
 void ElfInfo::Initialize(const std::filesystem::path& game) {
     auto& psf = *Singleton<PSF>::Instance();
-    if (!psf.Open(game / "sce_sys/param.sfo")) throw std::runtime_error("Invalid game param.sfo");
+    if (!psf.Open(Gow3::ReadFile(game / "sce_sys/param.sfo"))) throw std::runtime_error("Invalid game param.sfo");
     game_folder = game;
     title = psf.GetString("TITLE").value_or("God of War III");
     game_serial = psf.GetString("TITLE_ID").value_or("CUSA01715");
@@ -31,10 +32,10 @@ void ElfInfo::Initialize(const std::filesystem::path& game) {
     // Trophy index map (upstream ExtractTrophies, without extracting the TRP contents): without it
     // sceNpTrophyRegisterContext fails and the shell stays in its "Trophies failed to initialize" state.
     NPBindFile npbind;
-    if (npbind.Load((game / "sce_sys/npbind.dat").string())) npCommIds = npbind.GetNpCommIds();
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(game / "sce_sys/trophy", ec)) {
-        auto name = entry.path().filename().string();
+    const auto bind = game / "sce_sys/npbind.dat";
+    if (Gow3::Zar::Exists(bind) && npbind.Load(Gow3::ReadFile(bind))) npCommIds = npbind.GetNpCommIds();
+    for (const auto& entry : Gow3::Zar::List(game / "sce_sys/trophy")) {
+        auto name = entry.filename().string();
         std::ranges::transform(name, name.begin(), [](char c) { return char(std::tolower(u8(c))); });
         if (!name.starts_with("trophy") || !name.ends_with(".trp")) continue;
         if (const s32 index = std::atoi(name.c_str() + 6); index >= 0 && index < s32(npCommIds.size()))

@@ -22,6 +22,7 @@
 #include "ui/imgui_std.h"
 #include "ui/translation.h"
 #include "input/input_handler.h"
+#include "main/zar.h"
 #include "main/host.h"
 #include "patches/extras.h"
 #include "present/window.h"
@@ -172,6 +173,7 @@ constexpr Help help[]{
     {"Controls", "Remap Controls", "Two actions cannot be mapped to the same button, except for dodge and Photo Mode."},
     {"Tools", "Compile shaders", "Schedules an AOT shader preparation for the next launch."},
     {"Tools", "Import saves", "Imports saves from shadPS4 or SpartanPort."},
+    {"Tools", "Compress to ZAR", "Create a playable archive. Original files are kept."},
     {"Tools", "Reset settings", "Restarts with the default Rehooked settings. Saves are kept."},
 };
 constexpr int help_count = int(std::size(help));
@@ -294,7 +296,7 @@ public:
     void Open(Tab initial_tab, bool from_title) {
         if (shown.exchange(true)) return;
         opening_tab = initial_tab;
-        import_available = from_title;
+        title_menu = from_title;
         ImGui::Core::AcquireGamepadInputCapture(); // the game does not see the pad while this is up
         restart = true;
         AddLayer(this);
@@ -304,11 +306,12 @@ public:
 private:
     static constexpr int ToolsTab = int(Tab::Tools), ControlsTab = int(Tab::Controls), CheatsTab = int(Tab::Cheats),
                          HelpTab = int(Tab::Help), TabCount = int(Tab::Count);
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, ResetSettings };
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, Pack, ResetSettings };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
         {"Import saves", "Import saves from SpartanPort or shadPS4 to continue playing here.", "Choose source", Act::Import},
+        {"Compress to ZAR", "Create a playable archive. Original files are kept.", "Continue", Act::Pack},
         {"Reset settings", "Resets Rehooked settings. Saves are preserved.", "Reset to defaults", Act::ResetSettings},
     };
     struct Layout { float cqw, pad_x, right_edge, pad_y, grid_top, grid_h, left_w, right_x, right_w, footer_y; };
@@ -356,7 +359,7 @@ private:
 
     std::atomic<bool> shown{}, restart{};
     Tab opening_tab{Tab::Tools};
-    bool import_available{}; // set before publishing the layer
+    bool title_menu{}; // set before publishing the layer
     // Only the drawing thread from here on.
     bool closing{}, armed{}, first{}, pin{}, swallow{}, settings_dirty{}; // swallow: the input that ended a capture is still held
     bool compile_scheduled{};
@@ -732,7 +735,9 @@ void Screen::HelpRow(int index, ImFont* font) {
 }
 
 bool Screen::ToolAvailable(Act action) const {
-    return (action != Act::Import || import_available) && (action != Act::Compile || !compile_scheduled);
+    if (action == Act::Pack) return title_menu && !Zar::Active();
+    if (action == Act::Import) return title_menu;
+    return action != Act::Compile || !compile_scheduled;
 }
 
 Screen::Act Screen::DrawTools(const Layout& L, ImDrawList* list, ImFont* font) {
@@ -771,7 +776,8 @@ Screen::Act Screen::DrawTools(const Layout& L, ImDrawList* list, ImFont* font) {
     list->AddText(font, size, {button.Min.x + padding, button.Min.y + (height - size) * 0.5f},
                   available ? Theme::GoldLight : Theme::TextMuted, label);
 
-    const char* note = tool.action == Act::Import && !available ? "Available from the title menu." :
+    const char* note = (tool.action == Act::Import || tool.action == Act::Pack) && !title_menu ? "Available from the title menu." :
+                       tool.action == Act::Pack && Zar::Active() ? "Already running from ZAR." :
                        tool_error == tool.action ? "Could not complete the action. Try again." : nullptr;
     if (note) WrapText(list, text_font, body, {L.right_x, button.Max.y + gap}, L.right_w, Theme::TextMuted, Tr(note));
     return pressed && armed ? tool.action : Act::None;
@@ -1119,8 +1125,10 @@ void Screen::Draw() {
         compile_scheduled = ScheduleAotBuild();
         tool_error = compile_scheduled ? Act::None : act;
         break;
-    case Act::Import: case Act::ResetSettings:
-        if (act == Act::Import ? Window::RequestSaveImport() : Window::RequestResetSettings()) {
+    case Act::Import: case Act::Pack: case Act::ResetSettings:
+        if (act == Act::Import ? Window::RequestSaveImport() :
+            act == Act::Pack ? Window::RequestPack() :
+            Window::RequestResetSettings()) {
             if (settings_dirty) Extras::Save();
             settings_dirty = false;
             closing = true;

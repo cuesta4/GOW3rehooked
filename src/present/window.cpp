@@ -33,6 +33,8 @@
 #include "input/input_mouse.h"
 #include "orbis/internals/save_data/save_backup.h"
 #include "main/host.h"
+#include "main/zar.h"
+#include "main/zar_tools.h"
 #include "present/presenter.h"
 #include "present/prompt.h"
 #include "present/save_import_ui.h"
@@ -57,7 +59,15 @@ using UI::Tr;
 namespace {
 SDL_Window* window;
 Uint32 restart_event, main_menu_event, tools_event, device_lost_event;
-enum class ToolRequest : Sint32 { Import, Reset };
+enum class ToolRequest : Sint32 { Import, Reset, Pack, Destination };
+
+void SDLCALL ChosenArchive(void*, const char* const* paths, int) {
+    SDL_Event event{};
+    event.type = tools_event;
+    event.user.code = static_cast<Sint32>(ToolRequest::Destination);
+    event.user.data1 = paths && *paths ? SDL_strdup(*paths) : nullptr;
+    if (!SDL_PushEvent(&event)) SDL_free(event.user.data1);
+}
 Frontend::WindowSDL input_window;
 
 void SaveRestartSettings(const std::filesystem::path& game, const Config& config) {
@@ -108,7 +118,7 @@ void Restart(const std::filesystem::path& game, const Config* config, bool jit_o
     std::wstring command = QuotePath(executable) + L" --restart-after " +
         std::to_wstring(reinterpret_cast<uintptr_t>(parent.value)) + L" " +
         std::to_wstring(reinterpret_cast<uintptr_t>(cancel.value)) + L" " +
-        std::to_wstring(reinterpret_cast<uintptr_t>(ready.value)) + L" --game-dir " + QuotePath(game);
+        std::to_wstring(reinterpret_cast<uintptr_t>(ready.value)) + L" --game-dir " + QuotePath(Zar::Active() ? Zar::Archive() : game);
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
     startup.lpAttributeList = attributes;
@@ -216,7 +226,8 @@ void UpdateWindowSize() {
 
 // The window and its taskbar button take the game's own icon, read from its folder (nothing of it ships with the port).
 void SetGameIcon() {
-    std::ifstream file(Common::ElfInfo::Instance().GetGameFolder() / "sce_sys" / "icon0.png", std::ios::binary);
+    auto stream = Zar::Open(Common::ElfInfo::Instance().GetGameFolder() / "sce_sys" / "icon0.png");
+    auto& file = *stream;
     const std::vector<char> bytes{std::istreambuf_iterator<char>(file), {}};
     int width{}, height{}, channels{};
     stbi_uc* pixels = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()), int(bytes.size()), &width, &height, &channels, 4);
@@ -390,7 +401,7 @@ void AskAfterCrash(const std::filesystem::path& game_directory) {
     EndLaunch();
 #ifdef _WIN32
     const auto executable = ExecutableDirectory() / L"gow3.exe";
-    std::wstring command = QuotePath(executable) + L" --game-dir " + QuotePath(game_directory);
+    std::wstring command = QuotePath(executable) + L" --game-dir " + QuotePath(Zar::Active() ? Zar::Archive() : game_directory);
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
     if (CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
@@ -401,7 +412,7 @@ void AskAfterCrash(const std::filesystem::path& game_directory) {
     }
     ExitImmediately(0);
 #else
-    Restart(game_directory, false);
+    Restart(Zar::Active() ? Zar::Archive() : game_directory, false);
 #endif
 }
 
@@ -427,6 +438,7 @@ bool RequestTool(ToolRequest request) {
 
 bool RequestSettingsRestart(const Config& config) { return RequestRestart(config, false); }
 bool RequestJitRestart() { return RequestRestart(Config{}, true); }
+bool RequestPack() { return RequestTool(ToolRequest::Pack); }
 bool RequestSaveImport() { return RequestTool(ToolRequest::Import); }
 bool RequestResetSettings() { return RequestTool(ToolRequest::Reset); }
 
@@ -486,7 +498,19 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     for (int i = 0; i < 4; ++i) SDL_AddTimer(4, PollController, controllers[i]);
     SDL_AddTimer(33, Input::MousePolling, controllers[0]);
     Uint64 mouse_time = SDL_GetTicks();
-    bool mouse_hidden = !SDL_CursorVisible(), reset_prompt = false;
+    bool mouse_hidden = !SDL_CursorVisible();
+    enum class Dialog { None, Reset, Destination, Confirm, Working, Summary };
+    std::filesystem::path pack_output;
+    Dialog dialog = Dialog::None;
+    Zar::PackResult packed;
+    std::atomic_uint verified{};
+    std::atomic_bool finished{};
+    std::jthread worker;
+    unsigned shown_count{};
+    const auto progress_prompt = [&](unsigned count) {
+        Prompt::Show({.title = Tr("Compress to ZAR"), .question = Tr("Writing and verifying ZAR…"),
+                      .notes = {std::format("{}%", count)}, .status = true});
+    };
     bool step_key_down = false;
     int exit_code = 0;
     Splash::Priority priority;  // the hold-to-skip input and the splash's frames keep up with the shader build
@@ -508,17 +532,58 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             break;
 #endif
         }
-        if (reset_prompt) {
+        if (dialog == Dialog::Working) {
+            const unsigned count = verified.load();
+            if (finished.load()) {
+                if (worker.joinable()) worker.join();
+                dialog = Dialog::Summary;
+                const char* result = packed.insufficient_space ? "Not enough free space." :
+                                     packed.error ? "Could not complete the action. Try again." : "Done";
+                Prompt::Show({.title = Tr("Compress to ZAR"), .question = Tr(result),
+                              .notes = {packed.error ? "" : Tr("Choose the ZAR at launch to play."),
+                                        packed.error ? "" : std::format("{} · {:.2f} GB", packed.count, packed.bytes / 1'000'000'000.0)}});
+            } else if (shown_count != count) {
+                shown_count = count;
+                progress_prompt(count);
+            }
+        } else if (dialog != Dialog::None && dialog != Dialog::Destination) {
             const auto answer = Prompt::Result();
             if (answer != Prompt::Answer::Pending) {
+                if (dialog == Dialog::Confirm && answer == Prompt::Answer::Yes) {
+                    verified = 0;
+                    finished = false;
+                    shown_count = 0;
+                    packed = {};
+                    dialog = Dialog::Working;
+                    progress_prompt(0);
+                    try {
+                        worker = std::jthread([&](std::stop_token stop) {
+                            try {
+                                packed = Zar::Pack(game_directory, pack_output, stop, verified);
+                            } catch (const std::exception& e) {
+                                TryLog(e.what());
+                                packed.error = true;
+                            } catch (...) {
+                                packed.error = true;
+                            }
+                            finished = true;
+                        });
+                    } catch (...) {
+                        packed.error = true;
+                        finished = true;
+                    }
+                    continue;
+                }
+                const bool reset = dialog == Dialog::Reset && answer == Prompt::Answer::Yes;
                 Prompt::Hide();
                 ImGui::Core::ReleaseGamepadInputCapture();
-                reset_prompt = false;
-                if (answer == Prompt::Answer::Yes && !RequestSettingsRestart(Config{}))
+                dialog = Dialog::None;
+                pack_output.clear();
+                if (reset && !RequestSettingsRestart(Config{}))
                     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, Tr("Could not restart the game"), SDL_GetError(), window);
             }
         }
-        const bool prompt_active = reset_prompt || SaveImportUi::Active();
+        const bool prompt_active = dialog != Dialog::None || SaveImportUi::Active();
         const bool mouse_inside = SDL_GetMouseFocus() == window;
         const bool keep_hidden = ImGui::Core::KeepMouseCursorHidden();
         const bool auto_hide = mouse_inside && !prompt_active;
@@ -526,6 +591,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         const bool hide = auto_hide && (keep_hidden || elapsed >= 3000);
         if (hide != mouse_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = hide);
         int timeout = auto_hide && !mouse_hidden ? int(3000 - elapsed) : -1;
+        if (dialog == Dialog::Working) timeout = 100;
         if (ImGui::Core::MustKeepDrawing()) timeout = timeout < 0 ? 16 : std::min(timeout, 16);
         if (!SDL_WaitEventTimeout(&event, timeout)) {
             if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
@@ -538,11 +604,38 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             if (mouse_hidden && !keep_hidden) ImGui::Core::SetMouseCursorHidden(mouse_hidden = false);
         }
         if (event.type == main_menu_event || event.type == tools_event) {
-            if (!prompt_active) {
+            if (event.type == tools_event && event.user.code == static_cast<Sint32>(ToolRequest::Destination)) {
+                std::unique_ptr<char, decltype(&SDL_free)> selected(static_cast<char*>(event.user.data1), SDL_free);
+                if (dialog != Dialog::Destination) continue;
+                if (!selected) {
+                    Prompt::Hide();
+                    ImGui::Core::ReleaseGamepadInputCapture();
+                    dialog = Dialog::None;
+                    continue;
+                }
+                pack_output = std::filesystem::path(reinterpret_cast<const char8_t*>(selected.get()));
+                if (!Zar::HasExtension(pack_output)) pack_output += ".zar";
+                const auto destination = pack_output.u8string();
+                std::error_code ec;
+                const bool create = !std::filesystem::exists(pack_output, ec) && !ec;
+                dialog = create ? Dialog::Confirm : Dialog::Summary;
+                Prompt::Show({.title = Tr("Compress to ZAR"),
+                              .question = Tr(create ? "Create a playable archive. Original files are kept." :
+                                                       "Choose a new file. Existing files are kept."),
+                              .notes = {reinterpret_cast<const char*>(destination.c_str())}, .choice = create, .navigate = true});
+            } else if (!prompt_active) {
                 if (event.type == main_menu_event || event.user.code == static_cast<Sint32>(ToolRequest::Import)) {
                     SaveImportUi::Offer(window, game_directory, event.type == tools_event);
+                } else if (event.user.code == static_cast<Sint32>(ToolRequest::Pack)) {
+                    if (Zar::Active()) continue;
+                    ImGui::Core::AcquireGamepadInputCapture();
+                    dialog = Dialog::Destination;
+                    static constexpr SDL_DialogFileFilter filter{"ZAR", "zar"};
+                    const auto suggested = (game_directory / "game.zar").u8string();
+                    SDL_ShowSaveFileDialog(ChosenArchive, nullptr, window, &filter, 1,
+                                           reinterpret_cast<const char*>(suggested.c_str()));
                 } else {
-                    reset_prompt = true;
+                    dialog = Dialog::Reset;
                     ImGui::Core::AcquireGamepadInputCapture();
                     Prompt::Show({.title = Tr("Reset settings"), .question = Tr("Do you want to reset the settings?"),
                                   .notes = {Tr("The game will restart with the default Rehooked settings. Saves are preserved.")},
@@ -628,6 +721,10 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         }
         break;
     }
+    if (worker.joinable()) {
+        worker.request_stop();
+        worker.join();
+    }
     LiveInput::SetWindow(0);
     // Guest threads cannot be unwound; the process ends with the window.
     SaveImportUi::WaitForCopy();
@@ -643,7 +740,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     try { FlushLog(log_path); } catch (...) {}
     EndLaunch();
 #ifndef _WIN32
-    if (restart && exit_code == 0) Restart(game_directory, jit_once);
+    if (restart && exit_code == 0) Restart(Zar::Active() ? Zar::Archive() : game_directory, jit_once);
 #endif
     ExitImmediately(exit_code);
 }

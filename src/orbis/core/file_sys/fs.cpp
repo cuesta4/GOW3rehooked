@@ -7,6 +7,7 @@
 #include "orbis/common/assert.h"
 #include "orbis/common/util.h"
 #include "orbis/core/file_sys/backends/host_fs.h"
+#include "orbis/core/file_sys/backends/zar_fs.h"
 #include "orbis/core/file_sys/devices/logger.h"
 #include "orbis/core/file_sys/fs.h"
 #include "patches/prompt_models.h"
@@ -47,19 +48,13 @@ std::string RemoveTrailingSlashes(const std::string& path) {
 }
 
 std::filesystem::path OverlayPath(const std::filesystem::path& base, std::string_view suffix) {
-    std::filesystem::path result = base;
-    if (result.extension() == ".zar") {
-        result.replace_extension();
-    }
+    auto result = StripZArchiveExtension(base);
     result += std::string{suffix};
     return result;
 }
 
 std::optional<std::filesystem::path> BaseGameFromOverlay(const std::filesystem::path& path) {
-    std::filesystem::path stem_path = path;
-    if (stem_path.extension() == ".zar") {
-        stem_path.replace_extension();
-    }
+    auto stem_path = StripZArchiveExtension(path);
     const std::string name = stem_path.filename().string();
     static constexpr std::array<std::string_view, 3> suffixes{"-UPDATE", "-patch", "-mods"};
     for (const auto suffix : suffixes) {
@@ -71,7 +66,7 @@ std::optional<std::filesystem::path> BaseGameFromOverlay(const std::filesystem::
 }
 
 std::optional<std::filesystem::path> ResolveGameRoot(const std::filesystem::path& root) {
-    if (std::filesystem::is_directory(root)) {
+    if (std::filesystem::is_directory(root) || IsZArchiveFile(root)) {
         return root;
     }
     return std::nullopt;
@@ -114,7 +109,10 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
         }
     }
 
-    std::shared_ptr<IBackend> base = CreateBackend(host_folder, read_only);
+    std::shared_ptr<IBackend> base;
+    if (eligible_for_overlays) base = OpenZarBackend(host_folder);
+    if (base) read_only = true;
+    else base = CreateBackend(host_folder, read_only);
     ASSERT_MSG(base, "Mount: base path does not resolve to a backend: {}", host_folder.string());
     stack.push_back(std::move(base));
 

@@ -21,6 +21,7 @@ bool RequestSettingsRestart(const Config& config);
 // Restarts the game with JIT shaders for that one run, the saved settings left as they are (the AOT build was skipped).
 bool RequestJitRestart();
 bool RequestSaveImport();
+bool RequestPack();
 bool RequestResetSettings();
 void NotifyMainMenuReady();
 void CloseOnDeviceLost(std::string_view reason);

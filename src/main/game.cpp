@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "main/api.h"
 #include "main/host.h"
+#include "main/zar.h"
 #include "ui/game_language.h"
 #include "ui/translation.h"
 #include <cstdio>
@@ -32,11 +33,11 @@ int main(int count, char** args) {
     HANDLE parent{}, cancel{}, ready{};
     constexpr auto inspect_option = L"--inspect", validate_option = L"--validate-runtime", game_dir_option = L"--game-dir",
                    debug_option = L"--debug", deep_debug_option = L"--debug=2";
-    constexpr auto usage = "Usage: gow3.exe [--inspect | --validate-runtime] [--debug | --debug=2] [--game-dir <directory>]";
+    constexpr auto usage = "Usage: gow3.exe [--inspect | --validate-runtime] [--debug | --debug=2] [--game-dir <directory|game.zar>]";
 #else
     constexpr auto inspect_option = "--inspect", validate_option = "--validate-runtime", game_dir_option = "--game-dir",
                    debug_option = "--debug", deep_debug_option = "--debug=2";
-    constexpr auto usage = "Usage: gow3 [--inspect | --validate-runtime] [--debug | --debug=2] [--game-dir <directory>]";
+    constexpr auto usage = "Usage: gow3 [--inspect | --validate-runtime] [--debug | --debug=2] [--game-dir <directory|game.zar>]";
 #endif
     try {
         const auto app = Gow3::ExecutableDirectory();
@@ -92,7 +93,8 @@ int main(int count, char** args) {
 #endif
         if (!valid || int(inspect) + int(validate_runtime) > 1)
             throw std::runtime_error(usage);
-        Gow3::UI::InitializeTextLanguage(game);
+        const bool archive = Gow3::Zar::HasExtension(game);
+        Gow3::UI::InitializeTextLanguage(archive ? std::filesystem::absolute(game).parent_path() : game);
 #if !defined(_WIN32) || defined(GOW3_RELEASE_TAG)
         if (!update_tag.empty()) Gow3::Window::OfferUpdate(update_tag);
 #endif
@@ -112,7 +114,7 @@ int main(int count, char** args) {
             for (const auto* name : {L"gow3.dll", L"gow3_debug.exe", L"gow3_update.exe", L"gow3_update.update.old"})
                 DeleteFileW((app / name).c_str());
 #ifdef GOW3_RELEASE_TAG
-            if (Gow3::Update::OfferAndInstall(app, game, GOW3_RELEASE_TAG)) return 0;
+            if (!archive && Gow3::Update::OfferAndInstall(app, game, GOW3_RELEASE_TAG)) return 0;
 #elif defined(GOW3_EXE_ICON)
             Gow3::EmbedGameIcon(game / L"sce_sys" / L"icon0.png");
 #endif

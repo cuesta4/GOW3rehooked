@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/zar.h"
 #include "main/api.h"
 #include "main/cpu.h"
 #include "main/host.h"
@@ -219,8 +220,19 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
         if (!executable_directory || !game_directory ||
             (flags != 0 && flags != Gow3Inspect && flags != Gow3ValidateRuntime))
             throw std::runtime_error(UI::Tr("Invalid runtime arguments"));
-        const auto game = std::filesystem::absolute(game_directory);
-        if (flags == 0 && !std::filesystem::is_regular_file(game / "eboot.bin")) {
+        const auto requested = std::filesystem::absolute(game_directory).lexically_normal();
+        const bool explicit_archive = Zar::HasExtension(requested);
+        const auto game = explicit_archive || !requested.has_filename() ? requested.parent_path() : requested;
+        const auto archive = explicit_archive ? requested : game / "game.zar";
+        if (explicit_archive || (!std::filesystem::is_regular_file(game / "eboot.bin") &&
+                                 std::filesystem::is_regular_file(archive))) {
+            if (!Zar::Mount(archive)) {
+                const auto name = archive.u8string();
+                throw std::runtime_error(std::string(UI::Tr("Cannot mount game archive")) + " · " +
+                                         reinterpret_cast<const char*>(name.c_str()));
+            }
+        }
+        if (flags == 0 && !Zar::Exists(game / "eboot.bin")) {
             // A packaged game is only looked for when there is no eboot.bin.
             std::error_code error;
             const auto packaged = std::ranges::any_of(std::filesystem::directory_iterator(game, error), [](const auto& entry) {
@@ -327,7 +339,9 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             Gpu::Jit::mode = static_cast<Gpu::Jit::Mode>(config.shader_recompilation);
             // A restart after skipping the AOT build runs JIT once; the saved setting (and the menu) stay AOT.
             const bool jit_once = Window::TakeJitOnce();
-            const bool aot = !jit_once &&
+            // The offline shader scanner requires memory-mapped loose WADs.
+            // Use the normal streaming JIT for archives without rewriting user settings.
+            const bool aot = !Zar::Active() && !jit_once &&
                 (TakeScheduledAotBuild() || config.shader_mechanism == ShaderMechanism::Aot);
             if (config.shader_mechanism == ShaderMechanism::Jit) ResetAotCooldown();
             // GOW3_NO_SHADER_CACHE (debug.ps1 -GpuAv): no shader, binary, pipeline or recipe is read or stored, so every shader is
@@ -357,6 +371,8 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
 #ifdef _WIN32
         Core::WindowsGuestRedZoneProtection::SetActiveMode(WindowsGuestRedZoneProtectionMode::StaticPatching);
 #endif
+        // LoadAndStartModule resolves /app0 to the host path before looking up a PRX.
+        // Keep that identity even when OpenZarFile supplies the bytes.
         if (linker->LoadModule(game / "eboot.bin") != 0) throw std::runtime_error(UI::Tr("Cannot load eboot.bin"));
         if (flags == 0) {
             InstallHooks(*linker->GetModule(0), config);

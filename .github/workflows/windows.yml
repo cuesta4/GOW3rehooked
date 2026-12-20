@@ -215,6 +215,7 @@ jobs:
             @('Zycore (in Zydis)', 'src/externals/zydis/dependencies/zycore/LICENSE'),
             @('Xbyak', 'src/externals/xbyak/COPYRIGHT'),
             @('xxHash', 'src/externals/xxhash/LICENSE'),
+            @('ZArchive', 'src/externals/zarchive/LICENSE'),
             @('Zstandard', 'src/externals/zstd/LICENSE'),
             @('fmt', 'src/externals/fmt/LICENSE'),
             @('magic_enum', 'src/externals/magic_enum/LICENSE'),
@@ -298,7 +299,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld g++-14 cmake ninja-build pkg-config nasm \
+          sudo apt-get install -y clang-18 lld g++-14 cmake ninja-build pkg-config nasm libavutil-dev libzstd-dev \
             glslc libshaderc-dev glslang-dev glslang-tools spirv-tools libvulkan-dev libunwind-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
@@ -309,6 +310,19 @@ jobs:
             https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.328.tar.gz |
             tar -xz --strip-components=1 -C "$headers"
           printf 'VULKAN_SDK=%s\n' "$headers" >> "$GITHUB_ENV"
+      - name: Test ZAR reads and packing
+        run: |
+          vendor=src/externals/zarchive
+          gcc -c "$vendor/src/sha_256.c" -o "$RUNNER_TEMP/zar-sha.o"
+          sources=(src/main/zar.cpp "$vendor"/src/zarchive{reader,writer}.cpp "$RUNNER_TEMP/zar-sha.o")
+          flags=(-std=c++23 -O1 -iquote src -I"$vendor/include" -Isrc/externals/fmt/include)
+          g++-14 "${flags[@]}" tools/test_zar.cpp src/orbis/core/file_sys/backends/zar_fs.cpp \
+            "${sources[@]}" -lzstd -pthread -o "$RUNNER_TEMP/test-zar"
+          "$RUNNER_TEMP/test-zar"
+          g++-14 "${flags[@]}" tools/test_zar_tools.cpp src/main/zar_tools.cpp \
+            "${sources[@]}" -lzstd -lavutil -o "$RUNNER_TEMP/test-zar-tools"
+          "$RUNNER_TEMP/test-zar-tools"
+
       - name: Build Linux Release
         run: |
           args=(--release)

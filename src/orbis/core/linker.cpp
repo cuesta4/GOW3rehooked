@@ -13,6 +13,7 @@
 #include "orbis/core/aerolib/stubs.h"
 #include "orbis/core/emulator_settings.h"
 #include "orbis/core/file_sys/backends/host_fs.h"
+#include "orbis/core/file_sys/backends/zar_fs.h"
 #include "orbis/core/file_sys/fs.h"
 #include "orbis/internals/kernel/kernel.h"
 #include "orbis/internals/kernel/memory.h"
@@ -218,6 +219,7 @@ s32 Linker::LoadModule(const std::filesystem::path& elf_name, bool is_dynamic) {
     if (!as_guest.empty() && as_guest.front() == '/') {
         handle = mnt->Open(as_guest, /*writable=*/false);
     }
+    if (!handle) handle = FileSys::OpenZarFile(elf_name);
     if (!handle) {
         if (!std::filesystem::exists(elf_name)) {
             LOG_ERROR(Core_Linker, "Provided file {} does not exist", elf_name.string());

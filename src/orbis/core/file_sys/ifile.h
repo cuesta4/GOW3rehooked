@@ -224,9 +224,7 @@ public:
                                                           std::string_view rel_path);
 
 // Returns a real path on the host filesystem for rel_path inside game_root.
-// For directory-backed games this is just game_root / rel_path; for archives
-// the entry is extracted into the cache directory first so that code which
-// requires a real file (QImage, QMediaPlayer, PSF::Open, ...) keeps working.
+// Archive entries have no host path. Use IFile or Gow3::Zar::Open for streaming.
 [[nodiscard]] std::optional<std::filesystem::path> ResolveGameFilePath(
     const std::filesystem::path& game_root, std::string_view rel_path);
 

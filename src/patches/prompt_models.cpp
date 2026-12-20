@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "patches/prompt_models.h"
+#include "main/zar.h"
 #include "input/input_handler.h"
 #include "main/config.h"
 #include "main/host.h"
@@ -574,9 +575,8 @@ std::filesystem::path FindWad(const std::filesystem::path& game, std::string_vie
         wad_path = game / PortDir::Root / "textures" / WadName;
         const auto ui_wad = game / relative_path;
         lang_wad_path = ui_wad.parent_path() / "R_LANG_EN.WAD";
-        std::error_code error;
-        const auto ui_size = std::filesystem::file_size(ui_wad, error);
-        if (!error && ui_size > 0 && ui_size < kUiWadLimit && !Load(wad_path, ui_size)) {
+        const auto ui_size = Zar::Size(ui_wad);
+        if (ui_size > 0 && ui_size < kUiWadLimit && !Load(wad_path, ui_size)) {
             const bool built = BuildWad(ui_wad, wad_path);
             if (!Load(wad_path, ui_size) && built) Log("Prompt models: could not load the generated R_UI.PROMPTS.WAD");
         }

@@ -235,6 +235,14 @@ In Auto, DualShock controllers keep the original illustration. Either Xbox image
 | Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
 | Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
 
+### ZAR game archives
+
+Choose **Options → Tools → Compress to ZAR** from the title screen of an unpacked game. Pick a new file on a volume with room for the original data plus 1% and 1 MiB. The operation verifies the output and keeps the source installation. Saves, settings, executables and port caches are separate. Keep a backup before reclaiming the space occupied by the source.
+
+Start the game with `gow3.exe --game-dir "D:\Games\game.zar"` on Windows or `gow3 --game-dir /games/game.zar` on Linux. A game directory containing `game.zar` is also recognized when it has no loose `eboot.bin`. An explicit archive path takes priority over a loose game. The parent directory of the archive is the home of `_rehooked_/` and local settings. Use a dedicated directory per game. When moving an archive to a new directory, bring the port files and saves separately.
+
+The runtime reads compressed blocks on demand. It uses JIT shaders for this session because the offline AOT scanner requires memory-mapped loose game files. Generated controller prompt resources and normal caches can still occupy disk space. Use a trusted, verified local archive.
+
 ### Trophies
 
 The game's 35 trophies unlock as you play, each with a notification. From the title menu, open **Treasures → Trophies** to see which ones you have.

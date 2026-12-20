@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/zar.h"
 #include "main/host.h"
 #include "gpu/shaders/shader_cache.h"
 #include <algorithm>
@@ -93,7 +94,7 @@ std::filesystem::path port_dir;
 
 std::filesystem::path PreparePortDirectory(const std::filesystem::path& game) {
     const auto root = std::filesystem::absolute(game).lexically_normal();
-    if (!std::filesystem::is_regular_file(root / "eboot.bin"))
+    if (!Zar::Exists(root / "eboot.bin"))
         throw std::runtime_error("Cannot find eboot.bin in " + root.string());
     const auto port = root / PortDir::Root;
     std::filesystem::create_directories(port / PortDir::Settings);
@@ -236,7 +237,9 @@ bool TakeScheduledAotBuild() {
 }
 
 std::vector<unsigned char> ReadFile(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    auto stream = Zar::Open(path);
+    auto& file = *stream;
+    file.seekg(0, std::ios::end);
     if (!file) throw std::runtime_error("Cannot open " + path.string());
     const auto size = file.tellg();
     if (size < 0 || size > 1024LL * 1024 * 1024)

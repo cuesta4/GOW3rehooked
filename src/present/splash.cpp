@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/zar.h"
 #include "present/splash.h"
 #include <imgui.h>
 #include <fmt/format.h>
@@ -302,7 +303,7 @@ void Show(bool logos, bool wanted) {
     ImGui::RefCountedTexture texture;
     for (const char* name : {"pic1.png", "pic0.png"}) {
         const auto image = Common::ElfInfo::Instance().GetGameFolder() / "sce_sys" / name;
-        if (std::filesystem::exists(image) && (texture = ImGui::RefCountedTexture::DecodePngFile(image))) break;
+        if (Zar::Exists(image) && (texture = ImGui::RefCountedTexture::DecodePngFile(image))) break;
         Log(std::string("Cannot load ") + name);
     }
     // No image: a black screen only while the shader compilation overlay has something to show.

@@ -5,6 +5,7 @@
 #include "orbis/common/assert.h"
 #include "orbis/logging/log.h"
 #include "orbis/core/file_sys/backends/host_fs.h"
+#include "orbis/core/file_sys/backends/zar_fs.h"
 #include "orbis/core/loader/elf.h"
 
 namespace Core::Loader {
@@ -157,6 +158,10 @@ static std::string_view GetMachine(e_machine_es machine) {
 Elf::~Elf() = default;
 
 void Elf::Open(const std::filesystem::path& file_name) {
+    if (auto archived = FileSys::OpenZarFile(file_name)) {
+        Open(std::move(archived));
+        return;
+    }
     auto handle = std::make_unique<Core::FileSys::HostFile>(
         file_name, Common::FS::FileAccessMode::Read, /*read_only=*/true);
     if (!handle->IsOpen()) {
