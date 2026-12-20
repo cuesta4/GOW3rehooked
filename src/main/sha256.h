@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 extern "C" {
 #include <libavutil/mem.h>
@@ -28,6 +29,16 @@ public:
         std::array<std::uint8_t, 32> bytes{};
         av_sha_final(context.get(), bytes.data());
         return bytes;
+    }
+
+    std::string FinalHex() {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string hex;
+        for (const auto byte : Final()) {
+            hex += digits[byte >> 4];
+            hex += digits[byte & 15];
+        }
+        return hex;
     }
 
 private:

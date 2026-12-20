@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "main/cleanup_detail.h"
+#include "main/sha256.h"
+#include "main/host.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <format>
+#include <fstream>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace Gow3::Cleanup::Detail {
+namespace {
+namespace fs = std::filesystem;
+
+// CUSA01623. Do not infer eligibility from a filename prefix or the user's current language.
+// Include only the 18 behind-the-scenes streams referenced by the original executable.
+constexpr Video videos[]{
+    {"BONUSANIMATION.BSF", 305558258ULL, "adf60e4656519e27e1b920471bfd5b7299623f16c5e984d1205948b17c67454a"},
+    {"BONUSAUDIO.BSF", 811765964ULL, "7a71715e585fe631979673ca257b56e8e638196a25f285b283694f1a071ea5a0"},
+    {"BONUSCAMERA.BSF", 580701215ULL, "f19d1483be82b58c377a15602b340ab00ed73faa7dbe6c6ea6e38bcbba9b7a0d"},
+    {"BONUSCHARART.BSF", 725804932ULL, "6fd6450517c942639da308ea2d202357a3c9761618bfad4491594c7a0c21fdc2"},
+    {"BONUSCODE.BSF", 360599325ULL, "daca1fead5975c5901c211057837c3036d23953ec117ccc46395ea9577988392"},
+    {"BONUSCOMBAT.BSF", 424870047ULL, "ab29e76bbb38abf06ee13aff83ec85d47a328bb6e630a467bcd896d28f0d0fb5"},
+    {"BONUSCONCEPT.BSF", 576283704ULL, "28e8b7539a8d3b50c327abc5735d747f055194fe3cc47891bbf8c3b25a08aa86"},
+    {"BONUSENVIRONMENT.BSF", 982329076ULL, "0e88c33044f4f8a4f2b5aed9432c6bf2eadae17fea76f5c5da61139534565953"},
+    {"BONUSFX.BSF", 313974722ULL, "f535f3fcf3cd360cefcb571c38d2f16b9db860b6f9a47471abc4187220fa1220"},
+    {"BONUSGOW3DOC.BSF", 4185015442ULL, "63df990b73ff2590efb53b57355d71cebf9c33d1aa7ffa370702a059f9332d31"},
+    {"BONUSLEVELDESIGN.BSF", 680850672ULL, "bbdc9534cdbb241ea364fade87123b0e5afbe4675943ccb409ce2fb5978ddd51"},
+    {"BONUSMOCAP.BSF", 689185075ULL, "8e66600f223a00aa4ee80185f0ba3a7b335284864f8f5c0b13e1f9ccb358c780"},
+    {"BONUSMUSIC.BSF", 752920374ULL, "ed8b108929bf1973c98f32d45d29a833e88b503075276c0c31ca9089f684ab2e"},
+    {"BONUSPOSEIDON.BSF", 1973905461ULL, "96a4180e19dbb879fd987236812f11515c340d3a09b05af24dd1e13cf88ded99"},
+    {"BONUSQA.BSF", 418172386ULL, "9455854792e47bfbb592458d16f7c15d0116726a4c08a40885371062a97b7025"},
+    {"BONUSTECHART.BSF", 662463233ULL, "8c100ea661c9fc06726828e333f9fbd109580e8ca980875e781f087cb6ab558d"},
+    {"BONUSUI.BSF", 381014443ULL, "a1a2f617c6602abb839ac6bb5e4e477f60062b430255b43b1ce03e2e7073ab1a"},
+    {"BONUSVO.BSF", 1101741268ULL, "66c344b854ef481c52d67a93924f4b63ba503faaf5cf764a917131adbb8a6819"},
+};
+
+// Black H.264 Annex B, 1080p, eight frames. See the generation command in the include.
+constexpr unsigned char placeholder[]{
+#include "main/black_video.inc"
+};
+
+bool Local(const fs::path& path, fs::file_type type, std::uintmax_t links = 1) {
+    std::error_code ec;
+    if (fs::symlink_status(path, ec).type() != type || ec) return false;
+#ifdef _WIN32
+    if (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+#endif
+    return type != fs::file_type::regular || (fs::hard_link_count(path, ec) == links && !ec);
+}
+
+bool ValidDirectory(const fs::path& game) {
+    return game.is_absolute() && Local(game, fs::file_type::directory) &&
+           Local(game / "EXEC", fs::file_type::directory) &&
+           Local(game / "EXEC/CINEMATICS", fs::file_type::directory);
+}
+
+bool IsPlaceholder(const fs::path& file) {
+    std::error_code ec;
+    if (!Local(file, fs::file_type::regular) || fs::file_size(file, ec) != sizeof(placeholder)) return false;
+    std::array<unsigned char, sizeof(placeholder)> data{};
+    std::ifstream in(file, std::ios::binary);
+    return in.read(reinterpret_cast<char*>(data.data()), data.size()) && std::ranges::equal(data, placeholder);
+}
+
+struct Candidate {
+    const Video* video;
+    fs::file_time_type timestamp;
+    fs::path source;
+    bool retained;
+    fs::path linked_backup;
+};
+
+bool Unchanged(const fs::path& file, const Candidate& item, std::uintmax_t links = 1) {
+    std::error_code ec;
+    return Local(file, fs::file_type::regular, links) && fs::file_size(file, ec) == item.video->bytes &&
+           fs::last_write_time(file, ec) == item.timestamp && !ec;
+}
+
+bool SourceUnchanged(const Candidate& item) {
+    if (item.linked_backup.empty()) return Unchanged(item.source, item);
+    std::error_code ec;
+    return Unchanged(item.source, item, 2) && Local(item.linked_backup, fs::file_type::regular, 2) &&
+           fs::equivalent(item.source, item.linked_backup, ec) && !ec;
+}
+
+bool PrepareOriginal(const Candidate& item) {
+    if (!SourceUnchanged(item)) return false;
+    if (item.linked_backup.empty()) return true;
+    // An interrupted hard-link backup still names the original at both paths.
+    std::error_code ec;
+    return fs::remove(item.linked_backup, ec) && !ec && Unchanged(item.source, item);
+}
+
+// A committed replacement leaves its original beside it until the batch
+// finishes. Recognize only the exact names generated by Replacement::Stage.
+// The name is a recovery hint, never authorization to remove a file.
+bool BackupName(std::string_view tail) {
+    constexpr std::string_view prefix = ".rehooked.", suffix = ".tmp.original";
+    if (tail.size() < prefix.size() + 3 + suffix.size() ||
+        !tail.starts_with(prefix) || !tail.ends_with(suffix)) return false;
+    tail.remove_prefix(prefix.size());
+    tail.remove_suffix(suffix.size());
+    const auto dash = tail.find('-');
+    const auto number = [](std::string_view text) {
+        return !text.empty() && text.size() <= 20 && text.find_first_not_of("0123456789") == text.npos;
+    };
+    return dash != tail.npos && number(tail.substr(0, dash)) && number(tail.substr(dash+1));
+}
+
+Preview Collect(const fs::path& game, std::vector<Candidate>& pending, std::span<const Video> catalog) {
+    if (!menu_ready || !ValidDirectory(game) || catalog.size() > std::size(videos)) return {.error = true};
+    const auto dir = game / "EXEC/CINEMATICS";
+    std::array<fs::path, std::size(videos)> retained;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto filename = it->path().filename().u8string();
+        const std::string_view name(reinterpret_cast<const char*>(filename.data()), filename.size());
+        if (!name.ends_with(".tmp.original")) continue;
+        for (size_t i = 0; i < catalog.size(); ++i) {
+            const std::string_view base = catalog[i].name;
+            if (!name.starts_with(base) || !BackupName(name.substr(base.size()))) continue;
+            if (!retained[i].empty()) return {.error = true};
+            retained[i] = it->path();
+        }
+    }
+    if (ec) return {.error = true};
+    Preview result{};
+    for (size_t i = 0; i < catalog.size(); ++i) {
+        const auto& video = catalog[i];
+        const auto file = dir / video.name;
+        const bool replaced = IsPlaceholder(file);
+        if (replaced && retained[i].empty()) continue;
+        const auto& source = replaced ? retained[i] : file;
+        const Candidate item{&video, fs::last_write_time(source, ec), source, replaced,
+                             replaced ? fs::path{} : retained[i]};
+        if (ec || !SourceUnchanged(item)) return {.error = true};
+        pending.push_back(item);
+        result.bytes += replaced ? video.bytes : video.bytes - sizeof(placeholder);
+        ++result.count;
+        if (replaced) ++result.retained;
+    }
+    return result;
+}
+
+bool Verify(const fs::path& file, const Video& video, std::stop_token stop) {
+    Sha256Digest sha;
+    if (!sha) return false;
+    std::ifstream in(file, std::ios::binary);
+    std::vector<std::uint8_t> buffer(1024 * 1024);
+    for (auto left = video.bytes; left;) {
+        const auto n = std::min<std::uintmax_t>(left, buffer.size());
+        if (stop.stop_requested() || !in.read(reinterpret_cast<char*>(buffer.data()), n)) return false;
+        sha.Add(buffer.data(), n);
+        left -= n;
+    }
+    return sha.FinalHex() == video.sha256;
+}
+
+// Stage the entire batch before touching any original. During commit, keep
+// the original on the same volume until every replacement has succeeded.
+struct Replacement {
+    fs::path file, temp, backup;
+    bool staged{};
+
+    ~Replacement() {
+        std::error_code ec;
+        if (staged) fs::remove(temp, ec);
+    }
+
+    bool Stage(const fs::path& dir, const Candidate& item) {
+        file = dir / item.video->name;
+        temp = file;
+        temp += std::format(".rehooked.{}-{}.tmp", ThreadId(), std::chrono::steady_clock::now().time_since_epoch().count());
+        backup = temp;
+        backup += ".original";
+        if (fs::exists(backup)) return false;
+#ifdef _WIN32
+        auto* out = _wfopen(temp.c_str(), L"wbx");
+#else
+        auto* out = std::fopen(temp.c_str(), "wbx");
+#endif
+        if (!out) return false;
+        staged = true;
+        const auto written = std::fwrite(placeholder, 1, sizeof(placeholder), out);
+        return std::fclose(out) == 0 && written == sizeof(placeholder) && IsPlaceholder(temp);
+    }
+
+    bool Commit() {
+#ifdef _WIN32
+        if (!ReplaceFileW(file.c_str(), temp.c_str(), backup.c_str(), 0, nullptr, nullptr)) {
+            // Windows may have moved the original before reporting failure.
+            if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES)
+                MoveFileW(backup.c_str(), file.c_str());
+            return false;
+        }
+#else
+        std::error_code ec;
+        fs::create_hard_link(file, backup, ec);
+        if (ec) return false;
+        if (!Gow3::ReplaceFile(temp, file)) {
+            fs::remove(backup, ec);
+            return false;
+        }
+#endif
+        staged = false;
+        return true;
+    }
+};
+} // namespace
+
+bool IsTemporaryVideo(std::string_view name) {
+    // Stage creates a unique sibling ending in .tmp, then appends .original for the backup.
+    const auto video = std::ranges::find_if(videos, [&](const Video& item) {
+        return name.starts_with(item.name);
+    });
+    if (video == std::end(videos)) return false;
+    const auto tail = name.substr(std::string_view(video->name).size());
+    if (tail.ends_with(".tmp")) return BackupName(std::string(tail) + ".original");
+    return BackupName(tail);
+}
+
+std::span<const Video> Videos() { return videos; }
+std::span<const unsigned char> BlackVideo() { return placeholder; }
+
+void DetectLoose(const fs::path& game) {
+    if (!ValidDirectory(game)) return;
+    for (const auto& video : videos) {
+        if (IsPlaceholder(game / "EXEC/CINEMATICS" / video.name)) {
+            videos_disabled = true;
+            return;
+        }
+    }
+    videos_disabled = false;
+}
+
+Preview ScanLoose(const fs::path& game) {
+    std::vector<Candidate> pending;
+    return Collect(game, pending, videos);
+}
+
+namespace {
+Preview RemoveBatch(const fs::path& game, Preview expected, std::stop_token stop,
+                    std::atomic_uint& verified, std::span<const Video> catalog) {
+    std::vector<Candidate> pending;
+    const auto current = Collect(game, pending, catalog);
+    if (expected.error || current.error || current.retained != expected.retained ||
+        current.bytes != expected.bytes || current.count != expected.count)
+        return {.error = true};
+    // Validate the entire batch before the first replacement, including after an interrupted run.
+    for (const auto& item : pending) {
+        if (!Verify(item.source, *item.video, stop) || !SourceUnchanged(item))
+            return {.error = true};
+        ++verified;
+    }
+    std::array<Replacement, std::size(videos)> batch{};
+    for (size_t i = 0; i < pending.size(); ++i) {
+        if (pending[i].retained) continue;
+        if (stop.stop_requested() || !batch[i].Stage(game / "EXEC/CINEMATICS", pending[i]))
+            return {.error = true};
+    }
+    // Do not interrupt the short commit after the final cancellation point.
+    if (stop.stop_requested() || !ValidDirectory(game)) return {.error = true};
+    for (size_t i = 0; i < pending.size(); ++i) {
+        if (pending[i].retained) continue;
+        if (PrepareOriginal(pending[i]) && batch[i].Commit()) continue;
+        while (i) {
+            if (pending[--i].retained) continue;
+            auto& previous = batch[i];
+            if (!IsPlaceholder(previous.file) || !Gow3::ReplaceFile(previous.backup, previous.file))
+                TryLog("Bonus video rollback incomplete. Original retained beside the video.");
+        }
+        DetectLoose(game);
+        return {.error = true};
+    }
+    Preview removed{};
+    for (size_t i = 0; i < pending.size(); ++i) {
+        videos_disabled = true;
+        std::error_code ec;
+        const auto& item = pending[i];
+        const auto& backup = item.retained ? item.source : batch[i].backup;
+        if (!IsPlaceholder(game / "EXEC/CINEMATICS" / item.video->name) ||
+            !Unchanged(backup, item) || !fs::remove(backup, ec)) {
+            removed.error = true;
+            TryLog("Bonus video backup retained. Check the cinematics folder.");
+            continue;
+        }
+        ++removed.count;
+        removed.bytes += item.retained ? item.video->bytes : item.video->bytes - sizeof(placeholder);
+    }
+    return removed;
+}
+} // namespace
+
+Preview RemoveLoose(const fs::path& game, Preview expected, std::stop_token stop,
+                        std::atomic_uint& verified) {
+    return RemoveBatch(game, expected, stop, verified, videos);
+}
+} // namespace Gow3::Cleanup::Detail

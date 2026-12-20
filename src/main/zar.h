@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <vector>
@@ -12,9 +13,13 @@ class ZArchiveReader;
 namespace Gow3::Zar {
 bool HasExtension(const std::filesystem::path& path);
 
-// An open stream keeps its reader alive across a remount.
+// An open stream keeps its own generation alive across a verified archive replacement.
 bool Mount(const std::filesystem::path& archive);
 bool Unmount();
+// Verify the staged reader before replacing the mounted target and publishing that reader.
+// The verifier runs with mount changes locked.
+bool Replace(const std::filesystem::path& staged, const std::filesystem::path& target,
+             const std::function<bool(ZArchiveReader&)>& verify = {});
 bool Active();
 std::filesystem::path Archive();
 

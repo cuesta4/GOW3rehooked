@@ -310,7 +310,7 @@ jobs:
             https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.328.tar.gz |
             tar -xz --strip-components=1 -C "$headers"
           printf 'VULKAN_SDK=%s\n' "$headers" >> "$GITHUB_ENV"
-      - name: Test ZAR reads and packing
+      - name: Test ZAR reads, packing and bonus video cleanup
         run: |
           vendor=src/externals/zarchive
           gcc -c "$vendor/src/sha_256.c" -o "$RUNNER_TEMP/zar-sha.o"
@@ -319,7 +319,9 @@ jobs:
           g++-14 "${flags[@]}" tools/test_zar.cpp src/orbis/core/file_sys/backends/zar_fs.cpp \
             "${sources[@]}" -lzstd -pthread -o "$RUNNER_TEMP/test-zar"
           "$RUNNER_TEMP/test-zar"
-          g++-14 "${flags[@]}" tools/test_zar_tools.cpp src/main/zar_tools.cpp \
+          g++-14 "${flags[@]}" tools/test_cleanup.cpp -lavutil -pthread -o "$RUNNER_TEMP/test-cleanup"
+          "$RUNNER_TEMP/test-cleanup"
+          g++-14 "${flags[@]}" tools/test_zar_tools.cpp src/main/cleanup.cpp \
             "${sources[@]}" -lzstd -lavutil -o "$RUNNER_TEMP/test-zar-tools"
           "$RUNNER_TEMP/test-zar-tools"
 

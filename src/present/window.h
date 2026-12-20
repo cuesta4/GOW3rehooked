@@ -22,6 +22,7 @@ bool RequestSettingsRestart(const Config& config);
 bool RequestJitRestart();
 bool RequestSaveImport();
 bool RequestPack();
+bool RequestCleanup();
 bool RequestResetSettings();
 void NotifyMainMenuReady();
 void CloseOnDeviceLost(std::string_view reason);

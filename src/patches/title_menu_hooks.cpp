@@ -3,6 +3,7 @@
 #include "gpu/device.h"
 #include "gpu/vk_gpu.h"
 #include "input/controller.h"
+#include "main/cleanup.h"
 #include "main/host.h"
 #include "orbis/core/memory.h"
 #include "orbis/internals/audio/audioout.h"
@@ -34,7 +35,9 @@ namespace TitleMenu {
 constexpr u32 kQuitTarget = 0xffffff00, kBackTarget = 0xfffffe00, kPageNextTarget = 0xfffffd00, kOpenTabTarget = 0xfffffc00, kSettingTarget = 0xfffe0000,
               kMoveTarget = 0xfffd0000, kFirstItemTarget = 0xfffffb00, kBeforeNewGameTarget = 0xfffffa00, kContinueTarget = 0xfffff900,
               kRefreshContinueTarget = 0xfffff800, kVibrationTarget = 0xfffff700, kRestartClosedTarget = 0xfffff600,
-              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400, kBackgroundPadTarget = 0xfffff300;
+              kBackgroundMuteTarget = 0xfffff500, kOpenTrophiesTarget = 0xfffff400, kBackgroundPadTarget = 0xfffff300,
+              kAfterTrophiesTarget = 0xfffff200;
+constexpr u32 kVideosRow = 0x484, kCostumesCheck = 0x4b8, kVideoGallery = 0x73c;
 constexpr u32 kMainShellSize = 0xc1e0, kRows = 10, kRowSize = 192, kLabelSize = 96;
 constexpr u32 kResidentSize = 0x132fe, kBrightnessState = 0x193c;
 constexpr u32 kTurnOnState = 0xe4, kMainState = 0xf8, kNewGameState = 0x114, kLoadState = 0x148, kTreasuresState = 0x1c8;
@@ -75,6 +78,7 @@ InitFn original_init;
 GotoFn original_goto;
 std::vector<u8> patched;
 std::vector<u8> patched_options;
+u32 videos_enable_at{};
 u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}, trophies_label_at{};
 u32 vibration_label_at{}, vibration_frame_at{}, vibration_refresh_state{};
 // No/Yes rows: Silence on Background (Audio) and Controller in Background (Game Settings, after Vibration).
@@ -638,7 +642,7 @@ std::vector<u8> Build(const u8* blob) {
     }
 
     // Treasures uses the same ten-row group so its original four rows can move down together.
-    constexpr u32 treasures_menu = 0x468, videos = 0x484, challenges_check = 0x690;
+    constexpr u32 treasures_menu = 0x468, challenges_check = 0x690;
     constexpr u32 treasures_group = 0x8bb0, treasures_enter = 0x1a2f, treasures_show = 0x1bbc;
     constexpr u32 treasures_confirm = kTreasuresState + 4 + 0x2c, treasures_entry = treasures_menu + 4 + 0xc;
     if (Be32(blob + treasures_confirm) != 0x03000f8c || Be32(blob + treasures_entry) != (0x01000000 | treasures_enter) ||
@@ -673,6 +677,9 @@ std::vector<u8> Build(const u8* blob) {
     Code available;
     constexpr const char* labels[]{"[msg_A[8016]]", "[msg_A[8017]]", "[msg_A[8019]]", "[msg_A[8018]]"};
     for (u32 i = 0; i < std::size(labels); ++i) slot(available, string(labels[i]), i + 1);
+    // Mode 0 keeps the row at the locked frame of its Enable clip.
+    // Skip the group string and the integer opcode to reach the mode operand.
+    videos_enable_at = u32(out.size() + available.bytes.size()) + 4;
     clip(available, 8, enable[1], 1);
     available.Call(here() + u32(available.bytes.size()), treasures_enter).End();
     const u32 show_available = block(available);
@@ -692,7 +699,7 @@ std::vector<u8> Build(const u8* blob) {
     };
     std::vector<u32> entries{0x01000000 | trophy_enter, 0x02000000 | trophy_leave};
     handler(entries, move_from_trophies(challenges_check), up);
-    handler(entries, move_from_trophies(videos), down);
+    handler(entries, move_from_trophies(kAfterTrophiesTarget), down);
     handler(entries, go(0x1ab, kOpenTrophiesTarget), {0xe9});
     record(kTrophiesRow, treasures_menu, entries);
     out.resize((out.size() + 3) & ~3u);
@@ -973,6 +980,8 @@ void PS4_SYSV_ABI Init(u8* script) {
         if (patched.empty()) {
             patched = Build(original);
             if (!patched.empty()) {
+                Cleanup::DetectPlaceholders(PortDirectory().parent_path());
+                Cleanup::menu_ready = true;
                 WriteRows();
             }
             if (DebugEnabled()) Log(patched.empty() ? "Title menu: script not recognized" : "Title menu: Rehooked and Quit entries added");
@@ -999,6 +1008,12 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
     const auto* blob = *reinterpret_cast<const u8* const*>(script + 0x50);
     const bool title_script = blob && blob == patched.data();
     const bool options_script = blob && blob == patched_options.data();
+    if (title_script) {
+        const bool disabled = Cleanup::videos_disabled.load();
+        PutBe32(patched.data() + videos_enable_at, disabled ? 0 : 8);
+        if (state == kAfterTrophiesTarget) state = disabled ? kCostumesCheck : kVideosRow;
+        if (disabled && (state == kVideosRow || state == kVideoGallery)) state = kTrophiesRow;
+    }
     if (title_script && state == kOpenTrophiesTarget) {
         TrophiesUi::Open();
         return;

@@ -23,6 +23,7 @@
 #include "ui/translation.h"
 #include "input/input_handler.h"
 #include "main/zar.h"
+#include "main/cleanup.h"
 #include "main/host.h"
 #include "patches/extras.h"
 #include "present/window.h"
@@ -174,6 +175,7 @@ constexpr Help help[]{
     {"Tools", "Compile shaders", "Schedules an AOT shader preparation for the next launch."},
     {"Tools", "Import saves", "Imports saves from shadPS4 or SpartanPort."},
     {"Tools", "Compress to ZAR", "Create a playable archive. Original files are kept."},
+    {"Tools", "Free up space", "Remove bonus videos. Story scenes and saves are kept."},
     {"Tools", "Reset settings", "Restarts with the default Rehooked settings. Saves are kept."},
 };
 constexpr int help_count = int(std::size(help));
@@ -297,6 +299,7 @@ public:
         if (shown.exchange(true)) return;
         opening_tab = initial_tab;
         title_menu = from_title;
+        if (title_menu) cleanup = Cleanup::Scan(PortDirectory().parent_path());
         ImGui::Core::AcquireGamepadInputCapture(); // the game does not see the pad while this is up
         restart = true;
         AddLayer(this);
@@ -306,12 +309,13 @@ public:
 private:
     static constexpr int ToolsTab = int(Tab::Tools), ControlsTab = int(Tab::Controls), CheatsTab = int(Tab::Cheats),
                          HelpTab = int(Tab::Help), TabCount = int(Tab::Count);
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, Pack, ResetSettings };
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, Pack, Cleanup, ResetSettings };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
         {"Import saves", "Import saves from SpartanPort or shadPS4 to continue playing here.", "Choose source", Act::Import},
         {"Compress to ZAR", "Create a playable archive. Original files are kept.", "Continue", Act::Pack},
+        {"Free up space", "Remove bonus videos. Story scenes and saves are kept.", "Continue", Act::Cleanup},
         {"Reset settings", "Resets Rehooked settings. Saves are preserved.", "Reset to defaults", Act::ResetSettings},
     };
     struct Layout { float cqw, pad_x, right_edge, pad_y, grid_top, grid_h, left_w, right_x, right_w, footer_y; };
@@ -363,6 +367,7 @@ private:
     // Only the drawing thread from here on.
     bool closing{}, armed{}, first{}, pin{}, swallow{}, settings_dirty{}; // swallow: the input that ended a capture is still held
     bool compile_scheduled{};
+    Cleanup::Preview cleanup{};
     bool single_dodge{};
     Act tool_error{Act::None};
     int tab{ToolsTab}, focus[TabCount]{}, scroll_to{-1}, activated{-1}, capturing{-1};
@@ -736,6 +741,7 @@ void Screen::HelpRow(int index, ImFont* font) {
 
 bool Screen::ToolAvailable(Act action) const {
     if (action == Act::Pack) return title_menu && !Zar::Active();
+    if (action == Act::Cleanup) return title_menu && !cleanup.error && cleanup.count != 0;
     if (action == Act::Import) return title_menu;
     return action != Act::Compile || !compile_scheduled;
 }
@@ -776,8 +782,10 @@ Screen::Act Screen::DrawTools(const Layout& L, ImDrawList* list, ImFont* font) {
     list->AddText(font, size, {button.Min.x + padding, button.Min.y + (height - size) * 0.5f},
                   available ? Theme::GoldLight : Theme::TextMuted, label);
 
-    const char* note = (tool.action == Act::Import || tool.action == Act::Pack) && !title_menu ? "Available from the title menu." :
+    const char* note = (tool.action == Act::Import || tool.action == Act::Pack || tool.action == Act::Cleanup) && !title_menu ? "Available from the title menu." :
                        tool.action == Act::Pack && Zar::Active() ? "Already running from ZAR." :
+                       tool.action == Act::Cleanup && cleanup.error ? "Unsupported or modified video files." :
+                       tool.action == Act::Cleanup && !cleanup.count ? "Bonus videos removed" :
                        tool_error == tool.action ? "Could not complete the action. Try again." : nullptr;
     if (note) WrapText(list, text_font, body, {L.right_x, button.Max.y + gap}, L.right_w, Theme::TextMuted, Tr(note));
     return pressed && armed ? tool.action : Act::None;
@@ -1125,9 +1133,10 @@ void Screen::Draw() {
         compile_scheduled = ScheduleAotBuild();
         tool_error = compile_scheduled ? Act::None : act;
         break;
-    case Act::Import: case Act::Pack: case Act::ResetSettings:
+    case Act::Import: case Act::Pack: case Act::Cleanup: case Act::ResetSettings:
         if (act == Act::Import ? Window::RequestSaveImport() :
             act == Act::Pack ? Window::RequestPack() :
+            act == Act::Cleanup ? Window::RequestCleanup() :
             Window::RequestResetSettings()) {
             if (settings_dirty) Extras::Save();
             settings_dirty = false;

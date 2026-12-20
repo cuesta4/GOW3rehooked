@@ -94,8 +94,38 @@ int main(int argc, char** argv) {
     worker.join();
     auto old = Core::FileSys::OpenZarFile(root / "EXEC/TEST.WAD");
     auto oldStream = Zar::Open(root / "EXEC/TEST.WAD");
+    auto original = Zar::Reader(root);
+    const auto unchanged = [&] {
+        assert(Zar::Reader(root) == original && Zar::Size(root / "EXEC/TEST.WAD") == data.size());
+        std::unique_ptr<ZArchiveReader> onDisk(ZArchiveReader::OpenFromFile(archive));
+        assert(onDisk && onDisk->GetFileSize(onDisk->LookUp("EXEC/TEST.WAD")) == data.size());
+    };
+    std::ofstream(other, std::ios::binary) << "invalid archive";
+    assert(!Zar::Replace(other, archive) && fs::exists(other));
+    unchanged();
     WriteGame(other, "new");
-    assert(Zar::Mount(other) && Zar::Archive() == other);
+    bool checked = false;
+    assert(!Zar::Replace(other, archive, [&](ZArchiveReader& candidate) {
+        checked = true;
+        assert(candidate.GetFileSize(candidate.LookUp("EXEC/TEST.WAD")) == 3);
+        return false;
+    }));
+    assert(checked && fs::exists(other));
+    unchanged();
+    assert(!Zar::Replace(other, archive, [&](ZArchiveReader&) {
+        // Force the filesystem operation to fail after the staged reader opened.
+        const auto removed = fs::remove(other);
+        assert(removed);
+        return true;
+    }));
+    unchanged();
+    WriteGame(other, "new");
+    ZArchiveReader* verified = nullptr;
+    assert(Zar::Replace(other, archive, [&](ZArchiveReader& candidate) {
+        verified = &candidate;
+        return true;
+    }));
+    assert(!fs::exists(other) && Zar::Archive() == archive && Zar::Reader(root).get() == verified);
     auto replacement = Zar::Open(root / "EXEC/TEST.WAD");
     assert(replacement->get() == 'n' && Zar::Size(root / "EXEC/TEST.WAD") == 3);
     auto newGuest = backend->Open("EXEC/TEST.WAD", Common::FS::FileAccessMode::Read);
@@ -111,13 +141,13 @@ int main(int argc, char** argv) {
     assert(!Zar::Active() && !fs::exists(root / "EXEC"));
     replacement.reset();
     newGuest.reset();
+    original.reset();
     old.reset();
     oldStream.reset();
     dir.reset();
-    fs::remove(other);
     fs::remove(archive);
     fs::remove(root);
-    std::cout << "Passed synthetic ZAR stream, guest, mmap, concurrency and remount tests\n";
+    std::cout << "Passed synthetic ZAR stream, guest, mmap, concurrency and replacement tests\n";
     if (argc == 3) {
         const auto input = fs::absolute(argv[1]);
         const std::string relative = "EXEC/WAD/PS4_LE/CHALLENGE07.WAD";

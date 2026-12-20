@@ -33,6 +33,7 @@
 #include "input/input_mouse.h"
 #include "orbis/internals/save_data/save_backup.h"
 #include "main/host.h"
+#include "main/cleanup.h"
 #include "main/zar.h"
 #include "main/zar_tools.h"
 #include "present/presenter.h"
@@ -59,7 +60,7 @@ using UI::Tr;
 namespace {
 SDL_Window* window;
 Uint32 restart_event, main_menu_event, tools_event, device_lost_event;
-enum class ToolRequest : Sint32 { Import, Reset, Pack, Destination };
+enum class ToolRequest : Sint32 { Import, Reset, Pack, Cleanup, Destination };
 
 void SDLCALL ChosenArchive(void*, const char* const* paths, int) {
     SDL_Event event{};
@@ -439,6 +440,7 @@ bool RequestTool(ToolRequest request) {
 bool RequestSettingsRestart(const Config& config) { return RequestRestart(config, false); }
 bool RequestJitRestart() { return RequestRestart(Config{}, true); }
 bool RequestPack() { return RequestTool(ToolRequest::Pack); }
+bool RequestCleanup() { return RequestTool(ToolRequest::Cleanup); }
 bool RequestSaveImport() { return RequestTool(ToolRequest::Import); }
 bool RequestResetSettings() { return RequestTool(ToolRequest::Reset); }
 
@@ -502,14 +504,22 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     enum class Dialog { None, Reset, Destination, Confirm, Working, Summary };
     std::filesystem::path pack_output;
     Dialog dialog = Dialog::None;
-    Zar::PackResult packed;
+    Cleanup::Preview cleanup;
+    Zar::PackResult storage_result;
     std::atomic_uint verified{};
     std::atomic_bool finished{};
     std::jthread worker;
     unsigned shown_count{};
+    const auto storage_title = [&] { return Tr(pack_output.empty() ? "Free up space" : "Compress to ZAR"); };
+    const auto format_size = [](unsigned count, std::uintmax_t bytes) {
+        return std::format("{} · {:.2f} GB", count, bytes / 1'000'000'000.0);
+    };
     const auto progress_prompt = [&](unsigned count) {
-        Prompt::Show({.title = Tr("Compress to ZAR"), .question = Tr("Writing and verifying ZAR…"),
-                      .notes = {std::format("{}%", count)}, .status = true});
+        const bool archive = !pack_output.empty() || cleanup.archive;
+        Prompt::Show({.title = storage_title(),
+                      .question = Tr(archive ? "Writing and verifying ZAR…" : "Verifying bonus videos…"),
+                      .notes = {archive ? std::format("{}%", count) : std::format("{} / {}", count, cleanup.count)},
+                      .status = true});
     };
     bool step_key_down = false;
     int exit_code = 0;
@@ -537,11 +547,12 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             if (finished.load()) {
                 if (worker.joinable()) worker.join();
                 dialog = Dialog::Summary;
-                const char* result = packed.insufficient_space ? "Not enough free space." :
-                                     packed.error ? "Could not complete the action. Try again." : "Done";
-                Prompt::Show({.title = Tr("Compress to ZAR"), .question = Tr(result),
-                              .notes = {packed.error ? "" : Tr("Choose the ZAR at launch to play."),
-                                        packed.error ? "" : std::format("{} · {:.2f} GB", packed.count, packed.bytes / 1'000'000'000.0)}});
+                const char* result = storage_result.insufficient_space ? "Not enough free space." :
+                                     storage_result.error ? "Could not complete the action. Try again." : "Done";
+                Prompt::Show({.title = storage_title(), .question = Tr(result),
+                              .notes = {storage_result.error ? "" : Tr(pack_output.empty() ?
+                                            "Bonus videos removed" : "Choose the ZAR at launch to play."),
+                                        storage_result.error ? "" : format_size(storage_result.count, storage_result.bytes)}});
             } else if (shown_count != count) {
                 shown_count = count;
                 progress_prompt(count);
@@ -553,23 +564,28 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                     verified = 0;
                     finished = false;
                     shown_count = 0;
-                    packed = {};
+                    storage_result = {};
                     dialog = Dialog::Working;
                     progress_prompt(0);
                     try {
                         worker = std::jthread([&](std::stop_token stop) {
                             try {
-                                packed = Zar::Pack(game_directory, pack_output, stop, verified);
+                                if (pack_output.empty()) {
+                                    const auto result = Cleanup::RemoveConfirmed(game_directory, cleanup, stop, verified);
+                                    storage_result = {result.count, result.bytes, result.error, result.insufficient_space};
+                                } else {
+                                    storage_result = Zar::Pack(game_directory, pack_output, stop, verified);
+                                }
                             } catch (const std::exception& e) {
                                 TryLog(e.what());
-                                packed.error = true;
+                                storage_result.error = true;
                             } catch (...) {
-                                packed.error = true;
+                                storage_result.error = true;
                             }
                             finished = true;
                         });
                     } catch (...) {
-                        packed.error = true;
+                        storage_result.error = true;
                         finished = true;
                     }
                     continue;
@@ -578,6 +594,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                 Prompt::Hide();
                 ImGui::Core::ReleaseGamepadInputCapture();
                 dialog = Dialog::None;
+                cleanup = {};
                 pack_output.clear();
                 if (reset && !RequestSettingsRestart(Config{}))
                     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, Tr("Could not restart the game"), SDL_GetError(), window);
@@ -634,6 +651,21 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                     const auto suggested = (game_directory / "game.zar").u8string();
                     SDL_ShowSaveFileDialog(ChosenArchive, nullptr, window, &filter, 1,
                                            reinterpret_cast<const char*>(suggested.c_str()));
+                } else if (event.user.code == static_cast<Sint32>(ToolRequest::Cleanup)) {
+                    cleanup = Cleanup::Scan(game_directory);
+                    const bool confirm = !cleanup.error && cleanup.count;
+                    dialog = confirm ? Dialog::Confirm : Dialog::Summary;
+                    const char* question = cleanup.error ? "Unsupported or modified video files." :
+                                           !confirm ? "Bonus videos removed" :
+                                           cleanup.archive ? "Rewrite ZAR without the bonus videos?" :
+                                           cleanup.retained ? "Finish cleanup and delete verified temporary originals?" :
+                                           "Permanently remove the bonus videos?";
+                    ImGui::Core::AcquireGamepadInputCapture();
+                    Prompt::Show({.title = storage_title(), .question = Tr(question),
+                                  .notes = {confirm && cleanup.archive ? Tr("Needs space for a second archive.") :
+                                            confirm ? format_size(cleanup.count, cleanup.bytes) : "",
+                                            confirm ? Tr("Videos in Treasures will be disabled. Restore from your original copy.") : ""},
+                                  .choice = confirm, .navigate = true});
                 } else {
                     dialog = Dialog::Reset;
                     ImGui::Core::AcquireGamepadInputCapture();

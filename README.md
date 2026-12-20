@@ -233,6 +233,7 @@ In Auto, DualShock controllers keep the original illustration. Either Xbox image
 | --- | --- |
 | Compile shaders | Choose **Schedule compilation** to start an AOT shader preparation pass on the next launch, including when your saved shader mode is JIT. |
 | Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
+| Free up space | Reclaim storage by replacing verified bonus videos. Available from the title menu. |
 | Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
 
 ### ZAR game archives
@@ -242,6 +243,14 @@ Choose **Options → Tools → Compress to ZAR** from the title screen of an unp
 Start the game with `gow3.exe --game-dir "D:\Games\game.zar"` on Windows or `gow3 --game-dir /games/game.zar` on Linux. A game directory containing `game.zar` is also recognized when it has no loose `eboot.bin`. An explicit archive path takes priority over a loose game. The parent directory of the archive is the home of `_rehooked_/` and local settings. Use a dedicated directory per game. When moving an archive to a new directory, bring the port files and saves separately.
 
 The runtime reads compressed blocks on demand. It uses JIT shaders for this session because the offline AOT scanner requires memory-mapped loose game files. Generated controller prompt resources and normal caches can still occupy disk space. Use a trusted, verified local archive.
+
+### Bonus video cleanup
+
+Choose **Options → Tools → Free up space** from the title screen to permanently replace the 18 original CUSA01623 bonus streams with short black H.264 videos. Campaign playback and saves are preserved. **Treasures → Videos** becomes unavailable, including campaign replays in the gallery.
+
+For an unpacked installation, the tool reads roughly 16 GB of original video data in `EXEC/CINEMATICS`. It verifies the size and SHA-256 of each original before replacing any file. It stages the whole batch and attempts to restore prior replacements if a write fails. An interruption can leave temporary originals ending in `.tmp.original`. Reopen the tool to verify those originals and finish cleanup. To restore the gallery, copy the original bonus streams back and relaunch.
+
+For a mounted ZAR, the tool verifies the archive and bonus streams, then verifies a rewritten sibling archive before switching to it. This needs temporary disk space. Open readers can keep the previous archive's disk space occupied until they close. Keep a separate original archive to restore the gallery.
 
 ### Trophies
 
