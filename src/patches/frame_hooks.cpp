@@ -712,6 +712,9 @@ void AddFrameHooks(Detours& detours, const Config& config) {
 }
 
 void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, const Config& config) {
+    // SCR_RepeatPress (L2, R2 or both): consecutive frames can sample the same pressure mid-squeeze.
+    // Start the cooldown only on falling pressure (jbe -> jb), or the rest of the squeeze is lost.
+    patches.push_back({0x12b775, {0x0f, 0x86, 0xec, 0, 0, 0}, {0x0f, 0x82, 0xec, 0, 0, 0}});
     if (config.fps > 60) AddMotionSoundPatches(eboot, patches);
     AddSpinPatches(eboot, patches);
     // 011A1430 (`eop_thread`) flip label store + wakeup for GpuThread::WaitRegMem.
