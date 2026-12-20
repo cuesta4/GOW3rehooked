@@ -29,6 +29,7 @@
 #include "orbis/internals/kernel/posix_error.h"
 #include "orbis/internals/libs.h"
 #include "orbis/core/memory.h"
+#include "main/discord_rpc.h"
 #include "ui/game_language.h"
 #include "kernel.h"
 #include "patches/hooks.h"
@@ -254,6 +255,8 @@ s32 PS4_SYSV_ABI open(const char* raw_path, s32 flags, u16 mode) {
             return -1;
         }
 
+        if (read || std::string_view(path).starts_with("/savedata"))
+            Gow3::Discord::FileOpened(path);
         if (read) Gow3::UI::LanguageWadOpened(path);
 
         if (truncate) {

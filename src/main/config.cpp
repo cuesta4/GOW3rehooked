@@ -157,6 +157,14 @@ Config LoadConfig(const std::filesystem::path& path) {
             if ((valid = error == std::errc{} && end == value.data() + value.size() && parsed <= 100)) config.vibration = parsed;
         } else if (key == "mute_in_background") {
             valid = Boolean(value, config.mute_in_background);
+        } else if (key == "discord_rpc_enabled") {
+            valid = Boolean(value, config.discord_rpc_enabled);
+        } else if (key == "discord_area_image") {
+            valid = Boolean(value, config.discord_area_image);
+        } else if (key == "discord_play_time") {
+            valid = Boolean(value, config.discord_play_time);
+        } else if (key == "discord_difficulty") {
+            valid = Boolean(value, config.discord_difficulty);
         } else if (key == "controller_in_background") {
             valid = Boolean(value, config.controller_in_background);
         } else if (key == "cheat_infinite_health") {
@@ -246,6 +254,10 @@ auto ExtrasValues(const Config& config) {
         {"keep_mouse_cursor_hidden", flag(config.keep_mouse_cursor_hidden)},
         {"vibration", std::to_string(config.vibration)},
         {"mute_in_background", flag(config.mute_in_background)},
+        {"discord_rpc_enabled", flag(config.discord_rpc_enabled)},
+        {"discord_area_image", flag(config.discord_area_image)},
+        {"discord_play_time", flag(config.discord_play_time)},
+        {"discord_difficulty", flag(config.discord_difficulty)},
         {"controller_in_background", flag(config.controller_in_background)},
         {"dlss_preset", std::string(DlssPresets[size_t(config.dlss_preset)])},
         {"fsr_version", config.fsr_version},

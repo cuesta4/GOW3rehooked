@@ -5,6 +5,7 @@
 #include "main/host.h"
 #include "ui/translation.h"
 #include "main/config.h"
+#include "main/discord_rpc.h"
 #include "orbis/common/elf_info.h"
 #include "orbis/common/path_util.h"
 #include "orbis/common/ntapi.h"
@@ -417,6 +418,7 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
             Core::AeroLib::SetStubObserver(ObserveRuntimeImport);
         }
         static const std::vector<std::string> args{"/app0/eboot.bin"}; // the guest main thread keeps a reference
+        if (flags == 0) Discord::SetEnabled(EmulatorSettings.IsDiscordRPCEnabled());
         linker->Execute(args);
         if (flags & Gow3ValidateRuntime) {
 #ifdef _WIN32

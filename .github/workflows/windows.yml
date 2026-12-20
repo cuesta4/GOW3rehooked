@@ -16,6 +16,14 @@ on:
         type: boolean
         default: false
   push:
+    # Tags can restore default-branch caches, but not another tag's. Paths only filter branch pushes.
+    branches: [master]
+    paths:
+      - .github/workflows/windows.yml
+      - CMakeLists.txt
+      - build-fast.ps1
+      - tools/vcpkg/**
+      - src/externals/**
     tags: ['v*']
 
 permissions:
@@ -81,12 +89,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || inputs.all_variants) && '["standard","ivybridge"]' || inputs.ivy_bridge && '["ivybridge"]' || '["standard"]') }}
-        no_updater: ${{ fromJSON(vars.GOW3_ENABLE_NO_UPDATER == 'true' && (startsWith(github.ref, 'refs/tags/v') && '[false,true]' || inputs.no_updater && '[true]') || '[false]') }}
+        variant: ${{ fromJSON((github.event_name == 'push' || inputs.all_variants) && '["standard","ivybridge"]' || inputs.ivy_bridge && '["ivybridge"]' || '["standard"]') }}
+        no_updater: ${{ fromJSON(vars.GOW3_ENABLE_NO_UPDATER == 'true' && (github.event_name == 'push' && '[false,true]' || inputs.no_updater && '[true]') || '[false]') }}
     env:
       VARIANT: ${{ matrix.variant }}
       PACKAGE_SUFFIX: ${{ matrix.no_updater && '-NoUpdater' || '' }}
-      CACHE_SUFFIX: ${{ matrix.variant == 'ivybridge' && '-ivybridge' || '' }}${{ matrix.no_updater && '-no-updater' || '' }}
+      CACHE_PREFIX: windows2025-clang22-o3-sccache-${{ matrix.variant }}-${{ matrix.no_updater && 'manual' || 'auto' }}
       VCPKG_ROOT: ${{ github.workspace }}\build-fast\Windows\vcpkg
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-fast\Windows\.cache\vcpkg-binaries
       SCCACHE_DIR: ${{ github.workspace }}\build-fast\Windows\.cache\sccache
@@ -138,10 +146,10 @@ jobs:
         id: sccache-cache
         with:
           path: build-fast/Windows/.cache/sccache
-          key: windows2025-clang22-o3-sccache${{ env.CACHE_SUFFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-${{ github.sha }}
+          key: ${{ env.CACHE_PREFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-${{ github.sha }}
           restore-keys: |
-            windows2025-clang22-o3-sccache${{ env.CACHE_SUFFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-
-            windows2025-clang22-o3-sccache${{ env.CACHE_SUFFIX }}-
+            ${{ env.CACHE_PREFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-
+            ${{ env.CACHE_PREFIX }}-
       - name: Restore shaderc and Vulkan packages (build on cache miss)
         id: dependencies
         shell: pwsh
@@ -188,6 +196,7 @@ jobs:
           }
           sccache --show-stats
       - name: Package Windows executables with the upscaler DLLs, the licenses, the third-party notices and the shader recipes
+        if: github.event_name != 'push' || github.ref_type == 'tag'
         id: package
         shell: pwsh
         env:
@@ -261,6 +270,7 @@ jobs:
           ./tools/release/check-windows-zip.ps1 -Zip $zip
           "zip=$zip" >> $env:GITHUB_OUTPUT
       - name: Upload Windows ZIP
+        if: steps.package.outputs.zip != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.package.outputs.zip }}
@@ -276,7 +286,7 @@ jobs:
 
   linux:
     name: Linux x86_64 (${{ matrix.variant }})
-    if: startsWith(github.ref, 'refs/tags/v') || !inputs.no_updater || vars.GOW3_ENABLE_NO_UPDATER == 'true'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (!inputs.no_updater || vars.GOW3_ENABLE_NO_UPDATER == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -330,6 +340,12 @@ jobs:
           args=(--release)
           if [[ "$VARIANT" == ivybridge ]]; then args+=(--ivy-bridge); fi
           bash ./build-fast.sh "${args[@]}"
+      - name: Test Discord Rich Presence
+        run: |
+          g++-14 -std=c++23 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -iquote src -Isrc/externals/fmt/include tools/test_discord.cpp src/ui/game_language.cpp \
+            src/ui/translation.cpp -pthread -o "$RUNNER_TEMP/test-discord"
+          "$RUNNER_TEMP/test-discord"
       - name: Install AppImage tools
         run: |
           tools="$RUNNER_TEMP/appimage-tools"

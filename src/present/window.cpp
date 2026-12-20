@@ -32,6 +32,7 @@
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
 #include "orbis/internals/save_data/save_backup.h"
+#include "main/discord_rpc.h"
 #include "main/host.h"
 #include "main/cleanup.h"
 #include "main/zar.h"
@@ -758,6 +759,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         worker.join();
     }
     LiveInput::SetWindow(0);
+    Discord::Shutdown();
     // Guest threads cannot be unwound; the process ends with the window.
     SaveImportUi::WaitForCopy();
     Libraries::SaveData::Backup::StopThread();

@@ -285,6 +285,21 @@ The opening logos can be skipped, and so can any video or cutscene, by pressing 
 
 Defaults are in bold.
 
+### Discord
+
+Open **Rehooked → Discord** to change what the Discord desktop app shows while you play. Changes apply immediately. Existing preferences are preserved. Discord's activity privacy settings control who sees your activity.
+
+| Setting | Values | Description |
+| --- | --- | --- |
+| Discord RPC | **On**, Off | Show God of War III Remastered and the current area in the game's text language. |
+| Area Image | On, **Off** | Show the area as the large image and the game icon as the small image. Without an area, or with this option off, show only the game icon. |
+| Total Play Time | **On**, Off | Use the active save time as the starting value of the Discord timer. Off shows the current session. |
+| Difficulty | On, **Off** | Show the localized difficulty when available from the active save. |
+
+Area detection uses scene and music loads and can change early or late during transitions. Missing translations fall back to English. The Discord timer runs continuously. In the main menu or without a valid save time it shows the current session.
+
+Discord uses registered application assets `icon0` and `savept01` through `savept30`. Each scene selects a representative save point. A matching save image can refine the choice in areas with multiple points. The game never uploads local icons, screenshots or save files. No bot, token or account linking is required.
+
 ### Display
 
 | Option | Choices | What it does |

@@ -8,6 +8,8 @@
 
 #include <magic_enum/magic_enum.hpp>
 
+#include "main/discord_rpc.h"
+#include "orbis/internals/save_data/dialog/savedatadialog_text.h"
 #include "orbis/common/assert.h"
 #include "orbis/common/cstring.h"
 #include "orbis/common/elf_info.h"
@@ -467,6 +469,7 @@ static Error saveDataMount(const OrbisSaveDataMount2* mount_info,
         return Error::INTERNAL;
     }
 
+    Gow3::Discord::TakeSaveAccess(save_instance.GetMountPoint());
     mount_result->mount_point.data.FromString(save_instance.GetMountPoint());
 
     if (g_fw_ver >= ElfInfo::FW_450) {
@@ -497,6 +500,14 @@ static Error Umount(const OrbisSaveDataMountPoint* mountPoint, bool call_backup 
         if (instance.has_value()) {
             const auto& slot_name = instance->GetMountPoint();
             if (slot_name == mount_point_str) {
+                // Use the mounted slot, never the highlighted entry in the save browser.
+                const std::string_view name = instance->GetDirName();
+                if (const auto session = Gow3::Discord::TakeSaveAccess(slot_name); session &&
+                    (name == "AUTOSAVE" || name.starts_with("SD-"))) {
+                    const auto details = instance->GetParamSFO().GetString(SaveParams::DETAIL);
+                    const auto metadata = Dialog::ParseSaveMetadata(details ? std::string_view(*details) : std::string_view{});
+                    Gow3::Discord::SetSaveMetadata(session, metadata.play_time, metadata.difficulty);
+                }
                 // TODO: check if is busy
                 instance->Umount();
                 if (call_backup) {
