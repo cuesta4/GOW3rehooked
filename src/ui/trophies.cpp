@@ -114,7 +114,7 @@ std::vector<u8> ReadIcon(Grade grade) {
     return row != catalog.end() ? ReadIcon(int(row - catalog.begin())) : std::vector<u8>{};
 }
 
-ImGui::RefCountedTexture DecodeIcon(int id) {
-    return ImGui::RefCountedTexture::DecodePngTexture(ReadIcon(id));
+ImGui::RefCountedTexture DecodeIcon(int id, int max_side) {
+    return ImGui::RefCountedTexture::DecodePngTexture(ReadIcon(id), max_side);
 }
 }

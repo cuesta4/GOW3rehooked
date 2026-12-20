@@ -1223,6 +1223,11 @@ void UpdateDisplay() {
     if (auto* t = timing.load(std::memory_order_acquire)) t->UpdateDisplay(window);
 }
 
+std::pair<u32, u32> WindowSize() {
+    const auto [width, height] = window_size.load(std::memory_order_relaxed);
+    return {width, height};
+}
+
 void SetWindowSize(int width, int height) {
     window_size.store({u32(width), u32(height)}, std::memory_order_relaxed);
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <functional>
+#include <utility>
 #include "orbis/common/types.h"
 #include "main/config.h"
 struct SDL_Window;
@@ -20,6 +21,7 @@ void BeginRender(u64 frame_id);
 void EndRender(u64 frame_id);
 u64 FrameForFlip();
 void UpdateDisplay();
+std::pair<u32, u32> WindowSize();
 void SetWindowSize(int width, int height);
 void Redraw();
 s64 TakeVblankCorrection();

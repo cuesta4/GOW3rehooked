@@ -7,17 +7,27 @@
 #include <cmath>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <utility>
 #include "debug/debug.h"
 #include "present/presenter.h"
 #include "ui/gow3_ui_theme.h"
 #include "ui/imgui_layer.h"
+#include "ui/imgui_texture.h"
+#include "ui/trophies.h"
 
 namespace Gow3::TrophyToast {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr float kFadeIn = 0.30f, kHold = 3.0f, kFadeOut = 0.45f;
 constexpr float kDuration = kFadeIn + kHold + kFadeOut;
+
+float Scale(ImVec2 size) {
+    return std::min({size.x / 424.0f, size.y / 240.0f,
+        std::max(0.65f, std::min(size.x / 1920.0f, size.y / 1080.0f))});
+}
+
+int IconPixels(float scale) { return int(std::round(48 * scale - 2 * std::max(1.f, scale))); }
 
 struct Trophy {
     std::string name;
@@ -36,8 +46,7 @@ void DrawToast(const Trophy& trophy, float alpha) {
     using UI::Fade;
     using namespace UI::Theme;
     const ImVec2 size = ImGui::GetIO().DisplaySize;
-    const float scale = std::min({size.x / 424.0f, size.y / 240.0f,
-        std::max(0.65f, std::min(size.x / 1920.0f, size.y / 1080.0f))});
+    const float scale = Scale(size);
     if (scale <= 0.0f || alpha <= 0.0f) return;
 
     auto* list = ImGui::GetForegroundDrawList();
@@ -73,9 +82,9 @@ void DrawToast(const Trophy& trophy, float alpha) {
     const auto image = trophy.icon.GetTexture();
     // The backend uploads registered textures before drawing, even when their GPU ID is still pending.
     if (image.im_id._TexData && image.im_id._TexData->RefCount != 0) {
-        const float fit = (box - 2 * stroke) / float(std::max(image.width, image.height));
-        const ImVec2 extent{fit * image.width, fit * image.height};
-        const ImVec2 start = (icon_lo + icon_hi - extent) * 0.5f;
+        const float fit = IconPixels(scale) / float(std::max(image.width, image.height));
+        const ImVec2 extent{std::round(fit * image.width), std::round(fit * image.height)};
+        const ImVec2 start = ImFloor((icon_lo + icon_hi - extent) * 0.5f + ImVec2{.5f});
         list->AddImage(image.im_id, start, start + extent, {}, {1.0f, 1.0f}, Fade(IM_COL32_WHITE, alpha));
     }
     list->AddRect(icon_lo, icon_hi, Fade(GoldBronze, alpha * 0.55f), 2.0f * scale, stroke);
@@ -129,8 +138,13 @@ private:
 Layer layer;
 } // namespace
 
-void Show(std::string name, ImGui::RefCountedTexture icon) {
-    layer.Enqueue({std::move(name), std::move(icon)});
+void Show(int id) {
+    const auto [width, height] = Presenter::WindowSize();
+    // Prefilter once on the trophy worker. Bilinear sampling alone skips texels at this reduction.
+    const int pixels = IconPixels(Scale({float(width), float(height)}));
+    const auto name = id < 0 ? std::string_view{} : Trophies::Get(id).name;
+    auto icon = id < 0 ? ImGui::RefCountedTexture{} : Trophies::DecodeIcon(id, pixels);
+    layer.Enqueue({std::string(name), std::move(icon)});
 }
 } // namespace Gow3::TrophyToast
 

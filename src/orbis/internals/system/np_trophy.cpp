@@ -199,11 +199,11 @@ void ShowToasts(u64 bits) {
     for (int id = 0; id < Count && bits; ++id) {
         const u64 bit = u64{1} << id;
         if (id != PlatinumId && (bits & bit)) {
-            Gow3::TrophyToast::Show(std::string(Get(id).name), DecodeIcon(id));
+            Gow3::TrophyToast::Show(id);
             bits &= ~bit;
         }
     }
-    if (bits & kPlatinum) Gow3::TrophyToast::Show(std::string(Get(PlatinumId).name), DecodeIcon(PlatinumId));
+    if (bits & kPlatinum) Gow3::TrophyToast::Show(PlatinumId);
 }
 
 void RetryProgress(std::stop_token stop) {

@@ -21,7 +21,7 @@ struct Entry {
 };
 
 Entry Get(int id);
-ImGui::RefCountedTexture DecodeIcon(int id);
+ImGui::RefCountedTexture DecodeIcon(int id, int max_side);
 std::vector<u8> ReadIcon(Grade grade);
 std::optional<u64> UnlockedMask();
 void FlushProgressOnExit();
