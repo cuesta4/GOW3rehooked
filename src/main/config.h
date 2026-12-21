@@ -124,6 +124,10 @@ struct Config {
     bool keep_mouse_cursor_hidden = false;
     unsigned vibration = 100;               // 0..100 controller vibration strength percentage
     bool mute_in_background = false;
+    bool discord_rpc_enabled = true;
+    bool discord_area_image = false;
+    bool discord_play_time = true;
+    bool discord_difficulty = false;
     bool controller_in_background = false;
     bool cheat_infinite_health = false;
     bool cheat_infinite_magic = false;
