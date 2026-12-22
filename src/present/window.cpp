@@ -35,6 +35,7 @@
 #include "main/host.h"
 #include "present/presenter.h"
 #include "present/prompt.h"
+#include "present/compress_ui.h"
 #include "present/save_import_ui.h"
 #include "present/splash.h"
 #include "gpu/gpu_thread.h"
@@ -57,7 +58,7 @@ using UI::Tr;
 namespace {
 SDL_Window* window;
 Uint32 restart_event, main_menu_event, tools_event, device_lost_event;
-enum class ToolRequest : Sint32 { Import, Reset };
+enum class ToolRequest : Sint32 { Import, Reset, Compress };
 Frontend::WindowSDL input_window;
 
 void SaveRestartSettings(const std::filesystem::path& game, const Config& config) {
@@ -429,6 +430,7 @@ bool RequestSettingsRestart(const Config& config) { return RequestRestart(config
 bool RequestJitRestart() { return RequestRestart(Config{}, true); }
 bool RequestSaveImport() { return RequestTool(ToolRequest::Import); }
 bool RequestResetSettings() { return RequestTool(ToolRequest::Reset); }
+bool RequestCompression() { return RequestTool(ToolRequest::Compress); }
 
 void NotifyMainMenuReady() {
     static std::atomic_flag queued;
@@ -508,6 +510,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             break;
 #endif
         }
+        CompressUi::Update();
         if (reset_prompt) {
             const auto answer = Prompt::Result();
             if (answer != Prompt::Answer::Pending) {
@@ -518,7 +521,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, Tr("Could not restart the game"), SDL_GetError(), window);
             }
         }
-        const bool prompt_active = reset_prompt || SaveImportUi::Active();
+        const bool prompt_active = reset_prompt || SaveImportUi::Active() || CompressUi::Active();
         const bool mouse_inside = SDL_GetMouseFocus() == window;
         const bool keep_hidden = ImGui::Core::KeepMouseCursorHidden();
         const bool auto_hide = mouse_inside && !prompt_active;
@@ -541,6 +544,8 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             if (!prompt_active) {
                 if (event.type == main_menu_event || event.user.code == static_cast<Sint32>(ToolRequest::Import)) {
                     SaveImportUi::Offer(window, game_directory, event.type == tools_event);
+                } else if (event.user.code == static_cast<Sint32>(ToolRequest::Compress)) {
+                    CompressUi::Open(game_directory);
                 } else {
                     reset_prompt = true;
                     ImGui::Core::AcquireGamepadInputCapture();
@@ -591,7 +596,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();
         if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
             event.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED) Presenter::UpdateDisplay(), Presenter::Redraw();
-        if (captured || (SaveImportUi::Active() && (event.type == SDL_EVENT_KEY_DOWN ||
+        if (captured || ((SaveImportUi::Active() || CompressUi::Active()) && (event.type == SDL_EVENT_KEY_DOWN ||
                          event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))) continue;
         switch (event.type) {
         case SDL_EVENT_QUIT: case SDL_EVENT_QUIT_DIALOG: break;
@@ -631,6 +636,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     LiveInput::SetWindow(0);
     // Guest threads cannot be unwound; the process ends with the window.
     SaveImportUi::WaitForCopy();
+    CompressUi::Stop();
     Libraries::SaveData::Backup::StopThread();
     StopDiagnosticHooks();
     if (S4::enabled) S4::Stop();

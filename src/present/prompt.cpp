@@ -15,11 +15,12 @@ Answer answer{Answer::Pending};
 class Layer final : public ImGui::Layer {
 public:
     void SetContent(Content next) {
-        selected = next.choice && next.actions[0].empty() ? 2 : 0;
+        selected = next.actions[0].empty() && (next.choice || !next.actions[2].empty()) ? 2 : 0;
         content = std::move(next);
         answer = Answer::Pending;
         armed = false;
     }
+    void SetQuestion(std::string question) { content.question = std::move(question); }
 
     void Draw() override {
         using namespace ImGui;
@@ -60,7 +61,7 @@ public:
         if (content.status) return;
 
         struct Button { UI::PS4Symbol symbol; const char* label; Answer result; ImGuiKey pad, key; };
-        const bool custom = !content.actions[0].empty();
+        const bool custom = !content.actions[0].empty() || !content.actions[2].empty();
         const Button buttons[]{
             {UI::PS4Symbol::Cross, custom ? content.actions[0].c_str() : UI::Tr(content.choice ? "Yes" : "OK"),
              Answer::Yes, ImGuiKey_GamepadFaceDown, ImGuiKey_Enter},
@@ -139,6 +140,7 @@ void Show(Content content) {
     if (!visible) ImGui::Layer::AddLayer(&layer);
     visible = true;
 }
+void SetQuestion(std::string question) { layer.SetQuestion(std::move(question)); }
 void Hide() {
     if (visible) ImGui::Layer::RemoveLayer(&layer);
     visible = false;

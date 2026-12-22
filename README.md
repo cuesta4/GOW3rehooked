@@ -172,7 +172,7 @@ Both modes are described under [Settings](#settings).
 
 You can play with a gamepad or with keyboard and mouse. From the title menu or during play, open **Options → Controls → Remap Controls** to change bindings. **Tools**, **Cheats and Patches**, and **Help** open directly from **Options**.
 
-- [**Tools**](#tools) schedules shader compilation, imports saves and restores the default Rehooked settings.
+- [**Tools**](#tools) schedules shader compilation, imports saves, restores the default Rehooked settings and, on Windows, compresses the game files.
 - **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key. **Keep Mouse Cursor Hidden** hides the cursor in the game window even while the mouse moves.
 - **Cheats and Patches** holds cheats. They apply as soon as you change them and stay as you left them for the next launch.
 - **Help** explains each Rehooked setting.
@@ -238,6 +238,7 @@ In Auto, DualShock controllers keep the original illustration. Either Xbox image
 | Compile shaders | Choose **Schedule compilation** to start an AOT shader preparation pass on the next launch, including when your saved shader mode is JIT. |
 | Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
 | Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
+| Compress game files | Windows only, on an NTFS drive. Choose **Compress or restore** to shrink the game folder with Windows' own file compression, about 10 GB less for the full game, or to restore its normal size. `_rehooked_` is left alone. Files replaced later, for example by an update, stay at their normal size until you compress again. |
 
 ### Trophies
 

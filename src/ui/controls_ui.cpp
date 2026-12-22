@@ -175,6 +175,9 @@ constexpr Help help[]{
     {"Tools", "Compile shaders", "Schedules an AOT shader preparation for the next launch."},
     {"Tools", "Import saves", "Imports saves from shadPS4 or SpartanPort."},
     {"Tools", "Reset settings", "Restarts with the default Rehooked settings. Saves are kept."},
+#ifdef _WIN32
+    {"Tools", "Compress game files", "Compresses the game files to free up disk space. You can restore them at any time."},
+#endif
 };
 constexpr int help_count = int(std::size(help));
 
@@ -306,12 +309,15 @@ public:
 private:
     static constexpr int ToolsTab = int(Tab::Tools), ControlsTab = int(Tab::Controls), CheatsTab = int(Tab::Cheats),
                          HelpTab = int(Tab::Help), TabCount = int(Tab::Count);
-    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, ResetSettings };
+    enum class Act { None, Close, PrevTab, NextTab, Reassign, Reset, PrevPrompt, NextPrompt, ToggleDodge, ToggleCursor, ToggleExtra, ResetExtras, Compile, Import, ResetSettings, Compress };
     struct Tool { const char* name; const char* text; const char* button; Act action; };
     static constexpr Tool tools[]{
         {"Compile shaders", "Forces shader precompilation on the next restart to prevent stutters.", "Schedule compilation", Act::Compile},
         {"Import saves", "Import saves from SpartanPort or shadPS4 to continue playing here.", "Choose source", Act::Import},
         {"Reset settings", "Resets Rehooked settings. Saves are preserved.", "Reset to defaults", Act::ResetSettings},
+#ifdef _WIN32
+        {"Compress game files", "Compresses the game files to free up disk space. You can restore them at any time.", "Compress or restore", Act::Compress},
+#endif
     };
     struct Layout { float cqw, pad_x, right_edge, pad_y, grid_top, grid_h, left_w, right_x, right_w, footer_y; };
     struct Hint { UI::PS4Symbol symbol; const char* label; Act act; };
@@ -1121,8 +1127,8 @@ void Screen::Draw() {
         compile_scheduled = ScheduleAotBuild();
         tool_error = compile_scheduled ? Act::None : act;
         break;
-    case Act::Import: case Act::ResetSettings:
-        if (act == Act::Import ? Window::RequestSaveImport() : Window::RequestResetSettings()) {
+    case Act::Import: case Act::ResetSettings: case Act::Compress:
+        if (act == Act::Import ? Window::RequestSaveImport() : act == Act::Compress ? Window::RequestCompression() : Window::RequestResetSettings()) {
             if (settings_dirty) Extras::Save();
             settings_dirty = false;
             closing = true;

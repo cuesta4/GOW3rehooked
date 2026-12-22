@@ -15,6 +15,7 @@ struct Content {
     bool navigate{}; // Arrows or WASD select an answer, then Enter accepts it.
 };
 void Show(Content content);
+void SetQuestion(std::string question); // progress: keeps the answer and the held keys
 void Hide();
 Answer Result();
 } // namespace Gow3::Prompt
