@@ -37,6 +37,7 @@ No game code or assets are included. You need your own copy of the game.
 | Intel CPU | 4th-generation Core (Haswell) or newer for the standard build. |
 | AMD CPU | Ryzen 1000 or newer for the standard build. |
 | AMD GPU | Radeon RX 5300 (RDNA 1) or newer. Vega and Polaris: experimental. |
+| AMD driver on Linux | **Mesa RADV 26.2 or newer** with `VK_KHR_maintenance5`. |
 | NVIDIA GPU | GeForce GTX 950 or newer. |
 | Intel GPU | UHD Graphics: experimental. Arc and Xe: untested. |
 | Memory | 16 GB of RAM recommended |
@@ -46,7 +47,7 @@ The standard build requires an x86-64-v3 CPU (including AVX2, BMI1/2, FMA, F16C,
 
 The experimental AVX1 build may work on some CPUs older than 4th-generation Intel Core or AMD Ryzen 1000. The same GPU requirements apply. Feel free to [report any issues](#reporting-bugs).
 
-The renderer requires Vulkan 1.3 with depth clip control, push descriptors, conditional rendering, sparse buffer residency and min/max sampler filtering, and uses shader objects where the driver has them. Experimental fallbacks support older GPUs without them (AMD Vega/Polaris, Intel UHD Graphics; Arc/Xe untested, but should also work). Please update to the latest drivers. On Linux, Radeon also needs `VK_KHR_maintenance5`.
+The renderer requires Vulkan 1.3 with depth clip control, push descriptors, conditional rendering, sparse buffer residency and min/max sampler filtering, and uses shader objects where the driver has them. Experimental fallbacks support older GPUs without them (AMD Vega/Polaris, Intel UHD Graphics; Arc/Xe untested, but should also work). Please update to the latest drivers.
 
 ## Installation
 
@@ -75,6 +76,9 @@ Only use the AVX1 build if your CPU doesn't meet the requirements for the standa
 Windows releases check for updates at startup. Choose **Yes** to install the same CPU variant and reopen the game, or **No** to skip that release. To see the offer again, delete `_rehooked_/settings/skipped-release.txt`. The previous `gow3.exe` is kept as `gow3.update.old`.
 
 ### Linux
+
+> [!IMPORTANT]
+> AMD Radeon users must update to **Mesa RADV 26.2 or newer**.
 
 1. Download `GOW3rehooked-Linux-x86_64.zip` (standard) or `GOW3rehooked-Linux-x86_64-AVX1.zip` (AVX1) from the [Releases](../../releases/latest) page.
 2. Extract the ZIP into the game folder, next to `eboot.bin`.
