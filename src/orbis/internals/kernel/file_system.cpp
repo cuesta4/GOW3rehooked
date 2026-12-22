@@ -254,7 +254,7 @@ s32 PS4_SYSV_ABI open(const char* raw_path, s32 flags, u16 mode) {
             return -1;
         }
 
-        if (read) Gow3::UI::LanguageWadOpened(path);
+        if (read) Gow3::UI::LanguageWadOpened(path, file->m_host_name);
 
         if (truncate) {
             if (auto* host = file->handle->GetHostFile()) {

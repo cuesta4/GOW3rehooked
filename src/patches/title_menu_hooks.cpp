@@ -86,11 +86,15 @@ struct ToggleRow {
 };
 ToggleRow background_mute{"Silence on Background"}, background_pad{"Controller in Background"};
 constexpr u32 kResidentCodeBase = 0x1de4, kDialogTextAt = kResidentCodeBase + 0x93a7; // FailSafeDisplay's push.str
+constexpr u32 kPhotoModeAt = kResidentCodeBase + 0xdaf4; // the pause menu's label
+constexpr char kPhotoModeMessage[] = "[MSG:4015]", kPhotoModeText[] = "Photo Mode";
+static_assert(sizeof(kPhotoModeText) == sizeof(kPhotoModeMessage));
 constexpr u16 kDialogMessage = 0xe14d; // [msg[FailSafeDisplay:failSafeMsgNum]]
 constexpr char kRestartQuestion[] = "Changing settings restarts the game. Proceed?";
 u32 restart_label_at{}, restart_return_row{};
 bool continue_available{};
 UI::GameLanguage menu_language{};
+bool menu_photo_mode_text = true;
 
 // Msaa and AntiAliasingOption hold the Rendering page's two upscaler rows: with an upscaler selected they show its
 // quality mode and its preset (DLSS) or version (FSR) instead (RowOption).
@@ -402,10 +406,16 @@ void WriteToggleValue(std::vector<u8>& blob, const ToggleRow& row, bool enabled)
     }
 }
 
+void WritePhotoModeLabel(u8* blob) {
+    std::memcpy(blob + kPhotoModeAt, UI::HasPhotoModeText() ? kPhotoModeMessage : kPhotoModeText, sizeof(kPhotoModeText));
+}
+
 bool RefreshLanguage() {
     const auto current = UI::TextLanguage();
-    if (current == menu_language) return false;
+    const bool photo_mode_text = UI::HasPhotoModeText();
+    if (current == menu_language && photo_mode_text == menu_photo_mode_text) return false;
     menu_language = current;
+    menu_photo_mode_text = photo_mode_text;
     if (!patched.empty()) {
         WriteMainRows(continue_available);
         WriteRows();
@@ -413,6 +423,7 @@ bool RefreshLanguage() {
     }
     if (!patched_options.empty()) {
         WriteOptionsLabels(patched_options.data() + options_label_at);
+        WritePhotoModeLabel(patched_options.data());
         WriteText(patched_options.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
         WriteText(patched_options.data() + restart_label_at, kLabelSize, UI::Tr(kRestartQuestion));
         for (const auto* row : {&background_mute, &background_pad}) WriteToggleLabels(patched_options.data(), *row);
@@ -757,6 +768,7 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
         std::memcmp(code + select_sound, "SND_MM_SELECT", sizeof("SND_MM_SELECT")) != 0 ||
         std::memcmp(code + fail_safe_message5, message5, sizeof(message5)) != 0 ||
         std::memcmp(code + fail_safe_action5, action5, sizeof(action5)) != 0 ||
+        std::memcmp(blob + kPhotoModeAt, kPhotoModeMessage, sizeof(kPhotoModeMessage)) != 0 ||
         std::memcmp(code + quit_sound, "SND_MM_QUIT_YES", sizeof("SND_MM_QUIT_YES")) != 0 ||
         Be32(blob + 4 + fail_safe_yes) != 0x04000030 || Be32(blob + 4 + fail_safe_yes + 0x28) != (0x03000000 | yes_code))
         return {};
@@ -767,6 +779,7 @@ std::vector<u8> BuildPauseOptions(const u8* blob) {
     out.resize(symbols + label_bytes);
     options_label_at = symbols + 1;
     WriteOptionsLabels(out.data() + options_label_at);
+    WritePhotoModeLabel(out.data());
     vibration_label_at = options_label_at + std::size(kOptionsShortcuts) * kLabelSize;
     WriteText(out.data() + vibration_label_at, kLabelSize, UI::Tr("Vibration"));
     restart_label_at = vibration_label_at + kLabelSize;
