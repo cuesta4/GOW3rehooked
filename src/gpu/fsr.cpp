@@ -11,6 +11,8 @@
 #include "externals/fidelityfx/upscalers/include/ffx_upscale.h"
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace Gpu {
@@ -69,7 +71,21 @@ bool Renderer::LoadFsr() {
         Gow3::Log("FSR unavailable: amd_fidelityfx_upscaler_vk.dll (AMD FSR SDK 2.4) is missing from _rehooked_/dlls");
         return false;
 #else
-        // FSR 3.1.4 built from the FidelityFX SDK source (externals/fidelityfx-fsr3); AMD ships no Linux library.
+        void* lib = dlopen((Gow3::DllDirectory() / "amd_fidelityfx_upscaler_vk.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!lib) lib = dlopen((Gow3::GameDirectory() / "_rehooked_" / "dlls" / "amd_fidelityfx_upscaler_vk.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!lib) lib = dlopen((Gow3::ExecutableDirectory() / "amd_fidelityfx_upscaler_vk.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (lib) {
+            create_context = reinterpret_cast<PfnFfxCreateContext>(dlsym(lib, "ffxCreateContext"));
+            destroy_context = reinterpret_cast<PfnFfxDestroyContext>(dlsym(lib, "ffxDestroyContext"));
+            query = reinterpret_cast<PfnFfxQuery>(dlsym(lib, "ffxQuery"));
+            dispatch = reinterpret_cast<PfnFfxDispatch>(dlsym(lib, "ffxDispatch"));
+            if (create_context && destroy_context && query && dispatch) {
+                Gow3::Log("FSR: loaded external amd_fidelityfx_upscaler_vk.so");
+                return true;
+            }
+            dlclose(lib);
+        }
+        // Fallback: FSR 3.1.4 built from the FidelityFX SDK source (externals/fidelityfx-fsr3).
         create_context = ffxCreateContext, destroy_context = ffxDestroyContext, query = ffxQuery, dispatch = ffxDispatch;
         return true;
 #endif
