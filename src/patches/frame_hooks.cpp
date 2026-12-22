@@ -585,6 +585,24 @@ void AddMotionSoundPatches(Core::Module& eboot, std::vector<MemoryPatch>& patche
     patches.push_back({load, {scaled, scaled + 8}, std::move(jump)});
 }
 
+// 011F3BB0, one step of the WAD loader per frame, stops after a tenth of the configured frame period: V-Sync below that rate
+// left it 1% of the time (#209). Give it 12 ms a frame while the game loads a save or restarts (state 0144CBB0 is 3); the
+// areas streamed during gameplay load in state 5 and keep the short step.
+using LoaderStepFn = u64(PS4_SYSV_ABI*)();
+LoaderStepFn original_loader_step;
+u64 PS4_SYSV_ABI StepLoader() {
+    using namespace std::chrono;
+    const duration<float> step{0.1f / *Guest<const float*>(0x3cdc80)};
+    const auto deadline = steady_clock::now() + 12ms;
+    for (;;) {
+        const auto start = steady_clock::now();
+        const u64 loading = original_loader_step();
+        const auto now = steady_clock::now();
+        // A step that ends early waits for the disk.
+        if (!u32(loading) || *Guest<const u32*>(0x44cbb0) != 3 || now - start < step || now >= deadline) return loading;
+    }
+}
+
 // 010E7DF0: an animation event (FUN_010e1810 case 0x12) starts a slow motion, scale DAT_0144e9f4 for DAT_0144e9f8 s through
 // DAT_013cdc8c, from the next frame. At 29.97 Hz the event's frame carried the animations up to 33 ms past it, so events
 // authored just after it fired in the same frame: Hermes's leap starts a 1% slow motion ~17 ms of animation before its QTE.
@@ -673,6 +691,8 @@ void AddFrameHooks(Detours& detours, const Config& config) {
     original_frame_loop = reinterpret_cast<FrameLoop>(PrepareTrampoline(0x1ea670, frame_loop, 13));
     constexpr u8 frame_step[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0xe8, 0xb0, 0xa5, 0x0f, 0x00};
     original_frame_step = reinterpret_cast<FrameStepFn>(PrepareTrampoline(0x1ef9e0, frame_step, 11));
+    constexpr u8 loader_step[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
+    original_loader_step = reinterpret_cast<LoaderStepFn>(PrepareTrampoline(0x1f3bb0, loader_step));
     constexpr u8 godrays_update[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00};
     original_godrays_update = reinterpret_cast<GodRaysUpdateFn>(PrepareTrampoline(0x168f00, godrays_update));
     constexpr u8 godrays_render[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x38, 0x02, 0x00, 0x00};
@@ -682,6 +702,7 @@ void AddFrameHooks(Detours& detours, const Config& config) {
         {0x1ea670, reinterpret_cast<const void*>(RunFrame)},
         {0x1f0f00, reinterpret_cast<const void*>(FlipArenas)},
         {0x1efe10, reinterpret_cast<const void*>(SetFrameRate)},
+        {0x1f3bb0, reinterpret_cast<const void*>(StepLoader)},
         {0x1a5e30, reinterpret_cast<const void*>(WaitJobs)},
         {0x168f00, reinterpret_cast<const void*>(OnGodRaysUpdate)},
         {0x169870, reinterpret_cast<const void*>(OnGodRaysRender)},

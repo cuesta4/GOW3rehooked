@@ -16,6 +16,8 @@
 01094720	SelectInteractionAnimation	Queues the crank loop or kick transition in the animation selector (#156)
 01094fb0	UpdateInteractionRelease	Releases the object or waits for its completion animation (#156)
 0109e820	UpdateActorMotionSound	Starts or stops a cue according to actor displacement. Handles SND_PUSHPULL_LP on the water puzzle pillar (#153).
+010b27f0	UpdateGameState	Switch on GameState once per frame
+010b3170	UpdateLoadingState	GameState 3: waits for the loader, then frame-counted waits (60, 5, limits 449/599 frames), then sets 5 (#209)
 010bf9d0	PhotoModeCtor	installs vtable 013d6b80 on DAT_0144cdb0
 010bfb40	PhotoModeCameraUpdate	Photo Mode (DAT_0144cdb0, vtable 013d6b80 slot 0): zoom 0.2..1 x FOV; yaw limit (max-cur)/2 linear, pitch via atan(tan*9/16): yaw too tight in ultrawide
 010cb650	SelectMotionAnimation	Updates the selector index even if the selected move cannot play (#156)
@@ -23,6 +25,7 @@
 010e1810	DispatchMoveEvents	Dispatches timed move events. The call at 010E22CF queues SND_PUSHBLOCK_Rotate on the pillar (#153).
 010e7840	ApplyActorDamage	Damage in xmm0, target combat context in rdi. Reads actor from context+0x20 and calls its damage vfunc.
 010e9660	ApplyMoveBranch	Resolves the branch's clip before installing the new move (#156)
+01105060	UpdateLevelLoader	One loader step per frame (task 014532A0); shared by loading and area streaming
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
 01145720	SetHolderAnimTime	Sets every controller's layer time of an anim holder (holder+0x38 list)
@@ -80,6 +83,7 @@
 011f0560	QueueTrophyUnlock	Queues an unlock by trophy ID for the game worker
 011f07d0	WaitGpuFrame	waits until the GPU frame label [024B92F0] >= frame counter 02A780A4 + arg (-1 from 011F0930), polling usleep(30); accumulates the wait TSC in 02A78098
 011f0930	FrameGpuSync	RunFrame mid-frame: WaitGpuFrame(-1) when mode > 1, then job kicks
+011f3bb0	WadLoaderStep	Processes the current WAD for at most 1/10 of a frame period (TSC freq / 013CDC80 / 10) per call; returns 0 when done. Also used by area streaming (#209)
 01206290	FxAaDownsample1	AADownsampleFX, fog/AA variant 1
 012083e0	FxAaDownsample2	AADownsampleFX, fog/AA variant 2
 01208d50	FxDepthReconstruct	fxDepthReconstruct, one 24B draw
@@ -104,6 +108,7 @@
 014203d4	InPauseMenu	Script global 0x112; pause menu is open
 014203d8	InPowerUpMenu	Script global 0x113; power-up menu is open
 0144c0e0	MainPlayerStats	Pointer to the main player stats, including redOrbs at +0x1e8
+0144cbb0	GameState	Main state machine (010b27f0): 1 quit to shell, 2 start load, 3 loading (save/restart/boot), 4 blocking section load, 5 gameplay, 6 pause, 7-9 save, 10 game over. Area streaming stays in 5 (#209)
 01476300	ParticleHalfResMode	1 = particles render to half-res targets 0xd/0xe (else 0xb/0xc); auto-chosen in 01198cd0 by GPU time unless 01476304 locks it
 01476304	ParticleHalfResLock	nonzero skips 01198cd0's GPU-time auto switch of ParticleHalfResMode
 02a78b2c	ScreenOffsetX	PS4 display-area calibration (50 = centered); shifts projection row 2 AND the HUD
