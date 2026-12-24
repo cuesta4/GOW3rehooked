@@ -295,9 +295,14 @@ struct DlaaPush {
     float jit_ndc[2];
     float object_jitter[2];
     float z_remap;
-    u32 has_objects;
+    u32 flags;  // 1: object motion, 2: the bloom needs the overlay
 };
 static_assert(sizeof(DlaaPush) == 96);
+
+struct BloomPush {
+    float tonemap[8];
+    u32 w, h, out_w, out_h;
+};
 } // namespace
 
 void Renderer::SetTemporalAA(const Gow3::Config& config) {
@@ -392,10 +397,10 @@ bool Renderer::Impl::SetupMotion() {
     // The motion pipeline (dlaa/motion.comp): sampled depth in, storage motion out, matrices by push constant.
     constexpr VkDescriptorType kSampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kStorage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const VkDescriptorSetLayoutBinding bindings[]{{0, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {1, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-                                                  {2, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {3, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                                  {2, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {3, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT},
                                                   {4, kSampled, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {5, kStorage, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
     const VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, dlaa.fsr ? 6u : 3u, bindings};
+                                              VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, u32(std::size(bindings)), bindings};
     if (vkCreateDescriptorSetLayout(dev, &sci, nullptr, &dlaa.set) != VK_SUCCESS) return fail("Temporal AA disabled: motion descriptor layout failed");
     const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DlaaPush)};
     const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlaa.set, 1, &pc};
@@ -403,8 +408,14 @@ bool Renderer::Impl::SetupMotion() {
     constexpr u32 kMotionSpv[]{
 #include "dlaa_motion_spv.inc"
     };
+    constexpr u32 kOverlaySpv[]{
+#include "overlay_motion_spv.inc"
+    };
     constexpr u32 kReactiveSpv[]{
 #include "fsr_motion_spv.inc"
+    };
+    constexpr u32 kBloomSpv[]{
+#include "dlaa_bloom_spv.inc"
     };
     const auto make = [&](std::span<const u32> spv, VkPipeline& pipeline) {
         const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size_bytes(), spv.data()};
@@ -418,7 +429,8 @@ bool Renderer::Impl::SetupMotion() {
         return created == VK_SUCCESS;
     };
     if (!make(kMotionSpv, dlaa.motion)) return fail("Temporal AA disabled: motion pipeline creation failed");
-    if (dlaa.fsr && !make(kReactiveSpv, dlaa.motion_reactive)) Gow3::Log("FSR: reactive mask pipeline unavailable");
+    if (!make(dlaa.fsr ? std::span<const u32>(kReactiveSpv) : kOverlaySpv, dlaa.motion_overlay)) Gow3::Log("Temporal AA: overlay pipeline unavailable");
+    if (!make(kBloomSpv, dlaa.bloom)) Gow3::Log("Temporal AA: bloom pipeline unavailable");
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
@@ -430,6 +442,9 @@ void Renderer::Impl::DestroyDlaa() {
     Gow3::DlaaCapture::jitter_ready.store(false, std::memory_order_relaxed);
     if (dlaa.fsr) DestroyFsr();
     if (dlaa.mv.img) FreeImage(dlaa.mv);
+    for (auto* t : {&dlaa.overlay, &dlaa.reactive})
+        if (t->img) FreeImage(*t), *t = {};
+    dlaa.overlay_size = 0;
     if (dlaa.objects.t.img) FreeImage(dlaa.objects.t);
     for (Target* m : {&dlaa.output, &dlaa.mb_src, &dlaa.mb_out}) {
         for (auto v : m->owned_views) vkDestroyImageView(dev, v, nullptr);
@@ -440,7 +455,8 @@ void Renderer::Impl::DestroyDlaa() {
     }
     dlaa.mb_src_base = dlaa.mb_out_base = 0;
     vkDestroyImageView(dev, dlaa.depth_view, nullptr);
-    vkDestroyPipeline(dev, dlaa.motion_reactive, nullptr);
+    vkDestroyPipeline(dev, dlaa.bloom, nullptr);
+    vkDestroyPipeline(dev, dlaa.motion_overlay, nullptr);
     vkDestroyPipeline(dev, dlaa.motion, nullptr);
     vkDestroySampler(dev, dlaa.point, nullptr);
     vkDestroyPipelineLayout(dev, dlaa.layout, nullptr);
@@ -455,6 +471,7 @@ void Renderer::Impl::DestroyDlaa() {
 
 void Renderer::Impl::BeginDlaaFrame() {
     dlaa.velocity_base = 0, dlaa.walk_resolved = false, dlaa.resolved_base = 0;
+    dlaa.bloom_pending = {};
     if (dlaa.mb_src_base || dlaa.mb_out_base) dlaa.mb_src_base = dlaa.mb_out_base = 0, RedirectChanged();
     if (dlaa.pending.scene) {  // no draw sampled the scene after its resolve: no post chain to anchor on
         dlaa.pending = {};
@@ -549,7 +566,8 @@ void Renderer::Impl::DlaaUnknownVelocityDraw(u64 vs, u64 ps) {
                           "its pixels keep the camera motion", vs, ps));
 }
 
-void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip) {
+void Renderer::Impl::DlaaResolved(const Target& scene, const Target* hdr, const Target* bound, u64 db_base, bool gl_clip,
+                                  const float* tonemap) {
     // The walk passed the resolve (serial recording: DlaaResolveDraw did not see it); the scene's flip buffer is read
     // as itself until its evaluation redirects it (Redirects).
     if (!dlaa.walk_resolved || dlaa.resolved_base != scene.base) dlaa.walk_resolved = true, dlaa.resolved_base = scene.base, RedirectChanged();
@@ -590,7 +608,31 @@ void Renderer::Impl::DlaaResolved(const Target& scene, const Target* bound, u64 
     // Evaluated at the first draw that samples the scene (DlaaEvaluate, from Draw): the transparents and particles drawn
     // over it until then belong to the input, and no jittered pixel reaches the post chain or the HUD unresolved.
     if (dlaa.fsr && !FsrResolved(scene, gl_clip)) return;
-    dlaa.pending = {&scene, z, gl_clip};
+    // Keep the resolve as it is before its transparents: motion.comp compares both (FSR's reactive mask, the bloom's input).
+    if (!dlaa.bloom || !tonemap || (hdr && (hdr->w != scene.w || hdr->h != scene.h || hdr->samples != 1 || !(hdr->t.usage & VK_IMAGE_USAGE_STORAGE_BIT)))) hdr = nullptr;
+    const bool want_overlay = dlaa.motion_overlay && (dlaa.fsr_reactive || hdr);
+    if (const u32 size = scene.w | scene.h << 16; want_overlay && dlaa.overlay_size != size) {
+        for (auto* t : {&dlaa.overlay, &dlaa.reactive})
+            if (t->img) graves.own.push_back(std::exchange(*t, {}));
+        const auto make = [&](VkFormat format) {
+            const Tex t = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, format, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+            if (t.img) EndRendering(), ToGeneral(cmd, t.img, VK_IMAGE_ASPECT_COLOR_BIT);
+            return t;
+        };
+        dlaa.overlay = make(VK_FORMAT_R8G8B8A8_UNORM);
+        if (dlaa.fsr) dlaa.reactive = make(VK_FORMAT_R8_UNORM);
+        dlaa.overlay_size = size;
+    }
+    const bool overlay = want_overlay && dlaa.overlay.img && (!dlaa.fsr || dlaa.reactive.img);
+    if (overlay) {
+        EndRendering();
+        const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
+        vkCmdCopyImage(cmd, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, dlaa.overlay.img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        Barrier(cmd, true);  // finish reading the opaque scene before blending transparency over it
+    }
+    dlaa.pending = {&scene, overlay ? hdr : nullptr, z, gl_clip, overlay};
+    if (dlaa.pending.hdr) std::copy_n(tonemap, 8, dlaa.pending.tonemap);
 }
 
 void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
@@ -753,22 +795,22 @@ void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
         push.object_jitter[0] = camera.jitter_x - camera.prev_jitter_x;
         push.object_jitter[1] = camera.jitter_y - camera.prev_jitter_y;
         push.z_remap = gl_clip ? 1.0f : 0.0f;
-        push.has_objects = dlaa.velocity_base != 0;
+        const VkImageView color = p.overlay ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
+        if (p.overlay && !color) return;
+        push.flags = (dlaa.velocity_base ? 1u : 0u) | (p.hdr ? 2u : 0u);
         vkCmdPushConstants(cmd, dlaa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push), dyn.pushed = false;
         constexpr VkImageLayout g = VK_IMAGE_LAYOUT_GENERAL;
-        const bool mask = dlaa.reactive.img != VK_NULL_HANDLE;
-        const VkImageView color = mask ? TargetAttachment(scene, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
-        if (mask && !color) return;
         const VkDescriptorImageInfo in[]{{dlaa.point, dlaa.depth_view, g}, {VK_NULL_HANDLE, dlaa.mv.view, g},
-                                         {dlaa.point, push.has_objects ? dlaa.objects.t.view : dlaa.depth_view, g},
-                                         {dlaa.point, dlaa.opaque.view, g}, {dlaa.point, color, g}, {VK_NULL_HANDLE, dlaa.reactive.view, g}};
+                                         {dlaa.point, push.flags & 1u ? dlaa.objects.t.view : dlaa.depth_view, g}, {VK_NULL_HANDLE, dlaa.overlay.view, g},
+                                         {dlaa.point, color, g}, {VK_NULL_HANDLE, dlaa.reactive.view, g}};
         VkWriteDescriptorSet w[std::size(in)];
-        const u32 count = mask ? 6 : 3;
-        for (u32 b = 0; b < count; ++b)
-            w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
-                    b == 1 || b == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
-        TempLabel(cmd, mask ? "FSR motion and reactive mask" : "Temporal AA motion");
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mask ? dlaa.motion_reactive : dlaa.motion);
+        u32 count = 0;
+        for (u32 b = 0; b < (p.overlay ? 6u : 3u); ++b)
+            if (b != 5 || dlaa.fsr)
+                w[count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, 1,
+                              b & 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[b]};
+        TempLabel(cmd, p.overlay ? "Temporal AA motion and overlay" : "Temporal AA motion");
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.overlay ? dlaa.motion_overlay : dlaa.motion);
         PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, count, w);
         vkCmdDispatch(cmd, (scene.w + 7) / 8, (scene.h + 7) / 8, 1);
         TempLabelEnd(cmd);
@@ -867,6 +909,34 @@ void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
     dlaa.last_seq = camera.seq, dlaa.have_last = true, dlaa.evaluated = true;
     std::memcpy(dlaa.last_cur, camera.cur, sizeof(dlaa.last_cur));
     Gow3::DlaaCapture::jitter_ready.store(true, std::memory_order_relaxed);
+    if (p.hdr) {
+        dlaa.bloom_pending = {p.hdr, sr ? display : rotate ? &output : &scene};
+        std::copy_n(p.tonemap, 8, dlaa.bloom_pending.tonemap);
+    }
+}
+
+void Renderer::Impl::DlaaBloom() {
+    const Dlaa::BloomPending b = std::exchange(dlaa.bloom_pending, {});
+    const VkImageView source = TargetAttachment(*b.source, VK_FORMAT_R8G8B8A8_UNORM), hdr = TargetAttachment(*b.hdr, VK_FORMAT_R8G8B8A8_UNORM);
+    if (!source || !hdr) return;
+    EndRendering(true);  // the luminance pass's reads of the raw target
+    BloomPush push{{}, b.hdr->w, b.hdr->h, b.source->w, b.source->h};
+    std::copy_n(b.tonemap, 8, push.tonemap);
+    vkCmdPushConstants(cmd, dlaa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push), dyn.pushed = false;
+    constexpr VkImageLayout g = VK_IMAGE_LAYOUT_GENERAL;
+    const VkDescriptorImageInfo in[]{{dlaa.point, source, g}, {VK_NULL_HANDLE, hdr, g}, {dlaa.point, dlaa.overlay.view, g}};
+    VkWriteDescriptorSet w[std::size(in)];
+    for (u32 k = 0; k < std::size(in); ++k)
+        w[k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, k, 0, 1,
+                k == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in[k]};
+    TempLabel(cmd, "Temporal AA bloom input");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.bloom);
+    PushDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dlaa.layout, 0, u32(std::size(w)), w);
+    vkCmdDispatch(cmd, (push.w + 7) / 8, (push.h + 7) / 8, 1);
+    TempLabelEnd(cmd);
+    Add(hz.w, b.hdr->t.img), Barrier(cmd, true);
+    static bool logged = false;
+    if (!std::exchange(logged, true)) Gow3::Log(std::format("Temporal AA: bloom input from the {}x{} output", push.out_w, push.out_h));
 }
 
 void Renderer::Impl::CommitDlaaOutput() {

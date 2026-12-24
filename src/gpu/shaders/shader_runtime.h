@@ -63,6 +63,7 @@ inline constexpr u64 kLinearCopyCsOrbHash = 0xccdebd80f02a77aaULL;
 inline constexpr u64 kSceneResolveOrbHash = 0x475a4146e3a74097ULL;
 inline constexpr u64 kSceneResolve1xOrbHash = 0x636d699dd969e8ffULL;
 inline constexpr u64 kSceneResolve1xNoFogOrbHash = 0x9b45493e45544d1dULL;
+inline constexpr u64 kBloomBrightPassOrbHash = 0x88d2f7e30439fa1bULL;
 constexpr bool IsSceneResolve(u64 orb_hash) {
     return orb_hash == kSceneResolveOrbHash || orb_hash == kSceneResolve1xOrbHash || orb_hash == kSceneResolve1xNoFogOrbHash;
 }

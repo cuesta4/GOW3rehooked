@@ -117,8 +117,7 @@ void Renderer::Impl::SetupFsr() {
 void Renderer::Impl::DestroyFsr() {
     Fsr* f = std::exchange(dlaa.fsr, nullptr);
     if (f->context) destroy_context(&f->context, nullptr);
-    if (dlaa.opaque.img) FreeImage(dlaa.opaque);
-    if (dlaa.reactive.img) FreeImage(dlaa.reactive);
+    dlaa.fsr_reactive = false;
     delete f;
 }
 
@@ -146,8 +145,6 @@ bool Renderer::Impl::FsrResolved(const Target& scene, bool gl_clip) {
         if (f.context) {
             WaitDeviceIdle();
             destroy_context(&f.context, nullptr);
-            for (auto* t : {&dlaa.opaque, &dlaa.reactive})
-                if (t->img) graves.own.push_back(std::exchange(*t, {}));
         }
         f.desc.maxRenderSize = {scene.w, scene.h};
         f.desc.maxUpscaleSize = {dlaa.out_w, dlaa.out_h};
@@ -171,35 +168,11 @@ bool Renderer::Impl::FsrResolved(const Target& scene, bool gl_clip) {
         ffxQueryGetProviderVersion provider{{FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION}};
         query(&f.context, &provider.header);
         ffxQueryDescUpscaleGetResourceRequirements req{{FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS}};
-        const bool mask = dlaa.motion_reactive && query(&f.context, &req.header) == FFX_API_RETURN_OK &&
-                          ((req.required_resources | req.optional_resources) & FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK);
-        if (mask) {
-            const auto make = [&](VkFormat format, VkImageUsageFlags usage) {
-                return MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, format, scene.w, scene.h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
-                                 usage | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
-            };
-            dlaa.opaque = make(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-            dlaa.reactive = make(VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT);
-            if (!dlaa.opaque.img || !dlaa.reactive.img) {
-                if (dlaa.opaque.img) FreeImage(dlaa.opaque);
-                if (dlaa.reactive.img) FreeImage(dlaa.reactive);
-                dlaa.opaque = dlaa.reactive = {};
-            } else {
-                EndRendering();
-                ToGeneral(cmd, dlaa.opaque.img, VK_IMAGE_ASPECT_COLOR_BIT);
-                ToGeneral(cmd, dlaa.reactive.img, VK_IMAGE_ASPECT_COLOR_BIT);
-            }
-        }
+        dlaa.fsr_reactive = dlaa.motion_overlay && query(&f.context, &req.header) == FFX_API_RETURN_OK &&
+                            ((req.required_resources | req.optional_resources) & FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK);
         Gow3::Log(std::format("FSR: {} Vulkan, {}x{} -> {}x{}, reactive mask {}, near {}, far {}, vertical FOV {} rad",
                               provider.versionName ? provider.versionName : "default", scene.w, scene.h, dlaa.out_w, dlaa.out_h,
-                              dlaa.reactive.img ? "on" : "off", f.near_plane, f.far_plane, f.fov));
-    }
-    // Save the opaque resolve for the motion shader to compare with the post-transparency scene.
-    if (dlaa.reactive.img) {
-        EndRendering();
-        const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {scene.w, scene.h, 1}};
-        vkCmdCopyImage(cmd, scene.t.img, VK_IMAGE_LAYOUT_GENERAL, dlaa.opaque.img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-        Barrier(cmd, true);  // finish reading the opaque scene before blending transparency over it
+                              dlaa.fsr_reactive ? "on" : "off", f.near_plane, f.far_plane, f.fov));
     }
     return true;
 }
@@ -235,7 +208,7 @@ bool Renderer::Impl::FsrEvaluate(const Target& scene, const Target& depth, const
     add(scene.t.img);
     add(depth.t.img, VK_IMAGE_ASPECT_DEPTH_BIT | (depth.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0));
     add(dlaa.mv.img);
-    if (dlaa.reactive.img) {
+    if (dlaa.fsr_reactive && dlaa.reactive.img) {
         add(dlaa.reactive.img);
         up.reactive = FsrImage(dlaa.reactive.img, VK_FORMAT_R8_UNORM, size);
     }

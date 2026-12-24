@@ -154,15 +154,20 @@ set(dlaa_spv ${CMAKE_CURRENT_BINARY_DIR}/dlaa_motion_spv.inc)  # DLAA: camera mo
 add_custom_command(OUTPUT ${dlaa_spv}
     COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num ${SRC}/gpu/dlaa/motion.comp -o ${dlaa_spv}
     DEPENDS ${SRC}/gpu/dlaa/motion.comp VERBATIM)
-set(fsr_spv ${CMAKE_CURRENT_BINARY_DIR}/fsr_motion_spv.inc)
-add_custom_command(OUTPUT ${fsr_spv}
-    COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -DFSR_REACTIVE ${SRC}/gpu/dlaa/motion.comp -o ${fsr_spv}
-    DEPENDS ${SRC}/gpu/dlaa/motion.comp VERBATIM)
+foreach(variant "overlay_motion|motion|-DOVERLAY" "fsr_motion|motion|-DOVERLAY;-DFSR_REACTIVE" "dlaa_bloom|bloom|")
+    string(REPLACE "|" ";" variant "${variant}")
+    list(POP_FRONT variant spv shader)
+    set(spv ${CMAKE_CURRENT_BINARY_DIR}/${spv}_spv.inc)
+    add_custom_command(OUTPUT ${spv}
+        COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num ${variant} ${SRC}/gpu/dlaa/${shader}.comp -o ${spv}
+        DEPENDS ${SRC}/gpu/dlaa/${shader}.comp COMMAND_EXPAND_LISTS VERBATIM)
+    target_sources(gow3 PRIVATE ${spv})
+endforeach()
 set(rcas_spv ${CMAKE_CURRENT_BINARY_DIR}/rcas_spv.inc)  # Sharpening (gpu/rcas.cpp)
 add_custom_command(OUTPUT ${rcas_spv}
     COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O -mfmt=num -I ${easu_dir} ${SRC}/gpu/rcas/rcas.comp -o ${rcas_spv}
     DEPENDS ${SRC}/gpu/rcas/rcas.comp ${easu_dir}/ffx_a.h ${easu_dir}/ffx_fsr1.h VERBATIM)
-target_sources(gow3 PRIVATE ${dlaa_spv} ${fsr_spv} ${rcas_spv})
+target_sources(gow3 PRIVATE ${dlaa_spv} ${rcas_spv})
 foreach(lut area_tex search_tex)
     set(lut_file ${SRC}/gpu/smaa/${lut}.bin)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${lut_file})

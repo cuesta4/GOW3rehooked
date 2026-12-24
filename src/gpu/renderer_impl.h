@@ -1554,8 +1554,11 @@ struct Renderer::Impl {
         std::atomic<u32> sr_pub_bias_bits{0};  // this submission's SR bias (bit-cast float), published at its scene resolve for the parallel blocks
         std::atomic<u32> sr_render_size{0};    // last scene's w | h << 16: the bias predictor before the next resolve
         Fsr* fsr = nullptr;
-        Tex opaque, reactive;                         // FSR 3 only, at scene resolution
-        VkPipeline motion_reactive = VK_NULL_HANDLE;
+        Tex overlay;                 // scene size: the resolve before its transparents, then motion.comp's data for bloom.comp
+        Tex reactive;                // FSR 3 only, at scene resolution
+        u32 overlay_size = 0;        // width | height << 16 of both
+        bool fsr_reactive = false;   // the FSR provider takes a reactive mask
+        VkPipeline motion_overlay = VK_NULL_HANDLE, bloom = VK_NULL_HANDLE;  // dlaa/motion.comp with OVERLAY, dlaa/bloom.comp
         void* ngx = nullptr;         // dlaa.cpp's NGX state (core, entry points, parameters, feature)
         u32 out_w = 0, out_h = 0;    // display size
         int perf_quality = 5;        // NGX PerfQualityValue (DLAA keeps 5)
@@ -1573,9 +1576,17 @@ struct Renderer::Impl {
         u64 velocity_base = 0;                      // guest velocity target initialized in this submission (until the resolve)
         struct Pending {                            // the scene resolve awaiting its evaluation (scene null: none)
             const Target* scene = nullptr;
+            const Target* hdr = nullptr;            // the resolve's HDR / 8 target, when the bloom input is rebuilt from the output
             const Target* depth = nullptr;
             bool gl_clip = false;
+            bool overlay = false;                   // dlaa.overlay holds the resolve
+            float tonemap[8]{};                     // with hdr: the resolve's CB0[0..1]
         } pending;
+        struct BloomPending {                       // evaluated: hdr awaits the bright pass (hdr null: nothing to do)
+            const Target* hdr = nullptr;
+            const Target* source = nullptr;
+            float tonemap[8]{};
+        } bloom_pending;
         bool walk_resolved = false;                 // the walk passed the scene resolve: later draws record serially
         u64 resolved_base = 0;                      // the flip buffer this submission resolved the scene into (0: none yet)
         VkImageView depth_view = VK_NULL_HANDLE;     // sampled view of the resolved depth target (by base and image)
@@ -1617,15 +1628,17 @@ struct Renderer::Impl {
     u16 DlaaMotionExport(Gcn::Stage stage, u64 shader) const;
     void DlaaUnknownVelocityDraw(u64 vs, u64 ps);  // logs once per pair: a VelocityPass draw whose object motion is lost
     void DlaaEvaluate(bool can_rotate = true);
+    void DlaaBloom();                            // rebuilds the bloom input from the output, right before the bright pass
     void CommitDlaaOutput();
     // SceneResolved records the inputs. Transparencies are added before DlaaEvaluate.
-    void DlaaResolved(const Target& scene, const Target* bound, u64 db_base, bool gl_clip);
+    void DlaaResolved(const Target& scene, const Target* hdr, const Target* bound, u64 db_base, bool gl_clip,
+                      const float* tonemap);
     bool DlaaResolveDraw(const CpuRead& cpu);  // the walk: is this draw the scene resolve (record it serially)?
     // The resolve's depth: not the depth buffer but an R32F target of the scene's size among draw_rts[from..] (the
     // opaque passes write each pixel's depth there too).
     const Target* SampledDepth(size_t from, const Target& scene);
-    void SceneResolved(const Target& scene, const Target* depth, const Target* resolved_depth = nullptr, u64 db_base = 0,
-                       bool gl_clip = false);   // right after the resolve draw
+    void SceneResolved(const Target& scene, const Target* hdr, const Target* depth, const Target* resolved_depth = nullptr, u64 db_base = 0,
+                       bool gl_clip = false, const float* tonemap = nullptr);   // right after the resolve draw
     std::atomic<bool> scene_resolve_logged{false};
 
     // ---- Diagnostics: stats, notes, traced probes and exploded vertices (vk_gpu.cpp) ----

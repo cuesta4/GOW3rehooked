@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The bloom's input (the scene resolve's HDR / 8 target) rebuilt from the temporal AA output, right before the
+// bright pass: the raw target moves with the camera jitter and makes the glow of thin highlights flicker.
+// motion.comp left the light of the transparents per render pixel: the game keeps it out of the bloom.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D upscaled;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D hdrOut;
+layout(set = 0, binding = 2) uniform sampler2D overlay;
+layout(push_constant) uniform Push {
+    vec4 tm0, tm1;
+    uvec2 size;     // render size
+    uvec2 outSize;  // temporal AA output size
+};
+vec3 toLinear(vec3 s) { return mix(pow((s + 0.055) / 1.055, vec3(2.4)), s / 12.92, lessThanEqual(s, vec3(0.04045))); }
+vec3 toSrgb(vec3 l) { return mix(1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, l * 12.92, lessThanEqual(l, vec3(0.0031308))); }
+
+// The scene resolve's tone mapping, inverted. tm0 and tm1 are the resolve's CB0[0] and CB0[1]:
+// k = clamp(L * tm1.x + tm1.y), x = tm0.x * L * (tm1.w + tm1.z * k), out = color / L * x * (tm0.z + tm0.y * x) / (tm0.z * (1 + x)).
+const vec3 kLuma = vec3(0.27, 0.67, 0.06);
+vec3 inverseToneMap(vec3 c) {
+    float y = min(dot(c, kLuma), 0.9999);
+    if (y <= 1e-6) return vec3(0.0);
+    float w = tm0.y / tm0.z, d = 1.0 - y;
+    float x = w > 1e-6 ? (sqrt(d * d + 4.0 * w * y) - d) / (2.0 * w) : y / d;
+    float l = x / (tm0.x * (tm1.w + tm1.z));  // past the dark ramp (k = 1)
+    if (tm1.z != 0.0 && l * tm1.x + tm1.y < 1.0) {
+        l = x / (tm0.x * max(tm1.w, 1e-6));   // below it (k = 0)
+        float a = tm1.z * tm1.x, b = tm1.w + tm1.z * tm1.y;
+        if (l * tm1.x + tm1.y > 0.0) l = abs(a) > 1e-7 ? (sqrt(max(b * b + 4.0 * a * x / tm0.x, 0.0)) - b) / (2.0 * a) : x / (tm0.x * max(b, 1e-6));
+    }
+    // The 8-bit scene clips the channels past 1. Put part of that light back from how close the brightest one is to 1
+    // (fitted on the game's own bloom), never from the raw target: its thin highlights come and go with the jitter.
+    float clipped = clamp(max(c.r, max(c.g, c.b)) * 5.0 - 4.0, 0.0, 1.0);
+    return c * (max(l - 0.001, 0.0) / y * (1.0 + 0.5 * clipped * clipped));
+}
+
+void main() {
+    uvec2 px = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(px, size))) return;
+    vec3 added = vec3(0.0);  // averaged: over a thin highlight it moves with the jitter
+    for (int i = 0; i < 9; ++i) {
+        vec3 root = texelFetch(overlay, clamp(ivec2(px) + ivec2(i % 3, i / 3) - 1, ivec2(0), ivec2(size) - 1), 0).rgb;
+        added += root * root / 9.0;
+    }
+    uvec2 lo = px * outSize / size, hi = max((px + 1u) * outSize / size, lo + 1u);
+    vec3 sum = vec3(0.0);
+    for (uint y = lo.y; y < hi.y; ++y)
+        for (uint x = lo.x; x < hi.x; ++x)
+            sum += inverseToneMap(max(toLinear(texelFetch(upscaled, ivec2(x, y), 0).rgb) - added, vec3(0.0)));
+    uvec2 texels = hi - lo;
+    vec3 hdr = sum / float(texels.x * texels.y);
+    imageStore(hdrOut, ivec2(px), vec4(toSrgb(min(hdr * 0.125, vec3(1.0))), 1.0));  // the game reads this target as sRGB
+}

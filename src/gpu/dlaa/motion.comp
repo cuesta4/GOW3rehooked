@@ -11,10 +11,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D depthTex;
 layout(set = 0, binding = 1, rg16f) uniform image2D mvOut;
 layout(set = 0, binding = 2) uniform sampler2D objectMotion;
-#ifdef FSR_REACTIVE
-layout(set = 0, binding = 3) uniform sampler2D opaque;
+#ifdef OVERLAY
+layout(set = 0, binding = 3, rgba8) uniform image2D overlay; // in: the scene before its transparents; out: see main
 layout(set = 0, binding = 4) uniform sampler2D composited;
+#ifdef FSR_REACTIVE
 layout(set = 0, binding = 5, r8) writeonly uniform image2D reactive;
+#endif
 #endif
 layout(push_constant) uniform Push {
     mat4 reprojection; // previous view-projection times inverse of current view-projection
@@ -22,8 +24,11 @@ layout(push_constant) uniform Push {
     vec2 jitNdc;    // viewport jitter in NDC: (-2*jx/W, +2*jy/H) for a (+jx, +jy) pixel offset
     vec2 objectJitter; // current minus previous projection jitter, in NDC
     float zRemap;
-    uint hasObjects;
+    uint flags;     // 1: object motion, 2: the bloom needs the overlay
 };
+#ifdef OVERLAY
+vec3 toLinear(vec3 s) { return mix(pow((s + 0.055) / 1.055, vec3(2.4)), s / 12.92, lessThanEqual(s, vec3(0.04045))); }
+#endif
 
 vec4 objectSample(vec2 uv, float depth) {
     // The native pass rasterizes at half resolution. Reject a vector from another surface, even
@@ -53,14 +58,19 @@ vec4 objectSample(vec2 uv, float depth) {
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(size.x) || px.y >= int(size.y)) return;
+#ifdef OVERLAY
+    vec3 before = imageLoad(overlay, px).rgb, after = texelFetch(composited, px, 0).rgb;
 #ifdef FSR_REACTIVE
     // Color is already tone-mapped. Ignore alpha and keep soft particles partially reactive.
-    vec3 delta = abs(texelFetch(composited, px, 0).rgb - texelFetch(opaque, px, 0).rgb);
-    imageStore(reactive, px, vec4(min(0.9, max(delta.r, max(delta.g, delta.b)))));
+    vec3 change = abs(after - before);
+    imageStore(reactive, px, vec4(min(0.9, max(change.r, max(change.g, change.b)))));
+#endif
+    // For bloom.comp: the linear light the transparents added, as its square root.
+    if ((flags & 2u) != 0u) imageStore(overlay, px, vec4(sqrt(max(toLinear(after) - toLinear(before), vec3(0.0))), 1.0));
 #endif
     float d = texelFetch(depthTex, px, 0).x;
     vec2 uv = (vec2(px) + 0.5) / size;
-    if (hasObjects != 0) {
+    if ((flags & 1u) != 0u) {
         vec4 object = objectSample(uv, d);
         if (object.a > 0.5 && !any(isnan(object.xy)) && !any(isinf(object.xy))) {
             vec2 pixels = (objectJitter - object.xy) * size * vec2(0.5, -0.5);

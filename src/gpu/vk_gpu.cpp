@@ -979,7 +979,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         };
         const u64 vs_addr = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
         if ((ps_addr && (mode == 1 || ctx[0x203] & 0x41) && Identify(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, prep) &&
-             samples_scene()) ||
+             (samples_scene() || prep.orb_hash == kBloomBrightPassOrbHash)) ||
             (vs_addr && Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], rect_vs, prep) && samples_scene()))
             eval_scene = dlaa.pending.scene, evaluate();
     }
@@ -1085,6 +1085,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         eval_scene = dlaa.pending.scene;
         DlaaEvaluate(false);  // slots already point at the input: native AA must copy back
     }
+    if (dlaa.bloom_pending.hdr && !block_now && ps && prep.orb_hash == kBloomBrightPassOrbHash) DlaaBloom();
     // The anchor draw resolved its attachments before the evaluation: point them at the display target instead,
     // with the render area and viewport/scissor scaled to it, and the hazards on the image actually used.
     if (const Target* disp = eval_scene ? Redirected(eval_scene->base) : nullptr) {
@@ -1601,7 +1602,26 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     else if (!block_now && dlaa.mb_out_base && prep.orb_hash == kMotionBlurCompositeOrbHash && (bc0 >> 30 & 1))
         dlaa.mb_out_base = 0, RedirectChanged();
     if (scene_resolve) {
-        SceneResolved(*color[0], resolve_depth, bound_depth, resolve_db_base, gl_clip);
+        float tonemap[8]{};
+        bool has_tonemap = false;
+        if (dlaa.on && color[1] && prep.consts && ps_const_patches.empty()) {
+            const u64 base_off = prep.orb_hash == kSceneResolveOrbHash ? 0x20ull : 0ull;
+            size_t off = 0;
+            for (const Gcn::Const& c : *prep.consts) {
+                const size_t n = (c.hi - c.lo) / 4;
+                if (c.buffer && base_off >= c.lo && base_off + 32 <= c.hi) {
+                    const size_t at = off + (base_off - c.lo) / 4;
+                    if (at + 8 <= ps_table.size()) {
+                        std::memcpy(tonemap, ps_table.data() + at, sizeof(tonemap));
+                        has_tonemap = tonemap[0] > 0.f && tonemap[2] > 0.f && (tonemap[6] + tonemap[7]) > 0.f &&
+                                      std::all_of(std::begin(tonemap), std::end(tonemap), [](float v) { return std::isfinite(v); });
+                    }
+                    break;
+                }
+                off += n;
+            }
+        }
+        SceneResolved(*color[0], color[1], resolve_depth, bound_depth, resolve_db_base, gl_clip, has_tonemap ? tonemap : nullptr);
         if (!dlaa.on) SharpenScene(*color[0]);
         // SR: publish this submission's scene bias for its parallel blocks (recorded after this walk) and cache the
         // render size for the next submission's pre-resolve draws. Only when a resolve was recorded (pending set):
