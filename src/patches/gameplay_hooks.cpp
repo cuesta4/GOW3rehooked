@@ -34,6 +34,10 @@ using SoundEmitterFn = void(PS4_SYSV_ABI*)(uintptr_t);
 SoundEmitterFn original_update_sound_emitter;
 using DestroySoundEmitterFn = void(PS4_SYSV_ABI*)(uintptr_t, uintptr_t);
 DestroySoundEmitterFn original_destroy_sound_emitter;
+using UpdateMusicDeckFn = void(PS4_SYSV_ABI*)(float, uintptr_t);
+UpdateMusicDeckFn original_update_music_deck, original_stop_music;
+using PlayMusicDeckFn = void(PS4_SYSV_ABI*)(float, uintptr_t, const char*);
+PlayMusicDeckFn original_play_music_deck;
 struct CornerMotion { uintptr_t actor; __m128 offset; bool valid{}; };
 thread_local CornerMotion* corner_motion{};
 struct AirFrame { uintptr_t actor, context; __m128 offset; float weight; bool applied{}; };
@@ -86,6 +90,29 @@ void PS4_SYSV_ABI UpdateSoundEmitter(uintptr_t emitter) {
 void PS4_SYSV_ABI DestroySoundEmitter(uintptr_t manager, uintptr_t emitter) {
     StopEmitterVoices(emitter, 1, true);
     original_destroy_sound_emitter(manager, emitter);
+}
+
+// The sound job (011D9720, which nothing waits for) zeroes the voice count at emitter+0x11D and counts again while it
+// holds the Scream lock. The music manager reads it unlocked: a zero read there marks a playing deck as empty, no
+// later stop reaches its loop, and the next song plays over it (the likely cause of #201). The lock is recursive.
+struct ScreamLock {
+    ScreamLock() { Guest<void(PS4_SYSV_ABI*)()>(0x26b4f0)(); }
+    ~ScreamLock() { Guest<void(PS4_SYSV_ABI*)()>(0x26b500)(); }
+};
+
+void PS4_SYSV_ABI UpdateMusicDeck(float elapsed, uintptr_t deck) {
+    const ScreamLock lock;
+    original_update_music_deck(elapsed, deck);
+}
+
+void PS4_SYSV_ABI PlayMusicDeck(float fade, uintptr_t deck, const char* name) {
+    const ScreamLock lock;
+    original_play_music_deck(fade, deck, name);
+}
+
+void PS4_SYSV_ABI StopMusic(float fade, uintptr_t manager) {
+    const ScreamLock lock;
+    original_stop_music(fade, manager);
 }
 
 // The forge approach replaces the active WAD list. Returning to the dock bypasses LoadHds125,
@@ -532,6 +559,10 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
     original_update_sound_emitter = reinterpret_cast<SoundEmitterFn>(PrepareTrampoline(0x1d8230, update_emitter));
     original_destroy_sound_emitter =
         reinterpret_cast<DestroySoundEmitterFn>(PrepareTrampoline(0x1dbff0, destroy_emitter));
+    constexpr u8 music_deck[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xe4, 0xe0, 0xff, 0xff, 0xff};
+    original_update_music_deck = reinterpret_cast<UpdateMusicDeckFn>(PrepareTrampoline(0xc8ac0, music_deck));
+    original_play_music_deck = reinterpret_cast<PlayMusicDeckFn>(PrepareTrampoline(0xc90f0, update_emitter));
+    original_stop_music = reinterpret_cast<UpdateMusicDeckFn>(PrepareTrampoline(0xca220, music_deck));
     detours.insert(detours.end(), {
         {0x156d10, reinterpret_cast<const void*>(QueryLedgeSupport)},
         {0x597a0, reinterpret_cast<const void*>(HangContact)},
@@ -544,6 +575,9 @@ void AddGameplayHooks(Detours& detours, const Config& config) {
         {0x1db8d0, reinterpret_cast<const void*>(BindSoundDefinition)},
         {0x1d8230, reinterpret_cast<const void*>(UpdateSoundEmitter)},
         {0x1dbff0, reinterpret_cast<const void*>(DestroySoundEmitter)},
+        {0xc8ac0, reinterpret_cast<const void*>(UpdateMusicDeck)},
+        {0xc90f0, reinterpret_cast<const void*>(PlayMusicDeck)},
+        {0xca220, reinterpret_cast<const void*>(StopMusic)},
     });
     if (config.fps > 60) {
         constexpr u8 prepare_motion[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
