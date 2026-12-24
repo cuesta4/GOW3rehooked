@@ -737,6 +737,9 @@ void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, con
     // Start the cooldown only on falling pressure (jbe -> jb), or the rest of the squeeze is lost.
     patches.push_back({0x12b775, {0x0f, 0x86, 0xec, 0, 0, 0}, {0x0f, 0x82, 0xec, 0, 0, 0}});
     if (config.fps > 60) AddMotionSoundPatches(eboot, patches);
+    // 011C3470 leaves models whose bones moved less than ~0.003 units since the last frame out of the VelocityPass: too little
+    // to blur, but DLSS/DLAA/FSR need the vectors. Squared distance 1e-5 -> 0; moves that turn their blur off stay out.
+    if (UsesTemporalAA(config)) patches.push_back({0x35bac4, {0xac, 0xc5, 0x27, 0x37}, {0, 0, 0, 0}});
     AddSpinPatches(eboot, patches);
     // 011A1430 (`eop_thread`) flip label store + wakeup for GpuThread::WaitRegMem.
     {
