@@ -585,6 +585,73 @@ void AddMotionSoundPatches(Core::Module& eboot, std::vector<MemoryPatch>& patche
     patches.push_back({load, {scaled, scaled + 8}, std::move(jump)});
 }
 
+// 011B0CD0 gives each shadow caster one direction, averaged over every loaded shadow light that touches its bounding sphere.
+// A room merged into one large mesh also touches the suns of the neighboring level, which outweigh its own lights: their
+// shadow covers the room until that level unloads (the far left pillar of Aphrodite's chamber lights up at once). A light of
+// another level must reach the caster's center when a shadow light of the caster's own level touches it.
+bool PS4_SYSV_ABI ShadowLightApplies(uintptr_t scene, uintptr_t caster, uintptr_t light, const float* sphere) {
+    // The nodes of the scene (+0x28) hold a group id (+0x14), also in the headers of its objects, and its WAD (+0x28).
+    const auto wad = [scene](u16 group) {
+        auto node = *reinterpret_cast<const uintptr_t*>(scene + 0x28);
+        while (node && *reinterpret_cast<const u32*>(node + 0x14) != group) node = *reinterpret_cast<const uintptr_t*>(node);
+        return node ? *reinterpret_cast<const uintptr_t*>(node + 0x28) : 0;
+    };
+    const auto light_wad = [&](uintptr_t l) { return wad(*reinterpret_cast<const u16*>(l + 6)); };
+    const auto own = wad(*reinterpret_cast<const u16*>(caster + 0x16));
+    if (!own || light_wad(light) == own) return true;
+    const auto reaches = [sphere](uintptr_t l, float margin) {
+        const auto* const position = reinterpret_cast<const float*>(l + 0xf0);
+        const float x = position[0] - sphere[0], y = position[1] - sphere[1], z = position[2] - sphere[2];
+        const float radius = *reinterpret_cast<const float*>(l + 0x1b0) + margin;
+        return x * x + y * y + z * z <= radius * radius;
+    };
+    if (reaches(light, 0)) return true;
+    const u32 mask = *reinterpret_cast<const u32*>(caster + 0x1b0);
+    const std::span lights(reinterpret_cast<const uintptr_t*>(scene + 0x2198), *reinterpret_cast<const u32*>(scene + 0x2194));
+    return std::ranges::none_of(lights, [&](uintptr_t l) {
+        return (*reinterpret_cast<const u32*>(l + 0x20c) & mask) && reaches(l, sphere[3]) && light_wad(l) == own;
+    });
+}
+
+void AddShadowLightPatch(Core::Module& eboot, std::vector<MemoryPatch>& patches) {
+    void* page{};
+    if (eboot.memory->MapMemory(&page, guest_base, 0x4000, Core::MemoryProt::CpuReadWrite, Core::MemoryMapFlags::NoFlags,
+                                Core::VMAType::System, "gow3 shadow lights"))
+        throw std::runtime_error("Map shadow light stub");
+    // 011B15D8, `test [r15+0x20c], ecx` (light and caster masks), then je to the next light: the stub returns the same flag.
+    constexpr u64 site = 0x1b15d8;
+    const std::vector<u8> test{0x41, 0x85, 0x8f, 0x0c, 0x02, 0x00, 0x00};
+    u8 code[]{0x41, 0x85, 0x8f, 0x0c, 0x02, 0x00, 0x00,        // test [r15+0x20c], ecx
+              0x74, 0x4a,                                      // je ret
+              0x51, 0x52, 0x56, 0x41, 0x50, 0x41, 0x52,        // push rcx, rdx, rsi, r8, r10: live in the loop
+              0x48, 0x83, 0xec, 0x20,                          // sub rsp, 0x20
+              0xc5, 0xf8, 0x11, 0x1c, 0x24,                    // vmovups [rsp], xmm3: the caster's sphere
+              0xc5, 0xf8, 0x11, 0x64, 0x24, 0x10,              // vmovups [rsp+0x10], xmm4
+              0x48, 0x89, 0xd7,                                // mov rdi, rdx: the scene
+              0x48, 0x8b, 0xb5, 0xe8, 0xfb, 0xff, 0xff,        // mov rsi, [rbp-0x418]: the caster
+              0x4c, 0x89, 0xfa,                                // mov rdx, r15: the light
+              0x48, 0x89, 0xe1,                                // mov rcx, rsp
+              0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0,  // mov rax, ShadowLightApplies; call rax
+              0xc5, 0xf8, 0x10, 0x1c, 0x24,                    // vmovups xmm3, [rsp]
+              0xc5, 0xf8, 0x10, 0x64, 0x24, 0x10,              // vmovups xmm4, [rsp+0x10]
+              0x48, 0x83, 0xc4, 0x20,                          // add rsp, 0x20
+              0x41, 0x5a, 0x41, 0x58, 0x5e, 0x5a, 0x59,        // pop r10, r8, rsi, rdx, rcx
+              0x84, 0xc0, 0xc3};                               // test al, al; ret
+    constexpr size_t target = 49;
+    static_assert(sizeof(code) == 9 + 0x4a + 1);
+    const auto applies = reinterpret_cast<u64>(&ShadowLightApplies);
+    std::memcpy(code + target, &applies, sizeof(applies));
+    std::memcpy(page, code, sizeof(code));
+    const auto stub = reinterpret_cast<uintptr_t>(page);
+    if (eboot.memory->Protect(stub, 0x4000, Core::MemoryProt::CpuRead | Core::MemoryProt::CpuExec))
+        throw std::runtime_error("Protect shadow light stub");
+    const s64 out = s64(stub) - s64(guest_base + site + 5);
+    if (!std::in_range<s32>(out)) throw std::runtime_error("Shadow light stub out of rel32 range");
+    std::vector<u8> call{0xe8, 0, 0, 0, 0, 0x66, 0x90};  // call stub; nop
+    std::memcpy(call.data() + 1, &out, 4);
+    patches.push_back({site, test, std::move(call)});
+}
+
 // 011F3BB0, one step of the WAD loader per frame, stops after a tenth of the configured frame period: V-Sync below that rate
 // left it 1% of the time (#209). Give it 12 ms a frame while the game loads a save or restarts (state 0144CBB0 is 3); the
 // areas streamed during gameplay load in state 5 and keep the short step.
@@ -737,6 +804,7 @@ void AddFramePatches(Core::Module& eboot, std::vector<MemoryPatch>& patches, con
     // Start the cooldown only on falling pressure (jbe -> jb), or the rest of the squeeze is lost.
     patches.push_back({0x12b775, {0x0f, 0x86, 0xec, 0, 0, 0}, {0x0f, 0x82, 0xec, 0, 0, 0}});
     if (config.fps > 60) AddMotionSoundPatches(eboot, patches);
+    AddShadowLightPatch(eboot, patches);
     // 011C3470 leaves models whose bones moved less than ~0.003 units since the last frame out of the VelocityPass: too little
     // to blur, but DLSS/DLAA/FSR need the vectors. Squared distance 1e-5 -> 0; moves that turn their blur off stay out.
     if (UsesTemporalAA(config)) patches.push_back({0x35bac4, {0xac, 0xc5, 0x27, 0x37}, {0, 0, 0, 0}});
