@@ -18,7 +18,7 @@ public:
         selected = next.actions[0].empty() && (next.choice || !next.actions[2].empty()) ? 2 : 0;
         content = std::move(next);
         answer = Answer::Pending;
-        armed = false;
+        armed = keys_used = false;
     }
     void SetQuestion(std::string question) { content.question = std::move(question); }
 
@@ -75,6 +75,7 @@ public:
             const bool next = IsKeyPressed(ImGuiKey_RightArrow) || IsKeyPressed(ImGuiKey_DownArrow) ||
                               IsKeyPressed(ImGuiKey_D) || IsKeyPressed(ImGuiKey_S);
             if (previous != next) {
+                keys_used = true;
                 constexpr int count = int(std::size(buttons));
                 do { selected = (selected + (next ? 1 : -1) + count) % count; } while (!*buttons[selected].label);
             }
@@ -111,7 +112,7 @@ public:
             if (armed && (IsKeyPressed(b.pad, false) || confirm || shortcut ||
                           (IsMouseClicked(ImGuiMouseButton_Left) && rect.Contains(GetIO().MousePos))))
                 chosen = b.result;
-            if (focused) {
+            if (focused && keys_used) {
                 rect.Expand(label_size * 0.3f);
                 list->AddRect(rect.Min, rect.Max, UI::Fade(UI::Theme::GoldBronze, 0.65f), label_size * 0.15f);
             }
@@ -129,7 +130,7 @@ public:
 private:
     Content content;
     int selected{};
-    bool armed{};
+    bool armed{}, keys_used{}; // the focus outline shows only once the keyboard moves it
 };
 Layer layer;
 bool visible{};
