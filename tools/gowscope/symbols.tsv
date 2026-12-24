@@ -25,6 +25,7 @@
 010c9490	UpdateMusicManager	Per-frame update of the music manager at 0144E6D0; current deck index at +0x130
 010c9f20	PlayMusic	Script natives 0x19/0x24/0x25. 0x24 leaves the other deck playing (#201)
 010ca220	StopMusic	Script native 0x1A. Fades out both decks, skips decks marked empty (#201)
+010cab30	RestoreMusicManager	Restores both music decks from the save
 010cb650	SelectMotionAnimation	Updates the selector index even if the selected move cannot play (#156)
 010cb8a0	AdvanceMotionAnimation	Reads the current clip ratio and applies queued transitions that reach their threshold (#156)
 010e1810	DispatchMoveEvents	Dispatches timed move events. The call at 010E22CF queues SND_PUSHBLOCK_Rotate on the pillar (#153).
@@ -79,6 +80,7 @@
 011d8230	UpdateSoundEmitter	Retains entries with sound flags +0x3D bit 0 and starts a new Scream handle when the previous one ends (#153)
 011d9720	SoundContextProcessServer	Async job, never waited for, updates emitters under the Scream lock (#201)
 011db8d0	BindSoundDefinitionToBank	Writes the Scream bank pointer and copies the bank's repeat flag to sound definition +0x3D bit 0 (#153)
+011db9e0	RelocateSoundBank	On WAD unload, moves a bank to its duplicate in another loaded WAD and remaps emitter entries through 011D9580 (#201)
 011dbff0	SoundEmitterManagerDestroy	Calls DestroySoundEmitter and frees the emitter (#161)
 011dd2b0	UpdateStreamPrebuffers	sndPreBuffer slots at 0252F420: 1 opening, 2 ready, 3 claimed, 4/5 playing. Rebuffers on end when def+0x3d bit 3 is set
 011dea90	OpenStreamPrebuffer	Opens a paused stream for a sndPreBuffer slot
@@ -107,6 +109,8 @@
 01245be0	ScreamPlayBankSound	Starts a sound by bank and index and returns its handle (#153)
 01245dc0	ScreamStopSound	Stops a Scream sound handle, mode 0 or 1
 01247cf0	ScreamBankSoundLoopFlag	Reads bit 0 of the bank entry's 16-bit flags. OLY900 index 64 has this bit set (#153).
+01248680	ScreamPlayBlockSound	Returns 0 when the bank is locked or a voice limit is reached (#201)
+01249320	ScreamRelocateBank	Locks the bank (+0x15 bit 2) and queues its move. Voices of the bank cannot start until it ends (#201)
 0126b4f0	ScreamLock	Recursive mutex, released by 0126B500
 012b13e0	UpdateSynchronizedActor	Alternate actor update for motion flags & 0x2000. Requires actor+0x240 to resolve to the sync partner (#156)
 012b66c0	HandleActorDamageMessage	Message 0x2730 applies 10000 damage and 0x272A takes the amount from message+4.

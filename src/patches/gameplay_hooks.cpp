@@ -100,13 +100,27 @@ struct ScreamLock {
     ~ScreamLock() { Guest<void(PS4_SYSV_ABI*)()>(0x26b500)(); }
 };
 
+// Unloading a WAD locks its sound bank while the copy in another loaded WAD takes over, and no voice of it can start
+// (01248680 returns 0). A loop queued then stays in the emitter to try again, but 011D8230 does not count it. The deck
+// would be emptied and the loop would start later with nothing left to stop it. Count what is still queued.
+void CountQueuedMusic(uintptr_t deck) {
+    const auto emitter = *reinterpret_cast<const uintptr_t*>(deck + 8);
+    auto& voices = *reinterpret_cast<s8*>(emitter + 0x11d);
+    for (auto node = *reinterpret_cast<const uintptr_t*>(emitter + 0x98); voices <= 0 && node != emitter + 0x98;
+         node = *reinterpret_cast<const uintptr_t*>(node)) {
+        if (*reinterpret_cast<const uintptr_t*>(node + 0x18)) voices = 1;
+    }
+}
+
 void PS4_SYSV_ABI UpdateMusicDeck(float elapsed, uintptr_t deck) {
     const ScreamLock lock;
+    CountQueuedMusic(deck);
     original_update_music_deck(elapsed, deck);
 }
 
 void PS4_SYSV_ABI PlayMusicDeck(float fade, uintptr_t deck, const char* name) {
     const ScreamLock lock;
+    CountQueuedMusic(deck);
     original_play_music_deck(fade, deck, name);
 }
 
