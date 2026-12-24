@@ -6,7 +6,7 @@
 
 ![God of War III Rehooked title menu](assets/screenshots/title-menu.png)
 
-GOW3rehooked lets you play God of War III Remastered on Windows and Linux PCs. The same developer who created the original GOW3 build for shadPS4 made it with a lot of love, care and obsession for performance.
+GOW3rehooked runs God of War III Remastered on Windows and Linux PCs. Made by the developer of the original GOW3 build for shadPS4, with a focus on performance.
 
 No game code or assets are included. You need your own copy of the game.
 
@@ -19,13 +19,9 @@ No game code or assets are included. You need your own copy of the game.
 </p>
 
 > [!IMPORTANT]
-> GOW3rehooked is independent from shadPS4. Please don't take questions or bug reports about it to the shadPS4 developers. Use the [Issues](../../issues) page of this repository.
-
-<br>
+> GOW3rehooked is independent from shadPS4. Send questions and bug reports to [Issues](../../issues) here, not to the shadPS4 developers.
 
 [Requirements](#requirements) | [Installation](#installation) | [Performance](#performance) | [Features](#features) | [Settings](#settings) | [Troubleshooting](#troubleshooting) | [Opening issues](#opening-issues) | [Credits](#credits) | [License](#license)
-
-<br>
 
 ## Requirements
 
@@ -33,30 +29,28 @@ No game code or assets are included. You need your own copy of the game.
 
 | Component | Requirement |
 | --- | --- |
-| Operating system | Windows 10 or 11, or Linux x86-64 |
-| Intel CPU | 4th-generation Core (Haswell) or newer for the standard build. |
-| AMD CPU | Ryzen 1000 or newer for the standard build. |
-| AMD GPU | Radeon RX 5300 (RDNA 1) or newer. Vega and Polaris: experimental. |
-| AMD driver on Linux | **Mesa RADV 26.2 or newer** with `VK_KHR_maintenance5`. |
-| NVIDIA GPU | GeForce GTX 950 or newer. |
-| Intel GPU | UHD Graphics: experimental. Arc and Xe: untested. |
-| Memory | 16 GB of RAM recommended |
-| Game | God of War III Remastered, European (CUSA01715) or American (CUSA01623) release, updated to version 1.02 |
+| OS | Windows 10/11 or Linux x86-64 |
+| Intel CPU | 4th-gen Core (Haswell)+ (standard build) |
+| AMD CPU | Ryzen 1000+ (standard build) |
+| AMD GPU | Radeon RX 5300 (RDNA 1)+; Vega/Polaris experimental |
+| AMD driver (Linux) | **Mesa RADV 26.2+** with `VK_KHR_maintenance5` |
+| NVIDIA GPU | GeForce GTX 950+ |
+| Intel GPU | UHD Graphics experimental; Arc/Xe untested |
+| Memory | 16 GB RAM recommended |
+| Game | God of War III Remastered, EU (`CUSA01715`) or US (`CUSA01623`), v1.02 |
 
-The standard build requires an x86-64-v3 CPU (including AVX2, BMI1/2, FMA, F16C, LZCNT and MOVBE). Six cores or more are recommended.
+Standard builds require x86-64-v3 (AVX2, BMI1/2, FMA, F16C, LZCNT, MOVBE); 6+ cores are recommended. The experimental AVX1 build targets older CPUs with the same GPU requirements. If you hit problems with it, [report an issue](#reporting-bugs).
 
-The experimental AVX1 build may work on some CPUs older than 4th-generation Intel Core or AMD Ryzen 1000. The same GPU requirements apply. Feel free to [report any issues](#reporting-bugs).
-
-The renderer requires Vulkan 1.3 with depth clip control, push descriptors, conditional rendering, sparse buffer residency and min/max sampler filtering, and uses shader objects where the driver has them. Experimental fallbacks support older GPUs without them (AMD Vega/Polaris, Intel UHD Graphics; Arc/Xe untested, but should also work). Please update to the latest drivers.
+The renderer requires Vulkan 1.3 (depth clip control, push descriptors, conditional rendering, sparse buffer residency, min/max sampler filtering) and uses shader objects when available. Experimental fallbacks cover older GPUs without these features (Vega/Polaris, Intel UHD; Arc/Xe untested, should work). Keep your drivers up to date.
 
 ## Installation
 
-Only use the AVX1 build if your CPU doesn't meet the requirements for the standard build.
+Use the AVX1 build only if your CPU doesn't meet the standard requirements.
 
 ### Windows
 
-1. Download `GOW3rehooked-Windows-x86_64.zip` (standard) or `GOW3rehooked-Windows-x86_64-AVX1.zip` (AVX1) from the [Releases](../../releases/latest) page.
-2. Extract the ZIP into the game folder, next to `eboot.bin`:
+1. Download `GOW3rehooked-Windows-x86_64.zip` (standard) or `GOW3rehooked-Windows-x86_64-AVX1.zip` (AVX1) from [Releases](../../releases/latest).
+2. Extract next to `eboot.bin`:
 
    ```text
    God of War III\
@@ -67,54 +61,56 @@ Only use the AVX1 build if your CPU doesn't meet the requirements for the standa
    ├── gow3.exe
    ├── gow3_debug.cmd
    ├── licenses\
-   └── _rehooked_\      shader recipes, upscaler libraries and Controller Display images
+   └── _rehooked_\      shader recipes, upscaler libraries, controller diagrams
    ```
 
 3. Run `gow3.exe`. The first few launches may show the [shader preparation screen](#shaders-prepared-in-advance).
-4. Choose your settings under Rehooked in the title menu.
+4. Configure options under **Rehooked** in the title menu.
 
-Windows releases check for updates at startup. Choose **Yes** to install the same CPU variant and reopen the game, or **No** to skip that release. To see the offer again, delete `_rehooked_/settings/skipped-release.txt`. The previous `gow3.exe` is kept as `gow3.update.old`.
+On startup, the game checks for updates. **Yes** installs the same CPU variant and restarts (the old exe is saved as `gow3.update.old`). **No** skips that release; delete `_rehooked_/settings/skipped-release.txt` to be prompted again.
 
 ### Linux
 
 > [!IMPORTANT]
-> AMD Radeon users must update to **Mesa RADV 26.2 or newer**.
+> AMD Radeon users must use **Mesa RADV 26.2 or newer**.
 
-1. Download `GOW3rehooked-Linux-x86_64.zip` (standard) or `GOW3rehooked-Linux-x86_64-AVX1.zip` (AVX1) from the [Releases](../../releases/latest) page.
-2. Extract the ZIP into the game folder, next to `eboot.bin`.
-3. Run `./gow3.AppImage`.
+1. Download `GOW3rehooked-Linux-x86_64.zip` (standard) or `GOW3rehooked-Linux-x86_64-AVX1.zip` (AVX1) from [Releases](../../releases/latest).
+2. Extract next to `eboot.bin` and run `./gow3.AppImage`.
 
-On startup, release AppImages offer to install the latest version for your CPU variant. Choose **Yes** to update both AppImages and restart, or **No** to skip that release. The previous game AppImage is kept as `gow3.AppImage.old`. To see a skipped release again, delete `_rehooked_/settings/skipped-release.txt` from the game folder.
+On startup, the game offers updates for your CPU variant. **Yes** updates both AppImages and restarts (`gow3.AppImage.old` keeps the previous one). **No** skips that release; delete `_rehooked_/settings/skipped-release.txt` to be prompted again.
 
-If your extractor dropped the executable bits, run `chmod +x gow3*.AppImage`. On systems without FUSE, run `APPIMAGE_EXTRACT_AND_RUN=1 ./gow3.AppImage`. For [diagnostics](#reporting-bugs), use `./gow3_debug.AppImage` with the same prefix if needed.
+- Missing executable permissions: `chmod +x gow3*.AppImage`.
+- No FUSE: `APPIMAGE_EXTRACT_AND_RUN=1 ./gow3.AppImage`.
+- Diagnostics: `./gow3_debug.AppImage` (with the same prefix if needed).
 
-For a source build, use Clang and LLD, a C++23 standard library such as libstdc++ 14, CMake, Ninja, NASM, Vulkan headers 1.4.328 or newer, `glslc`, shaderc, glslang, SPIRV-Tools, and libunwind. The [workflow](.github/workflows/windows.yml) lists the Ubuntu 24.04 packages. Run `bash build-fast.sh --release`, then `build-fast/Linux/Release/bin/gow3 --game-dir /path/to/game`. Add `--ivy-bridge` to build for AVX1.
+**Building from source:** requires Clang, LLD, a C++23 stdlib (e.g. libstdc++ 14), CMake, Ninja, NASM, Vulkan headers 1.4.328+, `glslc`, shaderc, glslang, SPIRV-Tools, and libunwind (Ubuntu 24.04 packages are listed in [`.github/workflows/windows.yml`](.github/workflows/windows.yml)). Run `bash build-fast.sh --release`, then `build-fast/Linux/Release/bin/gow3 --game-dir /path/to/game` (add `--ivy-bridge` for AVX1).
 
 ### Important files
 
-The game stores its settings, saves and diagnostics in `_rehooked_`:
+All user data and logs live in `_rehooked_/`:
 
 | Path | Contents |
 | --- | --- |
-| `settings/config.cfg` | Your Rehooked settings. See [Tools](#tools) for the in-game reset. |
-| `saves/` | Your saves and trophies |
-| `shader_cache/` | Translated shaders, and the shader recipes from the ZIP, which grow as you play |
-| `textures/R_UI.PROMPTS.WAD` | Cache for the [3D interaction prompts](#3d-interaction-prompts) |
-| `textures/*.png` | The [Controller Display](#3d-interaction-prompts) illustrations |
-| `dlls/` | The DLSS and FSR libraries, see [Image quality](#image-quality) |
-| `gow3.log` | A log, which grows with every launch |
-| `GOW3-F9-<date>_<time>.zip` | One F9 press in a debug launcher run, see [Reporting bugs](#reporting-bugs) |
-| `GOW3-glitch-<date>_<time>.zip` | A glitch the debug launcher collected by itself |
-| `GOW3-session-<date>_<time>.zip` | Diagnostics of a debug launcher run, written when the game closes normally |
-| `GOW3-crash-<date>_<time>.dmp` | Windows crash dump, see [Reporting bugs](#reporting-bugs) |
+| `settings/config.cfg` | Rehooked settings (reset via [Tools](#tools)) |
+| `saves/` | Saves and trophies |
+| `shader_cache/` | Translated shaders and bundled recipes (grows as you play) |
+| `textures/R_UI.PROMPTS.WAD` | Cache for [3D interaction prompts](#3d-interaction-prompts) |
+| `textures/*.png` | Custom controller diagram images |
+| `dlls/` | DLSS and FSR libraries |
+| `screenshots/` | **F12** screenshots |
+| `gow3.log` | Log (appends on every launch) |
+| `GOW3-F9-<date>_<time>.zip` | F9 debug capture ([Reporting bugs](#reporting-bugs)) |
+| `GOW3-glitch-<date>_<time>.zip` | Auto-captured glitch from a debug run |
+| `GOW3-session-<date>_<time>.zip` | Debug session archive (written on normal exit) |
+| `GOW3-crash-<date>_<time>.dmp` | Windows crash dump |
 
-A ZIP larger than 24 MB is split into `.part1.zip`, `.part2.zip` and so on.
+ZIPs over 24 MB are split into `.part1.zip`, `.part2.zip`, and so on.
 
-To update, extract the new ZIP over the old files and let it replace them. Your settings, saves and translated shaders are not in the ZIP and stay as they are. To uninstall, delete `gow3.exe` and `gow3_debug.cmd` (or the two AppImages) and `licenses`, and `_rehooked_` as well if you don't want to keep your saves.
+**Manual update:** extract the new ZIP over the old files and overwrite. Settings, saves, and translated shaders are kept. **Uninstall:** delete `gow3.exe` and `gow3_debug.cmd` (or both AppImages) and `licenses`, plus `_rehooked_` if you don't want to keep your saves.
 
 ## Performance
 
-Performance is the main goal of the project. Both screenshots show the same scene on a Ryzen 5 5600 with an RTX 3060. At 4K the graphics card sets the frame rate. At 480p it no longer does, so the second number shows what the processor can deliver.
+Same scene on a Ryzen 5 5600 and RTX 3060. At 4K the GPU sets the limit; at 480p the CPU does.
 
 <table>
   <tr>
@@ -131,74 +127,53 @@ Performance is the main goal of the project. Both screenshots show the same scen
 
 ### Resolution and frame rate
 
-The game can render at resolutions from 480p up to 5120x2880, with 1080p as the PS4 original. The higher, the heavier. The frame rate can be 30, 40, 60, 120, 144, 180, 240 or 480 FPS, with deltatime.
-
-The game supports 16:9, 16:10, 21:9, 32:9, 4:3 and 5:4. Wider screens show more of the scene. On ultrawide, menus and HUD elements such as the combo rating and the Photo Mode HUD stay near the screen edges.
+- Resolutions from 480p up to 5120x2880 (16:9) and 7680x2160 (32:9); PS4 original is 1080p.
+- Frame rates: 30, 40, 60, 120, 144, 180, 240, or 480 FPS with deltatime.
+- Aspect ratios: 16:9, 16:10, 21:9, 32:9, 4:3, and 5:4. Wider ratios show more of the scene while keeping menus and HUD (such as combo rating and Photo Mode) near the edges.
 
 ### Image quality
 
-The game's default is 2x MSAA and trilinear texture filtering. You can go up to 4x MSAA or turn it off for better performance. For textures, you can use 4x to 16x anisotropic filtering in place of the original trilinear.
+Besides the standard MSAA, anisotropic filtering, anti-aliasing, sharpening, scaling, and post-processing toggles in [Settings](#settings), the game supports two temporal upscalers:
 
-From the title menu, open **Rehooked → Rendering → Anti-Aliasing** to choose SMAA for the 3D scene, CMAA2 or Fast Adaptive AA for the finished image, or SMAA + FAAA to apply both SMAA and Fast Adaptive AA.
+- **DLSS** (NVIDIA RTX): renders the 3D scene below target resolution and reconstructs it; **DLAA** stays at target resolution.
+- **FSR** (AMD Vulkan): on Windows, **Auto** selects FSR 4 on supported GPUs and FSR 3.1 elsewhere. Because AMD ships no Linux binary, the Linux build compiles in FSR 3.1.4 from [FidelityFX SDK v1.1.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4). The active version is logged in `_rehooked_/gow3.log`.
 
-**Rendering → Upscaler** replaces MSAA and Anti-Aliasing with a temporal upscaler, and those two rows then show its **Quality Mode** and its **Preset** (DLSS) or **Version** (FSR):
-
-- **DLSS** (NVIDIA RTX) renders the 3D scene below the selected resolution and reconstructs it up to it; its **DLAA** mode stays at the selected resolution.
-- **FSR** uses AMD's Vulkan upscaler. On Windows, with Version on Auto, the SDK picks FSR 4 on supported hardware and FSR 3.1 elsewhere. AMD ships no Linux library, so the Linux build has FSR 3.1.4 compiled in from the [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4) source. Check `_rehooked_/gow3.log` for the active version.
-
-The releases ship the upscaler libraries in `_rehooked_/dlls`: NVIDIA's DLSS library from the [DLSS SDK](https://github.com/NVIDIA/DLSS) (`nvngx_dlss.dll` on Windows, `libnvidia-ngx-dlss.so` on Linux) and, on Windows, AMD's signed `amd_fidelityfx_upscaler_vk.dll` from the [FSR SDK 2.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0). To try another DLSS version, replace the file there. Without its library, an upscaler turns off and the game keeps the selected resolution and MSAA setting.
-
-**Rehooked → Effects** toggles **Motion Blur**, **Depth of Field**, **Bloom**, and **Lighter Particles**. All four are on by default and changes apply immediately. Bloom stays on in the game's menus to keep text legible.
-
-When the game's resolution and your monitor's differ, the image needs to be resized. You can use bilinear scaling (faster) or FSR 1 to enlarge and Lanczos 2 to shrink (better).
+Upscaler libraries ship in `_rehooked_/dlls`: `nvngx_dlss.dll` / `libnvidia-ngx-dlss.so` from the [DLSS SDK](https://github.com/NVIDIA/DLSS) (swap the file to try another version) and, on Windows, signed `amd_fidelityfx_upscaler_vk.dll` from [FSR SDK 2.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0). If a library is missing, the upscaler turns off and falls back to your selected resolution and MSAA.
 
 ### Shaders prepared in advance
 
-A shader is a small program the graphics card runs to draw a surface or an effect. The game's shaders were written for the PS4's GPU, so each one has to be translated before your graphics card can run it. Emulators usually translate a shader the first time the game needs it, in the middle of gameplay, and that pause is the familiar shader stutter.
+PS4 GPU shaders must be translated for your PC's GPU. Doing that during gameplay causes stutter.
 
-GOW3rehooked translates the game's shaders before gameplay instead, behind a progress screen at startup. This mode is called AOT (ahead of time) and is the default. The work is spread over up to four launches, so the first one isn't a long wait, and the results are saved for the next launches. The ZIP brings recipes for every shader variant met in a complete playthrough, and the first launch prepares all of them before the rest. On the experimental fallbacks for older GPUs, the same screen also prepares the graphics pipelines, a longer step on weak GPUs.
+**AOT** (default) translates them ahead of time behind a startup progress screen, split across up to four launches and cached on disk. The ZIP includes recipes for a full playthrough, prepared on the first launch ahead of the rest. On experimental fallbacks for older GPUs, this step also builds graphics pipelines (slower on weak GPUs). Some updates trigger a rebuild.
 
-After some updates, you'll see the preparation screen again while the game rebuilds its shader cache.
+**JIT** translates shaders on first use. Under AOT it stays on as a fallback for anything missed, or it can run alone. Hold Esc, Circle (PlayStation), or B (other gamepads) on the preparation screen to skip it and restart once in JIT-only mode.
 
-JIT (just in time) translates a shader when the game first needs it. With AOT it stays active as a safety net for any shader the preparation didn't catch, so nothing goes missing. It can also be used alone, with no preparation screen. Holding Esc, Circle (PlayStation controllers) or B (other gamepads) on the preparation screen skips it, and the game then restarts once with JIT alone.
-
-On GPUs that support fast pipeline linking, the renderer builds new graphics pipelines quickly during play. It records the pipelines it encounters so that the next AOT preparation after restarting can optimize them.
-
-Both modes are described under [Settings](#settings).
+On GPUs with fast pipeline linking, new pipelines are built quickly during play and saved for the next AOT pass to optimize. See [Settings](#settings) for the toggles.
 
 <p align="center"><img src="assets/screenshots/shader-preparation.png" alt="Shader preparation screen with a progress bar and a hold-to-skip prompt" width="80%"></p>
 
 ### Controls and Extras
 
-You can play with a gamepad or with keyboard and mouse. From the title menu or during play, open **Options → Controls → Remap Controls** to change bindings. **Tools**, **Cheats and Patches**, and **Help** open directly from **Options**.
+Play with a gamepad or keyboard and mouse. Open **Options → Controls → Remap Controls** to rebind inputs. [**Tools**](#tools), **Cheats and Patches**, and **Help** open directly from **Options**.
 
-- [**Tools**](#tools) schedules shader compilation, imports saves, restores the default Rehooked settings and, on Windows, compresses the game files.
-- **Controls** remaps the gamepad and the keyboard and mouse. **Single Button Dodge** adds a Dodge action: press it while moving to evade in that direction, or at rest to evade backward, instead of flicking the right stick. It can share a button or key with another action, such as R3. **Photo Mode** can be mapped to any button or key. **Keep Mouse Cursor Hidden** hides the cursor in the game window even while the mouse moves.
-- **Cheats and Patches** holds cheats. They apply as soon as you change them and stay as you left them for the next launch.
-- **Help** explains each Rehooked setting.
+- **Controls:** remap gamepad buttons (including Xbox Guide and PlayStation PS) and keyboard/mouse. **Single Button Dodge** dodges in your move direction (or backward at rest) instead of flicking the right stick, and can share a button such as R3. **Photo Mode** is bindable. **Keep Mouse Cursor Hidden** hides the cursor even while moving.
+- **Cheats and Patches:** off by default; changes apply immediately and save automatically.
+- **Help:** describes each Rehooked setting, control, and tool.
+- **Menu navigation:** W/↑, S/↓, Page Up/Down (switch tabs), Enter/Space (confirm), Esc (back). The D-pad also navigates Controls and save lists. Button prompts match DualShock 3/4 and DualSense, or Xbox for other controllers.
+- **Vibration and background:** **Options → Game Settings → Vibration** (0%-100%, default 100%) and **Controller in Background**; **Options → Audio → Silence on Background**.
 
-You can also bind the Xbox Guide button or the PlayStation PS button.
-
-Press **W** or **↑** to move up and **S** or **↓** to move down. Use **Page Up** and **Page Down** to switch tabs, **Enter** or **Space** to confirm, and **Esc** to go back. You can also use the D-pad to move through the Controls and save lists.
-
-The added screens show PlayStation symbols for a DualShock 3, DualShock 4 or DualSense, and Xbox-style buttons for other gamepads.
-
-Open **Options → Game Settings → Vibration** to adjust the controller's vibration with the game's slider, from 0% (off) to 100% (default). Turn on **Options → Audio → Silence on Background** to mute the game while its window is in the background.
-
-| Option | What it does |
+| Cheat | Effect |
 | --- | --- |
-| Infinite Health | Kratos's health stays full. |
-| Infinite Magic | The magic meter stays full. |
-| Infinite Item Meter | The item meter stays full: the Bow of Apollo, the Head of Helios and the Boots of Hermes never run dry. |
-| Infinite Rage of Sparta | The Rage of Sparta meter stays full. |
-| Max Red Orbs | Red orbs stay at the maximum, so every upgrade can be bought. |
-| Infinite Double Jumps | Kratos can jump again in the air as many times as you like. |
-| Unlock Chaos Difficulty | Chaos can be chosen in New Game without finishing the game first. |
-| Automatic QTE | Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations. |
+| Infinite Health | Full health |
+| Infinite Magic | Full magic meter |
+| Infinite Item Meter | Bow of Apollo, Head of Helios, and Boots of Hermes never deplete |
+| Infinite Rage of Sparta | Full Rage of Sparta meter |
+| Max Red Orbs | Max red orbs for all upgrades |
+| Infinite Double Jumps | Unlimited air jumps |
+| Unlock Chaos Difficulty | Unlocks Chaos in New Game without beating the game |
+| Automatic QTE | Auto-completes presses, mash, holds, and stick rotations |
 
-Cheats are off by default.
-
-Thanks to the people involved in developing, researching and porting these cheats and patches: **SpartanPort**, **Celogamez** and **MayankS-Code**.
+Cheats and patches credits: **SpartanPort**, **Celogamez**, and **MayankS-Code**.
 
 <table>
   <tr>
@@ -215,48 +190,45 @@ Thanks to the people involved in developing, researching and porting these cheat
 
 #### 3D interaction prompts
 
-In **Options → Controls → Remap Controls**, **Controller Prompts** defaults to **AUTO**, which switches prompts as you play. Choose **PLAYSTATION**, **XBOX** or **PC** to always show that style. The PC prompts show your assigned keys and mouse buttons. The setting also applies to Rehooked's menu hints and is saved for the next launch.
+Under **Options → Controls → Remap Controls**, **Controller Prompts** lets you pick **AUTO** (default, switches to the device you're using), **PLAYSTATION**, **XBOX**, or **PC** (shows your bound keys and mouse buttons). It also controls the hints in Rehooked's menus and generates prompts from your game files on first launch.
 
-Rehooked builds the new prompts from your game files on first launch.
-
-**Controller Display** follows the same saved setting. In **AUTO**, using a different device switches the buttons and center illustration together, even while the screen is open. The ZIP includes these illustrations in `_rehooked_/textures/`, and you can replace any of them with your own transparent PNG. Rehooked fits each one into the original frame.
+You can replace the controller diagram images in `_rehooked_/textures/` with your own transparent PNGs (loaded at launch, resized to fit):
 
 | File | Used for |
 | --- | --- |
-| `keyboard.png` | Keyboard and mouse, or forced PC |
+| `keyboard.png` | Keyboard/mouse, or forced PC |
 | `xbox_one.png` | Xbox One |
 | `xbox_series.png` | Xbox 360, Xbox Series, generic gamepads, or forced Xbox |
 | `dualsense.png` | DualSense, or forced PlayStation |
-| `switch_pro.png` | Switch Pro in Auto mode. Button prompts still use the Xbox layout. |
+| `switch_pro.png` | Switch Pro in AUTO (keeps Xbox button icons) |
 
-In Auto, DualShock controllers keep the original illustration. Either Xbox image can cover both variants. If no matching image loads, the game uses the original. PNG files are read at launch.
+In **AUTO**, DualShock controllers keep the game's original diagram. Either Xbox PNG covers both models, and missing images fall back to the original.
 
 #### Tools
 
 | Option | What it does |
 | --- | --- |
-| Compile shaders | Choose **Schedule compilation** to start an AOT shader preparation pass on the next launch, including when your saved shader mode is JIT. |
-| Import saves | Choose **Choose source** to import saves from shadPS4 or SpartanPort. Open the overlay through **Options** on the title menu to use this feature. |
-| Reset settings | Choose **Reset to defaults** and confirm to restart with the default Rehooked settings, including vibration, cheats and patches. You can resume from your existing saves. |
-| Compress game files | Windows only, on an NTFS drive. Choose **Compress or restore** to shrink the game folder with Windows' own file compression, about 10 GB less for the full game, or to restore its normal size. `_rehooked_` is left alone. Files replaced later, for example by an update, stay at their normal size until you compress again. |
+| Compile shaders | **Schedule compilation** runs an AOT pass on next launch, even if your mode is JIT. |
+| Import saves | **Choose source** imports saves from shadPS4 or SpartanPort (open **Options** from the title menu). |
+| Reset settings | **Reset to defaults** restarts with default Rehooked settings, including vibration, cheats, and patches. Saves are kept. |
+| Compress game files | Windows NTFS only. **Compress or restore** shrinks the game folder (~10 GB saved) with Windows file compression, leaving `_rehooked_` untouched, or restores it. Replaced files (such as updates) stay uncompressed until run again. |
 
 ### Trophies
 
-The game's 35 trophies unlock as you play, each with a notification. From the title menu, open **Treasures → Trophies** to see which ones you have.
+All 35 trophies unlock with notifications. View them under **Treasures → Trophies**.
+
+### Screenshots
+
+**F12** saves a PNG screenshot (menus included) to `_rehooked_/screenshots`. With HDR10 on, screenshots are saved in SDR.
 
 ### Menus and saves
 
-Continue appears above New Game once you have a save and directly loads the latest. The game originally has 32 manual save slots. GOW3rehooked raises that to 64. The save and load screens let you duplicate or delete saves. Open Save Folder opens the selected save in your file manager.
-
-On first launch, GOW3rehooked offers to import existing saves from **shadPS4** or **SpartanPort**. It recognizes both American (`CUSA01623`) and European (`CUSA01715`) save folders. To import later, choose **Options → Tools → Import saves** from the title menu.
-
-If the automatic search doesn't find your saves, extract any ZIP you have and choose the `CUSA…` folder, its parent, or a save slot directly inside it. Select the source that made the saves. SpartanPort exports pair each slot with a `<slot>.sce_sys` folder.
-
-If you import a different autosave, the previous one is kept as `AUTOSAVE - OLD` with a numbered suffix if needed. Other saves with the same slot name are skipped. Look for `Save import:` in `_rehooked_/gow3.log` for rejection reasons.
-
-The Rehooked menus, save and load dialogs, and startup screens follow the game's text language. Set it in the game's Options menu.
-
-The opening logos can be skipped, and so can any video or cutscene, by pressing Cross.
+- **Continue** appears above New Game once a save exists and loads the latest.
+- Manual save slots are increased from 32 to **64**, with duplicate, delete, and **Open Save Folder**.
+- First launch offers to import saves from **shadPS4** or **SpartanPort** (US `CUSA01623` / EU `CUSA01715`); later use **Options → Tools → Import saves**. If auto-search misses them, extract any ZIP, select the `CUSA…` folder, its parent, or a slot inside, and pick the matching source. SpartanPort pairs each slot with a `<slot>.sce_sys` folder.
+- Importing a different autosave backs up the old one as `AUTOSAVE - OLD` (with a numbered suffix if needed). Other conflicting slot names are skipped; check `Save import:` in `_rehooked_/gow3.log`.
+- Rehooked menus, save/load dialogs, and startup screens follow the game's text language (set in game **Options**).
+- Opening logos, videos, and cutscenes can be skipped with Cross.
 
 <table>
   <tr>
@@ -271,67 +243,68 @@ The opening logos can be skipped, and so can any video or cutscene, by pressing 
 
 ## Settings
 
-Defaults are in bold.
+Defaults are in **bold**. Display, Rendering, Effects, and Other live under **Rehooked** in the title menu; changes that aren't immediate prompt a restart when you leave the menu.
 
 ### Display
 
-| Option | Choices | What it does |
+| Option | Choices | Notes |
 | --- | --- | --- |
-| Display Mode | Windowed, **Borderless**, Exclusive | Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest. |
-| HDR10 | **Off**, On | Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display. |
-| Paper White | **Auto** (Windows), 80–500 nits | How bright the game's white is in HDR10. Auto follows the SDR content brightness set in Windows. Higher values make the whole picture brighter; highlights still stop at the display's peak. |
-| Frame Rate | 30, 40, **60**, 120, 144, 180, 240, 480 FPS | The game runs at any of these rates with deltatime. Higher FPS needs more CPU and GPU power. |
-| VRR | **Off**, On | For G-SYNC and FreeSync displays, in full screen. The display runs at its highest refresh rate and follows the game FPS. |
-| VSync | **FIFO**, Mailbox, Off | FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless. |
-| NVIDIA Reflex | **Off**, On | Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex. |
+| Display Mode | Windowed, **Borderless**, Exclusive | Windowed opens maximized and resizable. Borderless uses desktop resolution and refresh rate. Exclusive picks the closest mode holding the game resolution (up to desktop) and closest refresh to your FPS (highest with VRR). |
+| HDR10 | **Off**, On | Maps SDR to HDR10 using Windows' reported brightness; requires HDR enabled for the display. |
+| Paper White | **Auto** (Windows), 80-500 nits | Game white level in HDR10. Auto follows Windows' SDR content brightness. Higher brightens the image without exceeding peak. |
+| Frame Rate | 30, 40, **60**, 120, 144, 180, 240, 480 FPS | Uses deltatime. Higher targets need more CPU and GPU power. |
+| VRR | **Off**, On | G-SYNC/FreeSync in full screen; the display runs at max refresh and tracks game FPS. |
+| VSync | **FIFO**, Mailbox, Off | FIFO waits (no tearing, most lag). Mailbox waits (less lag, more GPU work; runs Exclusive as borderless on Windows). Off doesn't wait (least lag, may tear). Unsupported modes fall back to FIFO. |
+| NVIDIA Reflex | **Off**, On | Lowers input lag when GPU-limited, at a small FPS/pacing cost. Requires a Reflex-capable NVIDIA GPU and driver. |
 
-On Windows, HDR10 takes the peak brightness from the profile of the Windows HDR Calibration app when the display has one, and otherwise the peak the display reports. On Linux, or with `hdr_auto=false`
-in `config.cfg`, it uses `hdr_paper_white` (80–500 nits, default 200) and `hdr_peak` (400–10,000 nits, default 1000).
-A Paper White value other than Auto keeps the reported peak and sets `hdr_auto_paper_white=false`.
+On Windows, HDR10 reads peak brightness from the Windows HDR Calibration profile if present, else the display's reported peak. On Linux (or with `hdr_auto=false` in `config.cfg`), it uses `hdr_paper_white` (80-500 nits, default 200) and `hdr_peak` (400-10,000 nits, default 1000). A non-Auto Paper White keeps the reported peak and sets `hdr_auto_paper_white=false`.
 
 ### Rendering
 
-| Option | Choices | What it does |
+| Option | Choices | Notes |
 | --- | --- | --- |
-| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | The shape of the picture. |
-| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | The output resolution. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. With an upscaler, the 3D scene renders below it and is reconstructed up to it. |
-| Upscaler | **Off**, DLSS, FSR | Replaces MSAA and Anti-Aliasing with temporal reconstruction of the 3D scene (see [Image quality](#image-quality)). |
-| MSAA | Off, **2x**, 4x | Without an upscaler. Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory. |
-| Anti-Aliasing | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA | Without an upscaler. SMAA smooths the 3D scene before transparencies and the HUD. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA applies SMAA to the scene and Fast Adaptive AA to the finished image. |
-| Quality Mode | DLSS: DLAA, **Quality**, Balanced, Performance, Ultra Performance<br>FSR: Native AA, **Quality**, Balanced, Performance, Ultra Performance | With an upscaler, in place of MSAA. DLAA and Native AA keep the selected resolution. The others render each dimension at about 67%, 58%, 50% or 33% of it. |
-| Preset | DLSS: Default, Preset E (CNN), J, K, L, **M** | With DLSS, in place of Anti-Aliasing; applies immediately. M and L are the newest and the most stable, and cost much more GPU time on RTX 20 and 30 series cards. K is lighter but can show a faint grid in dark areas. E is the older, lightest model. |
-| Version | FSR: **Auto**, then the versions the SDK offers your GPU | With FSR, in place of Anti-Aliasing; applies immediately. Auto lets the SDK pick the best your GPU supports. |
-| Sharpening | **Off**, 25%, 40%, 55%, 70%, 85%, 100% | With or without an upscaler; applies immediately. Sharpens the 3D scene and leaves the HUD as it is. Without an upscaler, transparent effects such as particles are not sharpened either. High values can bring out noise and light outlines around edges. |
-| Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost. |
-| Scaler | **Bilinear**, FSR 1 / Lanczos 2 | How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail. |
+| Aspect Ratio | **16:9**, 16:10, 21:9, 32:9, 4:3, 5:4 | Picture shape. |
+| Resolution | 16:9: 1280x720, 1600x900, **1920x1080**, 2560x1440, 3840x2160 [...]<br>16:10: 1440x900, 1680x1050, 1920x1200, 2560x1600 [...]<br>21:9: 2560x1080, 3440x1440, 3840x1600 [...]<br>32:9: 3840x1080, 5120x1440 [...]<br>4:3: 1024x768, 1600x1200 [...]<br>5:4: 1280x1024 [...] | Output resolution (1080p original). With an upscaler, the 3D scene renders below this and scales up. |
+| Upscaler | **Off**, DLSS, FSR | Replaces MSAA and Anti-Aliasing with DLSS or FSR (see [Image quality](#image-quality)). |
+| MSAA | Off, **2x**, 4x | Without upscaler. 2x is original; 4x is smoother but heavier on GPU and VRAM. |
+| Anti-Aliasing | **Off**, CMAA2, Fast Adaptive AA, SMAA, SMAA + FAAA | Without upscaler. SMAA runs on the 3D scene before transparencies and HUD; CMAA2 and FAAA run on the finished image before scaling. |
+| Quality Mode | DLSS: DLAA, **Quality**, Balanced, Performance, Ultra Performance<br>FSR: Native AA, **Quality**, Balanced, Performance, Ultra Performance | With upscaler (replaces MSAA). DLAA/Native AA keep target resolution; the rest render each axis at ~67%, 58%, 50%, or 33%. |
+| Preset | DLSS: Default, E (CNN), J, K, L, **M** | Immediate (replaces Anti-Aliasing). M and L are newest and most stable, but heavy on RTX 20/30. K is lighter (may show a faint grid in dark areas). E is oldest and lightest. |
+| Version | FSR: **Auto**, then SDK-offered versions | Immediate (replaces Anti-Aliasing). Auto picks the best for your GPU. |
+| Sharpening | **Off**, 25%, 40%, 55%, 70%, 85%, 100% | Immediate, with or without upscaler. Sharpens the 3D scene only (without an upscaler, skips transparent effects too). High values can add noise or halos. |
+| Texture Filtering | **Trilinear**, 4x, 8x, 16x | Trilinear is original; anisotropic sharpens angled textures at low GPU cost. |
+| Scaler | **Bilinear**, FSR 1 / Lanczos 2 | Used when game resolution differs from your display. Bilinear is fastest; FSR 1 (upscale) / Lanczos 2 (downscale) keeps more detail. |
 
 ### Effects
 
-These apply immediately.
+Immediate.
 
-| Option | Choices | What it does |
+| Option | Choices | Notes |
 | --- | --- | --- |
-| Motion Blur | **On**, Off | The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU. |
-| Depth of Field | **On**, Off | Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU. |
-| Bloom | **On**, Off | Adds a glow around bright areas. Off costs a little less GPU. The game's menus keep bloom so their text stays legible. |
-| Lighter Particles | **On**, Off | Renders some particles at half the internal resolution to reduce GPU load. They may look softer, especially with DLSS or FSR. Off uses the full internal resolution. Set `lighter_particles` in `config.cfg` to `true` or `false`. |
+| Motion Blur | **On**, Off | Camera-turn blur. Off is sharper and slightly faster. |
+| Depth of Field | **On**, Off | Cutscene/close-up blur. Off is sharper and slightly faster. |
+| Bloom | **On**, Off | Glow on bright areas (stays on in menus for text legibility). Off is slightly faster. |
+| Lighter Particles | **On**, Off | Half-res particles to save GPU; can look softer (especially with DLSS/FSR). Config key: `lighter_particles` (`true`/`false`). |
 
 ### Other
 
-| Option | Choices | What it does |
+| Option | Choices | Notes |
 | --- | --- | --- |
-| Skip Opening Logos | **Off**, On | Skips the opening logos. |
-| Skip Videos with X | Off, **On** | Skips any game cutscene when pressing Cross, A or the equivalent keyboard key. |
-| Shader Mechanism | JIT, **AOT** | AOT prepares the shaders before you play, so stutter is rare; JIT translates each shader the first time it is used, which can stutter. With AOT, JIT still covers what the preparation missed. On the preparation screen, hold Esc or Circle to skip compilation. |
-| Shader Recompilation | Sync, **Async** | How shaders are translated during gameplay. Async: no stutter, but an object can appear a moment late. Sync: nothing appears late, but a hitch is possible. |
-| Lazy AOT | Off, **On** | On: each launch prepares a quarter of the game's shaders, so the first launch is short and all are ready after four. Off: one launch prepares them all. The EBOOT's shaders and the packaged recipes are always prepared in full. |
+| Skip Opening Logos | **Off**, On | Skips opening logos. |
+| Skip Videos with X | Off, **On** | Skips cutscenes with Cross, A, or the equivalent key. |
+| Shader Mechanism | JIT, **AOT** | AOT prepares shaders beforehand (JIT covers misses; hold Esc/Circle to skip). JIT compiles on first use (can stutter). |
+| Shader Recompilation | Sync, **Async** | Runtime compilation: Async avoids stutter (objects may pop in late); Sync avoids pop-in (possible hitch). |
+| Lazy AOT | Off, **On** | On splits game shaders across 4 launches; Off prepares all at once. EBOOT shaders and packaged recipes always prepare in full. |
 
-### Audio
+### Game Settings and Audio
 
-| Option | Choices | What it does |
+Inside the game's **Options** menu; immediate.
+
+| Option | Choices | Notes |
 | --- | --- | --- |
-| Vibration | 0% to **100%** | The strength of the controller's vibration, from 0% (off) to 100% (default). |
-| Silence on Background | **Off**, On | Mutes the game while its window is in the background. |
+| Game Settings → Vibration | 0%-**100%** | Controller rumble strength. |
+| Game Settings → Controller in Background | **No**, Yes | Keep controller active when unfocused. |
+| Audio → Silence on Background | **No**, Yes | Mute when unfocused. |
 
 <table>
   <tr>
@@ -348,39 +321,37 @@ These apply immediately.
 
 ## Troubleshooting
 
-- “EBOOT.BIN NOT FOUND” at startup means the launcher did not find the game folder. Put `gow3.exe` or `gow3.AppImage` next to `eboot.bin`.
-- “YOUR GAME IS COMPRESSED” means the folder holds a packaged game. Extract it first.
-- “YOUR GAME IS NOT VERSION 1.02” means the game needs its 1.02 update, or is not the European (CUSA01715) or American (CUSA01623) release.
-- If the game crashed before reaching the title menu, the next launch offers to reset your settings. Answer Yes if the crashes began after you changed one.
-- To restore defaults, open **Options → Tools → Reset settings**. If you can't reach the menu, delete `_rehooked_/settings/config.cfg`.
-- Windows Security reporting `gow3.exe` as `Trojan:Win32/Wacatac.B!ml` is a false positive that hit the small launchers of v0.1.5 to v0.2.1. Install the latest release, which no longer has them.
+- **“EBOOT.BIN NOT FOUND”**: place `gow3.exe` or `gow3.AppImage` next to `eboot.bin`.
+- **“YOUR GAME IS COMPRESSED”**: extract the packaged game first.
+- **“YOUR GAME IS NOT VERSION 1.02”**: install update 1.02, or check that it's EU (`CUSA01715`) or US (`CUSA01623`).
+- **Crash before title menu**: the next launch offers to reset your settings. Choose **Yes** if a recent change caused it.
+- **Manual reset**: **Options → Tools → Reset settings**, or delete `_rehooked_/settings/config.cfg`.
+- **Windows Security `Trojan:Win32/Wacatac.B!ml`**: false positive on v0.1.5-v0.2.1 small launchers. Update to the latest release.
 
 ## Opening issues
 
-Search [open and closed issues](../../issues?q=is%3Aissue) before filing. If the problem was reported before the current diagnostics were available, reproduce it on the [latest release](../../releases/latest) and add the new files to the existing issue.
+Search [open and closed issues](../../issues?q=is%3Aissue) first. If an older report predates current diagnostics, reproduce it on the [latest release](../../releases/latest) and add your files to that issue.
 
-Use the **Bug or feature request** form and pick **Bug** or **Feature request** at the top. For a feature request, explain what is missing and how you would like it to work. Issues that skip these instructions, including bug reports missing required diagnostics, will be closed without review.
+Use the **Bug or feature request** form and pick **Bug** or **Feature request**. For feature requests, explain what's missing and how it should work. Issues that skip these instructions (including bugs without required diagnostics) are closed without review.
 
 ### Reporting bugs
 
-1. Reproduce the problem on the [latest release](../../releases/latest). Use `gow3_debug.cmd` (or `gow3.exe --debug`) on Windows or `gow3_debug.AppImage` on Linux. The game runs slower with diagnostics turned on.
-2. For a visual bug, press **F9** while it is visible and wait for **DEBUG DUMP SAVED** in the bottom-left corner. If the game is still running, quit normally so it can write the session ZIP.
-3. Open `_rehooked_` next to `eboot.bin` and attach `gow3.log` and the applicable diagnostics from that run.
+1. Reproduce on the [latest release](../../releases/latest) using `gow3_debug.cmd` (`gow3.exe --debug`) on Windows or `gow3_debug.AppImage` on Linux (runs slower).
+2. For visual bugs, press **F9** while the bug is visible and wait for **DEBUG DUMP SAVED** in the bottom-left. Quit normally if still running so the session ZIP is written.
+3. Attach `_rehooked_/gow3.log` and the matching files from that run:
 
-   | What happened | What to attach |
+   | What happened | Attach |
    | --- | --- |
-   | The game exited normally | `GOW3-session-<date>_<time>.zip` |
-   | You pressed F9 while the bug was visible | The resulting `GOW3-F9-<date>_<time>.zip` |
-   | The debug launcher captured a glitch automatically | Any `GOW3-glitch-<date>_<time>.zip` from that run |
-   | The game crashed on Windows | Put `GOW3-crash-<date>_<time>.dmp` in a `.zip` before uploading it. If the ZIP exceeds 25 MB, include a download link in **Anything else**. |
+   | Normal exit | `GOW3-session-<date>_<time>.zip` |
+   | Pressed F9 | `GOW3-F9-<date>_<time>.zip` |
+   | Auto-captured glitch | Any `GOW3-glitch-<date>_<time>.zip` |
+   | Windows crash | Zip `GOW3-crash-<date>_<time>.dmp` before uploading (>25 MB: link in **Anything else**) |
 
-   Attach every `.part1.zip`, `.part2.zip`, and so on if a capture was split. If the game could not generate an applicable diagnostic, explain what happened in **Describe it** and attach the files it did produce. A crash can prevent the session ZIP from being written.
+   Include all `.part1.zip`, `.part2.zip`, etc. if split. If a file wasn't generated, explain in **Describe it** and attach what exists (a crash can prevent the session ZIP).
 
-4. Fill in **GOW3rehooked version** with the exact version. In **Describe it**, say what happened, where it happens, the steps to reproduce it, and what you expected. In **System and settings**, include your CPU, GPU, driver version, operating system version, and any settings you changed. A save from `_rehooked_/saves` made just before the problem helps.
+4. Fill in exact **GOW3rehooked version**, **Describe it** (what, where, steps, expected), and **System and settings** (CPU, GPU, driver, OS, changed settings). A save from `_rehooked_/saves` just before the bug helps.
 
-In debug mode, press **F2** to freeze the game. Press **→** once per frame you want to advance, then press **F2** again to resume.
-
-If you are asked for a more detailed capture, add `--debug=2` to the debug launcher. It is slower than the default debug mode.
+In debug mode, **F2** freezes the game, **→** steps one frame, and **F2** resumes. If asked for a deeper capture (slower), pass `--debug=2`:
 
 ```powershell
 & "C:\your\game\path\gow3_debug.cmd" --debug=2
@@ -392,16 +363,16 @@ If you are asked for a more detailed capture, add `--debug=2` to the debug launc
 
 ## Credits
 
-- The [shadPS4](https://github.com/shadps4-emu/shadPS4) team, for the PS4 kernel, system library and loader work the system layer is built on.
-- kvicken, for the original resolution patches, extended here.
-- [StunnaStream](https://github.com/StunnaStream), for the logo, minimum requirements graphics and [Controller Display illustrations](https://github.com/cuesta4/GOW3rehooked/issues/182).
-- [LanternEngine](https://github.com/Awakenchan/LanternEngine), for its DLSS implementation used as reference.
-- Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [NVIDIA DLSS](https://github.com/NVIDIA/DLSS), [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0), [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4) (FSR 3.1 on Linux), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
+- [shadPS4](https://github.com/shadps4-emu/shadPS4) team: PS4 kernel, system library, and loader base.
+- kvicken: original resolution patches (extended here).
+- [StunnaStream](https://github.com/StunnaStream): logo, minimum requirements graphics, and [Controller Display illustrations](https://github.com/cuesta4/GOW3rehooked/issues/182).
+- [LanternEngine](https://github.com/Awakenchan/LanternEngine): DLSS reference implementation.
+- Third-party components: [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [FFmpeg](https://ffmpeg.org), [NVIDIA DLSS](https://github.com/NVIDIA/DLSS), [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0), [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4) (FSR 3.1 on Linux), [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), [Intel CMAA2](https://github.com/GameTechDev/CMAA2), [Fast Adaptive AA](https://github.com/grebord/Fast-Adaptive-AA), [shaderc](https://github.com/google/shaderc) with [glslang](https://github.com/KhronosGroup/glslang) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [Zydis](https://github.com/zyantific/zydis), [Xbyak](https://github.com/herumi/xbyak), [xxHash](https://github.com/Cyan4973/xxHash), [Zstandard](https://github.com/facebook/zstd), [fmt](https://github.com/fmtlib/fmt), [magic_enum](https://github.com/Neargye/magic_enum), [stb](https://github.com/nothings/stb), [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9), and the [Cinzel](https://github.com/NDISCOVER/Cinzel) typeface.
 
 ## License
 
-GOW3rehooked is licensed under the GNU General Public License v2.0 or later. Third-party components keep their own licenses, and their texts are in [`licenses/`](licenses). The release ZIP carries the same folder, with each component's copyright notice in `THIRD-PARTY-NOTICES.txt`. The upscaler libraries in `_rehooked_/dlls` are NVIDIA's and AMD's unmodified binaries under their own licenses (`NVIDIA-DLSS-SDK.txt`, `AMD-FSR-SDK-binaries.txt` on Windows), not the GPL.
+GPLv2 or later. Third-party components keep their own licenses in [`licenses/`](licenses) (shipped in the release ZIP with notices in `THIRD-PARTY-NOTICES.txt`). The upscaler binaries in `_rehooked_/dlls` are unmodified NVIDIA/AMD files under their own licenses (`NVIDIA-DLSS-SDK.txt`, `AMD-FSR-SDK-binaries.txt` on Windows), not GPL.
 
-God of War is a trademark of Sony Interactive Entertainment. This project is not affiliated with or endorsed by Sony Interactive Entertainment or Santa Monica Studio.
+God of War is a trademark of Sony Interactive Entertainment. Not affiliated with or endorsed by Sony Interactive Entertainment or Santa Monica Studio.
 
-The software is provided as is, without warranty of any kind. There is no roadmap, and no commitment to fix bugs, add features or release updates.
+Provided as is, without warranty. No roadmap, no commitment to fix bugs, add features, or release updates.
