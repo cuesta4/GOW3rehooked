@@ -94,7 +94,7 @@ void PS4_SYSV_ABI DestroySoundEmitter(uintptr_t manager, uintptr_t emitter) {
 
 // The sound job (011D9720, which nothing waits for) zeroes the voice count at emitter+0x11D and counts again while it
 // holds the Scream lock. The music manager reads it unlocked: a zero read there marks a playing deck as empty, no
-// later stop reaches its loop, and the next song plays over it (the likely cause of #201). The lock is recursive.
+// later stop reaches its loop, and the next song plays over it (possibly #201). The lock is recursive.
 struct ScreamLock {
     ScreamLock() { Guest<void(PS4_SYSV_ABI*)()>(0x26b4f0)(); }
     ~ScreamLock() { Guest<void(PS4_SYSV_ABI*)()>(0x26b500)(); }
