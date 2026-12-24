@@ -37,6 +37,7 @@
 #include "present/prompt.h"
 #include "present/compress_ui.h"
 #include "present/save_import_ui.h"
+#include "present/screenshot.h"
 #include "present/splash.h"
 #include "gpu/gpu_thread.h"
 #include "debug/debug.h"
@@ -557,6 +558,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
             continue;
         }
         if (event.type == restart_event) {
+            Screenshot::Finish();
             std::unique_ptr<Config> config(static_cast<Config*>(event.user.data1));
             try {
 #ifdef _WIN32
@@ -576,6 +578,10 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
         if (event.type == device_lost_event) {
             exit_code = 1;
             break;
+        }
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_F12 && !event.key.repeat) {
+            Screenshot::wanted = true;
+            Presenter::Redraw();
         }
         if (event.type == SDL_EVENT_KEY_DOWN && DebugEnabled()) {
             if (event.key.scancode == SDL_SCANCODE_F2) {
@@ -637,6 +643,7 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
     // Guest threads cannot be unwound; the process ends with the window.
     SaveImportUi::WaitForCopy();
     CompressUi::Stop();
+    Screenshot::Finish();
     Libraries::SaveData::Backup::StopThread();
     StopDiagnosticHooks();
     if (S4::enabled) S4::Stop();

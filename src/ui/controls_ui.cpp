@@ -136,42 +136,43 @@ const std::vector<KeyInput>& KeyInputs() {
 }
 
 // The options of the Rehooked menu, by page.
-struct Help { const char* section; const char* name; const char* text; };
+struct Help { const char* section; const char* name; const char* text; bool restart = false; };  // restart: applied by one
 constexpr Help help[]{
-    {"Display", "Display Mode", "Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest."},
-    {"Display", "HDR10", "Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display."},
-    {"Display", "Paper White", "How bright the game's white is in HDR10. Auto follows the SDR content brightness set in Windows. Higher values make the whole picture brighter; highlights still stop at the display's peak."},
-    {"Display", "Frame Rate", "The game runs at 30, 40, 60, 120, 240 or 480 FPS with deltatime. Higher FPS needs more CPU and GPU power."},
-    {"Display", "VRR", "For G-SYNC and FreeSync displays, in full screen. The display runs at its highest refresh rate and follows the game FPS."},
-    {"Display", "VSync", "FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless."},
-    {"Display", "NVIDIA Reflex", "Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex."},
-    {"Rendering", "Aspect Ratio", "The shape of the picture."},
-    {"Rendering", "Resolution", "The output resolution. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. With an upscaler, the 3D scene renders below it and is reconstructed up to it."},
-    {"Rendering", "Upscaler", "Replaces MSAA and Anti-Aliasing with temporal reconstruction of the 3D scene. DLSS needs an NVIDIA RTX GPU; its library ships in _rehooked_/dlls and without it DLSS turns off. FSR works on most GPUs: on Windows it uses the AMD library in _rehooked_/dlls, on Linux the FSR 3.1 built into the game."},
-    {"Rendering", "Quality Mode", "How far below the selected resolution the upscaler renders the 3D scene. DLAA and Native AA keep the selected resolution and only anti-alias. Quality renders at two thirds, Balanced at about 58%, Performance at half and Ultra Performance at one third, so each step costs sharpness for frame rate."},
+    {"Display", "Display Mode", "Windowed: a resizable window, opened maximized. Borderless: full screen at the desktop's current resolution and refresh rate. Exclusive: full screen, switching the display to the closest mode that holds the game's resolution, up to the desktop's, at the refresh rate closest to the chosen FPS; with VRR, the highest.", true},
+    {"Display", "HDR10", "Maps the game's SDR picture to HDR10 and uses the brightness Windows reports for the display. Needs HDR on for the display.", true},
+    {"Display", "Paper White", "How bright the game's white is in HDR10. Auto follows the SDR content brightness set in Windows. Higher values make the whole picture brighter; highlights still stop at the display's peak.", true},
+    {"Display", "Frame Rate", "The game runs at 30, 40, 60, 120, 144, 180, 240 or 480 FPS with deltatime. Higher FPS needs more CPU and GPU power.", true},
+    {"Display", "VRR", "For G-SYNC and FreeSync displays, in full screen. The display runs at its highest refresh rate and follows the game FPS.", true},
+    {"Display", "VSync", "FIFO waits for the display: no tearing, the most input lag. Mailbox also waits, with less lag and extra GPU work. Off does not wait: the least lag, and the picture may tear. A mode your driver lacks falls back to FIFO. Mailbox presents through the desktop, so on Windows it runs Exclusive as borderless.", true},
+    {"Display", "NVIDIA Reflex", "Lowers input lag when the GPU is the limit, at a small cost in frame rate and frame pacing. Needs an NVIDIA GPU and driver that support Reflex.", true},
+    {"Rendering", "Aspect Ratio", "The shape of the picture.", true},
+    {"Rendering", "Resolution", "The output resolution. 1080p is the original. Higher looks sharper and needs more GPU power and video memory. With an upscaler, the 3D scene renders below it and is reconstructed up to it.", true},
+    {"Rendering", "Upscaler", "Replaces MSAA and Anti-Aliasing with temporal reconstruction of the 3D scene. DLSS needs an NVIDIA RTX GPU; its library ships in _rehooked_/dlls and without it DLSS turns off. FSR works on most GPUs: on Windows it uses the AMD library in _rehooked_/dlls, on Linux the FSR 3.1 built into the game.", true},
+    {"Rendering", "Quality Mode", "How far below the selected resolution the upscaler renders the 3D scene. DLAA and Native AA keep the selected resolution and only anti-alias. Quality renders at two thirds, Balanced at about 58%, Performance at half and Ultra Performance at one third, so each step costs sharpness for frame rate.", true},
     {"Rendering", "Preset", "With DLSS: the NVIDIA model, applied immediately. M and L are the newest and the most stable, and cost much more GPU time on RTX 20 and 30 series cards. K is lighter and sharp, but can show a faint grid in dark areas. J is like K with a little less ghosting and more shimmer. E (CNN) is the older model: the lightest and the softest. Default lets nvngx_dlss.dll choose per quality mode."},
     {"Rendering", "Version", "With FSR: the AMD upscaler version, applied immediately. Auto lets the SDK pick the best your GPU supports. The list shows the versions the SDK offers your GPU."},
     {"Rendering", "Sharpening", "Sharpens the 3D scene before the HUD is drawn, with or without an upscaler; applied immediately. Off keeps the picture as it is. High values can bring out noise and light outlines around edges."},
-    {"Rendering", "MSAA", "Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory."},
-    {"Rendering", "Anti-Aliasing", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages."},
-    {"Rendering", "Texture Filtering", "Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost."},
-    {"Rendering", "Scaler", "How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail."},
+    {"Rendering", "MSAA", "Smooths jagged edges in the game's own rendering. 2x is the original. 4x is smoother and needs more GPU power and video memory.", true},
+    {"Rendering", "Anti-Aliasing", "Smooths jagged edges at different stages. SMAA filters the 3D scene. CMAA2 and Fast Adaptive AA filter the finished image before scaling. SMAA + FAAA combines both stages.", true},
+    {"Rendering", "Texture Filtering", "Trilinear is the original. 4x to 16x anisotropic filtering replaces it, keeping textures sharp at steep angles for a small GPU cost.", true},
+    {"Rendering", "Scaler", "How the picture is resized when its resolution and the display's differ. Bilinear / Bilinear uses bilinear both ways, the fastest. FSR 1 / Lanczos 2 uses FSR 1 to enlarge and Lanczos 2 to shrink, keeping more detail.", true},
     {"Effects", "Motion Blur", "The game's motion blur while the camera turns. Off keeps the picture sharp and costs a little less GPU."},
     {"Effects", "Depth of Field", "Blurs what is out of focus in cutscenes and close-ups. Off keeps the whole picture sharp and costs a little less GPU."},
     {"Effects", "Bloom", "Adds a glow around bright areas. Off costs a little less GPU. The game's menus keep bloom so their text stays legible."},
     {"Effects", "Lighter Particles", "Renders some particles at half the internal resolution to reduce GPU load. They may look softer, especially with DLSS or FSR."},
-    {"Other", "Skip Opening Logos", "Skips the opening logos."},
-    {"Other", "Skip Videos with X", "Skips any game cutscene when pressing Cross, A or the equivalent keyboard key."},
-    {"Other", "Shader Mechanism", "AOT prepares the shaders before you play, so stutter is rare; JIT translates each shader the first time it is used, which can stutter. With AOT, JIT still covers what the preparation missed. On the preparation screen, hold Esc or Circle to skip compilation."},
-    {"Other", "Shader Recompilation", "How shaders are translated during gameplay. Async: no stutter, but an object can appear a moment late. Sync: nothing appears late, but a hitch is possible."},
-    {"Other", "Lazy AOT", "On: each launch prepares a quarter of the game's shaders, so the first launch is short and all are ready after four. Off: one launch prepares them all. The EBOOT's shaders and the packaged recipes are always prepared in full."},
-    {"Audio", "Vibration", "The strength of the controller's vibration, from 0% (off) to 100% (default)."},
-    {"Audio", "Controller in Background", "Keeps the controller working while the game's window is in the background."},
+    {"Other", "Skip Opening Logos", "Skips the opening logos.", true},
+    {"Other", "Skip Videos with X", "Skips any game cutscene when pressing Cross, A or the equivalent keyboard key.", true},
+    {"Other", "Shader Mechanism", "AOT prepares the shaders before you play, so stutter is rare; JIT translates each shader the first time it is used, which can stutter. With AOT, JIT still covers what the preparation missed. On the preparation screen, hold Esc or Circle to skip compilation.", true},
+    {"Other", "Shader Recompilation", "How shaders are translated during gameplay. Async: no stutter, but an object can appear a moment late. Sync: nothing appears late, but a hitch is possible.", true},
+    {"Other", "Lazy AOT", "On: each launch prepares a quarter of the game's shaders, so the first launch is short and all are ready after four. Off: one launch prepares them all. The EBOOT's shaders and the packaged recipes are always prepared in full.", true},
+    {"Game Settings", "Vibration", "The strength of the controller's vibration, from 0% (off) to 100% (default)."},
+    {"Game Settings", "Controller in Background", "Keeps the controller working while the game's window is in the background."},
     {"Audio", "Silence on Background", "Mutes the game while its window is in the background."},
     {"Controls", "Controller Prompts", "AUTO follows your input method. PlayStation, Xbox and PC force that specific style."},
     {"Controls", "SINGLE BUTTON DODGE", "Adds a Dodge action: press it while moving to evade that way, or at rest to evade backward, instead of flicking the right stick."},
     {"Controls", "KEEP MOUSE CURSOR HIDDEN", "Keeps the cursor hidden in the game window, even while the mouse moves."},
     {"Controls", "Remap Controls", "Two actions cannot be mapped to the same button, except for dodge and Photo Mode."},
+    {"Controls", "Screenshot", "Press F12 to save the picture as shown, menus included, as a PNG in _rehooked_/screenshots. With HDR10 on, it is saved in SDR."},
     {"Tools", "Compile shaders", "Schedules an AOT shader preparation for the next launch."},
     {"Tools", "Import saves", "Imports saves from shadPS4 or SpartanPort."},
     {"Tools", "Reset settings", "Restarts with the default Rehooked settings. Saves are kept."},
@@ -843,7 +844,7 @@ void Screen::DrawHelp(const Layout& L, ImDrawList* list, ImFont* font) {
     const float body = std::max(17.0f, 1.24f * L.cqw);
     auto* text_font = UI::g_font_body ? UI::g_font_body : font;
     y = WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted, Tr(entry.text)) + body * 0.6f;
-    WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted, Tr("Settings are applied automatically when you leave the menu, and the game restarts."));
+    if (entry.restart) WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted, Tr("Applied when you leave the menu and confirm the restart."));
 }
 
 // Omega, title and tabs, with shoulder buttons or Page Up and Page Down.

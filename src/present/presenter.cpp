@@ -2,6 +2,7 @@
 #include "present/presenter.h"
 #include "present/hdr.h"
 #include "present/presentation_timing.h"
+#include "present/screenshot.h"
 #include "present/splash.h"
 #include "present/window.h"
 #include <SDL3/SDL.h>
@@ -498,7 +499,7 @@ bool CreateSwapchain(std::string_view why) {
     const void* chain = nullptr;
 #endif
     const VkSwapchainLatencyCreateInfoNV latency{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, .pNext = chain, .latencyModeEnable = VK_TRUE};
-    swapchain_can_copy = Gow3::DebugEnabled() && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;  // screen captures: debug runs
+    swapchain_can_copy = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;  // screenshots
     VkSwapchainCreateInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .pNext = chain, .surface = vk.surface,
         .minImageCount = std::min(std::max(caps.minImageCount, 3u), caps.maxImageCount ? caps.maxImageCount : 3u),
@@ -857,9 +858,10 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
     const VkMemoryBarrier2 release_game{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT};
-    const bool cap_screen = LiveFrame::Wanted(LiveFrame::kScreen);
+    const bool cap_screen = LiveFrame::Wanted(LiveFrame::kScreen) || Screenshot::wanted.load(std::memory_order_relaxed);
     const auto capture_screen = [&](u32 texel) {
         LiveFrame::Screen(extent.width, extent.height, u32(format.format), texel, screen_stage.ptr, hdr ? &*hdr : nullptr);
+        Screenshot::Take(extent, format.format, texel == 4 ? screen_stage.ptr : nullptr, hdr ? &*hdr : nullptr);
     };
     bool do_screen_copy = false;
     u32 screen_texel = 4;
@@ -886,6 +888,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
             if (!offscreen) vkCmdPipelineBarrier2(frame.cmd, &dep_present);
         } else {
             LiveFrame::Screen(0, 0, 0, 0, nullptr);
+            Screenshot::Take(extent, format.format, nullptr, nullptr);
         }
     }
     if (!do_screen_copy && !offscreen) {
