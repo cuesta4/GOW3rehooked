@@ -60,7 +60,7 @@ void FixVortex(u64 effect) {
     if (std::memcmp(reinterpret_cast<const void*>(state + 0x10), shipped, sizeof(shipped))) return;
     auto* const bytes = reinterpret_cast<u8*>(state);
     bytes[0x12] = 13, bytes[0x14] = 1;                          // constant color, one
-    bytes[0x16] = 170, bytes[0x17] = 110, bytes[0x18] = 48;     // blue first: the renderer does not swap it as it does the targets
+    bytes[0x16] = 230, bytes[0x17] = 165, bytes[0x18] = 65;     // blue first: the renderer does not swap it as it does the targets
     bytes[0x1b] |= 0x80;                                        // both sides
 }
 
@@ -107,21 +107,52 @@ u32 Enemies(u64 controller) { return Guest<u32(PS4_SYSV_ABI*)(float, u64, u32, u
 u32 Enemy(u64 controller, u32 i) { return Guest<u32(PS4_SYSV_ABI*)(u64, u32)>(0x6f220)(controller, i); }
 Vec3 Forward(u64 actor) { return Read<Vec3>(actor + 0x90) * -1; }  // the actor's third axis points behind him
 
-// Turns `direction` to the nearest enemy ahead and returns its distance; kSearch: none.
-float Aim(u64 controller, Vec3 from, Vec3 forward, Vec3& direction) {
+// Turns `direction` to the nearest enemy ahead (within `min_dot`) and returns its distance; kSearch: none.
+float Aim(u64 controller, Vec3 from, Vec3 axis, Vec3& direction, float min_dot = .6f) {
     float nearest = kSearch;
     for (u32 i = 0, count = Enemies(controller); i < count; ++i) {
         const u64 enemy = Resolve(Enemy(controller, i));
         if (!enemy) continue;
         const Vec3 to = Read<Vec3>(enemy + 0xa0) + Vec3{0, 1, 0} - from;
         const float distance = std::sqrt(Dot(to, to));
-        if (distance < nearest && distance > .1f && Dot(to, forward) > distance * .6f) nearest = distance, direction = to * (1 / distance);
+        if (distance < nearest && distance > .1f && Dot(to, axis) > distance * min_dot) nearest = distance, direction = to * (1 / distance);
     }
     return nearest;
 }
 
+u64 GodModeWad() { return Guest<u64(PS4_SYSV_ABI*)(u64, const char*)>(0x1f7320)(*Guest<const u64*>(0x15c4880), "WAD_R_W_GodMode"); }
+
+void PlaceEffect(u64 effect, Vec3 at, Vec3 direction, float scale) {
+    const float flat = std::max(std::hypot(direction[0], direction[2]), .001f);
+    const Vec3 side{direction[2] / flat, 0, -direction[0] / flat};
+    const Vec3 up{direction[1] * side[2], direction[2] * side[0] - direction[0] * side[2], -direction[1] * side[0]};
+    const std::array<Vec3, 4> rows{side * scale, up * scale, direction * scale, at};
+    for (u32 i = 0; i < 4; ++i) {
+        const float row[]{rows[i][0], rows[i][1], rows[i][2], i == 3 ? 1.f : 0.f};
+        std::memcpy(reinterpret_cast<void*>(effect + 0x40 + 0x10 * i), row, sizeof(row));
+    }
+    const u64 stamp = ++*Guest<u64*>(0x3cd7f8);  // the matrix is new: as SCR_GodModeComboBlast marks it
+    *reinterpret_cast<u64*>(effect + 0x88) = Read<s16>(effect + 0x80) == -1 ? stamp : 0;
+}
+
+u64 SpawnEffect(u64 wad, const char* name, u32 min_limit) {
+    const u64 wads = *Guest<const u64*>(0x15c4880), loader = Guest<const u64*>(0x15c47e0)[Read<u8>(wad + 8)];
+    u32& limit = *Guest<u32*>(0x46bfe0);
+    const u32 before = std::exchange(limit, std::max(limit, min_limit));
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Read<u64>(Read<u64>(loader) + 0x80))(loader, wad);
+    const u64 effect = Guest<u64(PS4_SYSV_ABI*)(const char*)>(0x17df00)(name);
+    reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Read<u64>(Read<u64>(wads) + 0x88))(wads);
+    limit = before;
+    return effect;
+}
+
+void DestroyEffect(u64& effect, bool alive) {
+    if (effect && alive) Guest<void(PS4_SYSV_ABI*)(u64)>(0x17dfa0)(effect);
+    effect = 0;
+}
+
 // The bolt of R2: the game has the two moves' clips and an unused blue effect (goOlympusSpecial), but no projectile for
-// them. It flies from the tip of the sword to the nearest enemy ahead, or straight on, and goes through the ones it hits.
+// them. It flies from the tip of the sword along where Kratos aims (with a tight +/-12 deg assist) and pierces enemies.
 // goOlympusSpecial is a short (~0.35 s) burst, so two instances alternate every 0.16 s to keep it lit for the whole flight.
 struct Bolt {
     static constexpr float kSpeed = 30, kRadius = 2, kDamage = 25, kBlade = 1.8f, kScale = .75f, kPulse = .16f;
@@ -132,44 +163,20 @@ struct Bolt {
     u32 slot = 0;
     std::vector<u32> hit;
 
-    static u64 Wad() { return Guest<u64(PS4_SYSV_ABI*)(u64, const char*)>(0x1f7320)(*Guest<const u64*>(0x15c4880), "WAD_R_W_GodMode"); }
-
-    void Place(u64 effect) const {
-        const float flat = std::max(std::hypot(direction[0], direction[2]), .001f);
-        const Vec3 side{direction[2] / flat, 0, -direction[0] / flat};
-        const Vec3 up{direction[1] * side[2], direction[2] * side[0] - direction[0] * side[2], -direction[1] * side[0]};
-        const std::array<Vec3, 4> rows{side * kScale, up * kScale, direction * kScale, at};
-        for (u32 i = 0; i < 4; ++i) {
-            const float row[]{rows[i][0], rows[i][1], rows[i][2], i == 3 ? 1.f : 0.f};
-            std::memcpy(reinterpret_cast<void*>(effect + 0x40 + 0x10 * i), row, sizeof(row));
-        }
-        const u64 stamp = ++*Guest<u64*>(0x3cd7f8);  // the matrix is new: as SCR_GodModeComboBlast marks it
-        *reinterpret_cast<u64*>(effect + 0x88) = Read<s16>(effect + 0x80) == -1 ? stamp : 0;
-    }
     void Spawn() {
         u64& target = effects[slot];
         slot ^= 1;
-        if (target && Wad() == wad) Guest<void(PS4_SYSV_ABI*)(u64)>(0x17dfa0)(target);
-        const u64 wads = *Guest<const u64*>(0x15c4880), loader = Guest<const u64*>(0x15c47e0)[Read<u8>(wad + 8)];
-        u32& limit = *Guest<u32*>(0x46bfe0);
-        const u32 before = std::exchange(limit, std::max(limit, 4u));
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64, u64)>(Read<u64>(Read<u64>(loader) + 0x80))(loader, wad);
-        target = Guest<u64(PS4_SYSV_ABI*)(const char*)>(0x17df00)("goOlympusSpecial");
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(Read<u64>(Read<u64>(wads) + 0x88))(wads);
-        limit = before;
-        if (target) Place(target);
+        DestroyEffect(target, GodModeWad() == wad);
+        if ((target = SpawnEffect(wad, "goOlympusSpecial", 8u))) PlaceEffect(target, at, direction, kScale);
     }
     void Remove() {
-        const bool alive = Wad() == wad;
-        for (u64& effect : effects) {
-            if (effect && alive) Guest<void(PS4_SYSV_ABI*)(u64)>(0x17dfa0)(effect);
-            effect = 0;
-        }
+        const bool alive = GodModeWad() == wad;
+        for (u64& effect : effects) DestroyEffect(effect, alive);
         left = 0;
     }
     void Throw(u64 actor, u64 controller, bool air) {
         Remove();
-        if (!(wad = Wad())) return;
+        if (!(wad = GodModeWad())) return;
         const Vec3 forward = Forward(actor);
         direction = air ? Vec3{forward[0] * .9f, -.436f, forward[2] * .9f} : forward;
         static const u32 hand = Hash("rightWeapon1");
@@ -177,19 +184,19 @@ struct Bolt {
         alignas(16) float joint[16]{};
         Guest<float*(PS4_SYSV_ABI*)(float*, u64, int)>(0x182a80)(joint, skeleton, Guest<int(PS4_SYSV_ABI*)(u64, u32)>(0x183a40)(skeleton, hand));
         at = Vec3{joint[12], joint[13], joint[14]} + direction * kBlade;
-        Aim(controller, at, forward, direction);
+        Aim(controller, at, direction, direction, .975f);  // keep aligned with the blade (+/-12.8 deg max assist)
         left = kSearch, pulse = 0, slot = 0, hit.clear();
         Spawn();
     }
     void Fly(u64 controller, float seconds) {
         if (left <= 0) return;
-        if (Wad() != wad) return void((effects = {}, left = 0));  // it went with its WAD
+        if (GodModeWad() != wad) return void((effects = {}, left = 0));  // it went with its WAD
         const float step = kSpeed * seconds;
         at = at + direction * step;
         if ((left -= step) <= 0) return Remove();
         if ((pulse += seconds) >= kPulse) pulse -= kPulse, Spawn();
         for (const u64 effect : effects)
-            if (effect) Place(effect);
+            if (effect) PlaceEffect(effect, at, direction, kScale);
         for (u32 i = 0, count = Enemies(controller); i < count; ++i) {
             const u32 handle = Enemy(controller, i);
             const u64 enemy = Resolve(handle);
@@ -206,6 +213,53 @@ struct Bolt {
 };
 Bolt bolt;
 
+// goGodModeComboBlast is only a smoke funnel mesh with no particles or light. While it runs, spiral Blade of Olympus energy
+// bursts (goOlympusSpecial) around Kratos inside the blast radius so it shares the sword's blue-white sparks and lighting.
+struct VortexFx {
+    static constexpr float kPulse = .09f, kSpin = 5.5f, kRise = 4.5f;
+    struct Spark { u64 effect = 0; float angle = 0, dist = 0, y = 0, scale = 1; };
+    std::array<Spark, 4> sparks{};
+    u64 wad = 0;
+    float clock = 0, phase = 0;
+    u32 slot = 0;
+
+    void Clear() {
+        const bool alive = wad && GodModeWad() == wad;
+        for (Spark& s : sparks) DestroyEffect(s.effect, alive);
+        wad = 0, clock = 0;
+    }
+    void Tick(float seconds) {
+        const u32 active = *Guest<const u32*>(0x462664);
+        const u64 vortex = *Guest<const u64*>(0x462678), tier = *Guest<const u64*>(0x462670);
+        if (!active || !vortex || !tier) return Clear();
+        const u64 current = GodModeWad();
+        if (!current) return Clear();
+        if (wad != current) Clear(), wad = current;
+        const Vec3 center = Read<Vec3>(vortex + 0x70);
+        const float radius = Read<float>(tier + 0x10);
+        if ((clock -= seconds) <= 0) {
+            clock = kPulse;
+            Spark& s = sparks[slot];
+            slot = (slot + 1) % sparks.size();
+            DestroyEffect(s.effect, true);
+            phase += 2.39996f;  // golden angle so bursts spread evenly around the funnel
+            s.angle = phase;
+            s.dist = radius * (.28f + .44f * float(slot & 1));
+            s.y = .4f;
+            s.scale = .9f + .05f * radius;
+            s.effect = SpawnEffect(wad, "goOlympusSpecial", 8u);
+        }
+        for (Spark& s : sparks) {
+            if (!s.effect) continue;
+            s.angle += kSpin * seconds, s.y += kRise * seconds;
+            const float c = std::cos(s.angle), sn = std::sin(s.angle);
+            const Vec3 pos{center[0] + c * s.dist, center[1] + s.y, center[2] + sn * s.dist};
+            PlaceEffect(s.effect, pos, {-sn, .25f, c}, s.scale);
+        }
+    }
+};
+VortexFx vortex_fx;
+
 // What the restored moves need every frame. MOV_OlympusRunLeapLoop repeats the top of the jump, on a straight line over the
 // floor at a constant speed, for as long as the target is away: up to 2 s in one pose. The flight gets a speed that covers
 // the distance in under half a second, and the body an arc that ends with the strike, kept in the clip the leap's moves share.
@@ -214,7 +268,7 @@ void UpdateMoves(u64 scripts, u32 leap_height) {
     static float seconds, clock, flight, height, peak;
     const u64 list = *Guest<const u64*>(0x44c098), actor = list ? Read<u64>(list + 0x18) : 0;
     const u64 record = actor ? Read<u64>(actor + 0x3f08) : 0, controller = actor ? Read<u64>(actor + 0x238) : 0;
-    if (!record || !controller || !(Read<u8>(actor + 0x1c7) & 0x10)) return void((last = 0, bolt.Remove()));
+    if (!record || !controller || !(Read<u8>(actor + 0x1c7) & 0x10)) return void((last = 0, bolt.Remove(), vortex_fx.Clear()));
     const float step = *Guest<const float*>(0x3cdcb8);
     const u32 move = Read<u32>(record + 0xc), frames = Read<u32>(actor + 0x50f8);
     const bool started = move != last || frames < last_frames;
@@ -224,6 +278,7 @@ void UpdateMoves(u64 scripts, u32 leap_height) {
     static const u32 shot = Hash("MOV_OlympusCutBolt"), air = Hash("MOV_OlympusCutAirBolt"), run_up = Hash("MOV_OlympusRunLeap02"),
                      loop = Hash("MOV_OlympusRunLeapLoop"), clip_name = Hash("godOlympusJumpSlash");
     bolt.Fly(controller, step);
+    vortex_fx.Tick(step);
     if (const float when = move == shot ? .48f : move == air ? .3f : 0; when > 0 && before < when && seconds >= when) bolt.Throw(actor, controller, move == air);
 
     constexpr float kPerSpeed = 3.65f, kStrike = .25f;  // units a second at speed 1; from the end of the flight to the blow
@@ -278,7 +333,7 @@ void Update() {
     UpdateMoves(scripts, h->leap_height);
     u32 parts = Wanted();
     // The blast's effect is in this WAD; without it the game's script would read a null object.
-    if (parts & Blast && !Bolt::Wad()) parts &= ~Blast;
+    if (parts & Blast && !GodModeWad()) parts &= ~Blast;
     if (h->applied == parts) return;
     const auto* gates = reinterpret_cast<const Gate*>(reinterpret_cast<u64>(h) + h->gates);
     for (const Gate& g : std::span(gates, h->gate_count)) *reinterpret_cast<u32*>(scripts + g.at) = parts & g.part ? g.on : g.off;
