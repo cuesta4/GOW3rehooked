@@ -63,6 +63,8 @@ std::array<Frame, 2> frames;
 u32 frame_index;
 std::mutex flip_mutex;
 std::condition_variable_any flip_cv;
+constexpr std::chrono::nanoseconds kRedrawWait = std::chrono::milliseconds(16);
+std::chrono::nanoseconds flip_wait = kRedrawWait;  // for the game's next flip while it flips: past a late frame
 struct PendingFlip {
     u64 address{};
     bool bgra{};
@@ -1174,6 +1176,8 @@ void Run(const std::stop_token& token) {
         }
     } exit_guard;
     Splash::Priority priority;  // the splash's frames keep up with the shader build
+    // A redraw between two flips is one frame too many for the display: the pacing slows the game to drain it, over and over.
+    bool flipping = false;
     while (!token.stop_requested()) {
         priority.Update();
         try {
@@ -1187,9 +1191,10 @@ void Run(const std::stop_token& token) {
             CompleteGuard complete;
             {
                 std::unique_lock lock(flip_mutex);
-                flip_cv.wait_for(lock, token, std::chrono::milliseconds(16), [] { return !flip_queue.empty() || redraw || LiveFrame::Wanted(LiveFrame::kScreen); });
+                flip_cv.wait_for(lock, token, flipping ? flip_wait : kRedrawWait, [] { return !flip_queue.empty() || redraw || LiveFrame::Wanted(LiveFrame::kScreen); });
                 if (token.stop_requested()) return;
                 if (!flip_queue.empty()) {
+                    flipping = true;
                     auto cur = std::move(flip_queue.front());
                     flip_queue.pop_front();
                     redraw = false;
@@ -1203,6 +1208,7 @@ void Run(const std::stop_token& token) {
                     complete.fn = std::move(cur.on_submitted);
                 } else {
                     const bool was_redraw = std::exchange(redraw, false);
+                    if (!was_redraw) flipping = false;
                     if (!was_redraw && !ImGui::Core::MustKeepDrawing() && !LiveFrame::Wanted(LiveFrame::kScreen)) continue;
                     address = display; bgra = display_bgra; cinematic = display_cinematic;
                 }
@@ -1298,6 +1304,7 @@ u64 FrameForFlip() { return render_frame ? render_frame : rendered_frame.load(st
 void Initialize(SDL_Window* sdl_window, const Config& config) {
     window = sdl_window;
     scaling = config.scaling_filter;
+    flip_wait = std::max(kRedrawWait, std::chrono::nanoseconds(3 * FramePeriodNs(config.fps)));
     anti_aliasing = config.anti_aliasing;
     const auto& vk = Vulkan::Get();
     device = vk.device;
