@@ -164,6 +164,7 @@ Play with a gamepad or keyboard and mouse. Open **Options → Controls → Remap
 
 | Cheat | Effect |
 | --- | --- |
+| Rage of Sparta cut Moveset | Cut Content: unused Blade of Olympus combos, flurries, L1 guard/specials, R2 energy bolt, and R1 Combo Blast. **Requires restarting the game once after enabling.** |
 | Infinite Health | Full health |
 | Infinite Magic | Full magic meter |
 | Infinite Item Meter | Bow of Apollo, Head of Helios, and Boots of Hermes never deplete |
@@ -175,7 +176,6 @@ Play with a gamepad or keyboard and mouse. Open **Options → Controls → Remap
 | Balanced Rage of Sparta | Blade of Olympus damage goes from 1.0x-1.8x to 2.4x-3.2x, by your highest weapon level |
 | Damage Dealt | Damage enemies take: 1/4x to 10x |
 | Damage Taken | Damage Kratos takes: 1/4x to 10x |
-| Rage of Sparta cut Moveset | Cut Content: unused Blade of Olympus combos, flurries, L1 guard/specials, R2 energy bolt, and R1 Combo Blast |
 
 Cheats and patches credits: **SpartanPort**, **Celogamez**, and **MayankS-Code**.
 

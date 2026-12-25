@@ -179,7 +179,7 @@ constexpr Help help[]{
 #ifdef _WIN32
     {"Tools", "Compress game files", "Compresses the game files to free up disk space. You can restore them at any time."},
 #endif
-    {"Cut Content", "Rage of Sparta cut Moveset", "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits.", true},
+    {"Cut Content", "Rage of Sparta cut Moveset", "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits. You must restart the game once after enabling this option to load the new moves.", true},
 };
 constexpr int help_count = int(std::size(help));
 
@@ -193,12 +193,18 @@ struct ExtraItem {
     int damage = -1; // a damage multiplier row (Extras::Damage) instead of a toggle
     const char* section = nullptr; // the heading above the row, when it starts a section
 };
-constexpr const char* cut_note = "If this option was off when the game started, restart it once to load the new moves.";
+constexpr const char* cut_note = "You must restart the game once after enabling this option to load the new moves.";
 constexpr ExtraItem extras[]{
+    {
+        "Rage of Sparta cut Moveset", Extras::Toggle::CutRage, nullptr, nullptr,
+        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits. You must restart the game once after enabling this option to load the new moves.",
+        cut_note, -1, "Cut Content",
+    },
     {
         "Infinite Health", Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
         "Kratos's health stays full, whatever hits him. Enemies are not affected.",
         "Turning it off does not take back health that was already refilled.",
+        -1, "Cheats",
     },
     {
         "Infinite Magic", Extras::Toggle::InfiniteMagic, "Author", "Celogamez",
@@ -251,11 +257,6 @@ constexpr ExtraItem extras[]{
         "Multiplies the damage that Kratos takes. Off keeps the original damage.",
         "Infinite Health still protects Kratos at any value.",
         int(Extras::Damage::Taken),
-    },
-    {
-        "Rage of Sparta cut Moveset", Extras::Toggle::CutRage, nullptr, nullptr,
-        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits.",
-        cut_note, -1, "Cut Content",
     },
 };
 constexpr int extra_count = int(std::size(extras));
@@ -747,9 +748,8 @@ void Screen::DrawCheats(const Layout& L, ImDrawList* list, ImFont* font) {
     BeginList("##CheatsList", L);
     const auto active = std::ranges::count_if(extras, ItemActive);
     const std::string badge = active > 0 ? fmt::format(fmt::runtime(Tr("Active: {}")), active) : std::string{};
-    Heading(Tr("Cheats"), font, false, badge.empty() ? nullptr : badge.c_str());
     for (int i = 0; i < extra_count; ++i) {
-        if (extras[i].section) Heading(Tr(extras[i].section), font, true);
+        if (extras[i].section) Heading(Tr(extras[i].section), font, i > 0, i == 0 && !badge.empty() ? badge.c_str() : nullptr);
         CheatsRow(i, font);
     }
     EndList();
