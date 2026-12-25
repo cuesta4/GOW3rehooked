@@ -60,7 +60,54 @@ GameThread SampleGameThread() {
     CpuProbe::SubmitStarted();
     return sample;
 }
+
+// Header: magic, record sizes, record counts; then the frames, flips, presents and compiles, oldest first.
+static std::vector<u8> Recording() {
+    const u32 sizes[4]{sizeof(Frame), sizeof(Flip), sizeof(Present), sizeof(Compile)};
+    const u64 ends[4]{frames.End(), flips.End(), presents.End(), compiles.End()};
+    const u64 counts[4]{std::min(ends[0], kRing), std::min(ends[1], kRing), std::min(ends[2], kRing), std::min(ends[3], kRing)};
+    std::vector<u8> bin;
+    bin.reserve(8 + sizeof(sizes) + sizeof(counts) + counts[0] * sizeof(Frame) + counts[1] * sizeof(Flip) +
+                counts[2] * sizeof(Present) + counts[3] * sizeof(Compile));
+    const auto append_raw = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const u8*>(p);
+        bin.insert(bin.end(), b, b + n);
+    };
+    append_raw("GOW3FRM2", 8);
+    append_raw(sizes, sizeof(sizes));
+    append_raw(counts, sizeof(counts));
+    frames.AppendTo(bin, ends[0]);
+    flips.AppendTo(bin, ends[1]);
+    presents.AppendTo(bin, ends[2]);
+    compiles.AppendTo(bin, ends[3]);
+    return bin;
+}
+
+static std::string HostNames() { // host call ids of the frames' `game.longest`, one per line
+    std::string txt;
+    std::scoped_lock lock(names_mutex);
+    for (size_t i = 1; i < host_names.size(); ++i) txt += std::format("{}\t{}\n", i, host_names[i]);
+    return txt;
+}
 } // namespace Gow3::Recorder
+
+#ifdef _WIN32
+#define GOW3_EXPORT extern "C" __declspec(dllexport)
+#else
+#define GOW3_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+// The tools' entry (gowscope frametimes): the recording so far and its host call names {bytes, size, names, size}, valid
+// until the next call; null outside debug runs. The oldest records of a full ring may be overwritten during the copy.
+GOW3_EXPORT const void* gow3_frame_recording() {
+    static std::vector<u8> bin;
+    static std::string names;
+    static u64 out[4];
+    if (!Gow3::DebugEnabled()) return nullptr;
+    bin = Gow3::Recorder::Recording(), names = Gow3::Recorder::HostNames();
+    out[0] = reinterpret_cast<uintptr_t>(bin.data()), out[1] = bin.size(), out[2] = reinterpret_cast<uintptr_t>(names.data()), out[3] = names.size();
+    return out;
+}
 
 namespace Gow3::GpuThread {
 void RecordFlip(s64 late_ns, u32 pending, u32 stale_us, u32 flip_us, u32 event_us) {
@@ -87,34 +134,10 @@ void WriteFrames() {
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
     const std::string name = std::format("frames-{}.bin", stamp);
-    // Header: magic, record sizes, record counts; then the frames, flips, presents and compiles, oldest first.
-    const u32 sizes[4]{sizeof(Frame), sizeof(Flip), sizeof(Present), sizeof(Compile)};
-    const u64 ends[4]{frames.End(), flips.End(), presents.End(), compiles.End()};
-    const u64 counts[4]{std::min(ends[0], kRing), std::min(ends[1], kRing), std::min(ends[2], kRing), std::min(ends[3], kRing)};
-    std::vector<u8> bin;
-    bin.reserve(8 + sizeof(sizes) + sizeof(counts) + counts[0] * sizeof(Frame) + counts[1] * sizeof(Flip) +
-                counts[2] * sizeof(Present) + counts[3] * sizeof(Compile));
-    const auto append_raw = [&](const void* p, size_t n) {
-        const auto* b = static_cast<const u8*>(p);
-        bin.insert(bin.end(), b, b + n);
-    };
-    append_raw("GOW3FRM2", 8);
-    append_raw(sizes, sizeof(sizes));
-    append_raw(counts, sizeof(counts));
-    frames.AppendTo(bin, ends[0]);
-    flips.AppendTo(bin, ends[1]);
-    presents.AppendTo(bin, ends[2]);
-    compiles.AppendTo(bin, ends[3]);
-    DumpArchive::Add(name, bin);
-
-    std::string names_txt; // host call ids of the frames' `game.longest`, one per line
-    {
-        std::scoped_lock lock(names_mutex);
-        for (size_t i = 1; i < host_names.size(); ++i) names_txt += std::format("{}\t{}\n", i, host_names[i]);
-    }
-    if (!names_txt.empty()) DumpArchive::Add(name + ".hle", names_txt);
-    Log(std::format("Frame recorder: {} frames, {} flips, {} presents, {} compiles staged as {} ({})", counts[0], counts[1],
-                    counts[2], counts[3], name, DumpArchive::Path().string()));
+    DumpArchive::Add(name, Recording());
+    if (const std::string names = HostNames(); !names.empty()) DumpArchive::Add(name + ".hle", names);
+    Log(std::format("Frame recorder: {} frames, {} flips, {} presents, {} compiles staged as {} ({})", frames.Count(), flips.Count(),
+                    presents.Count(), compiles.Count(), name, DumpArchive::Path().string()));
     CpuProbe::Write(name);
 }
 } // namespace Gow3::GpuThread

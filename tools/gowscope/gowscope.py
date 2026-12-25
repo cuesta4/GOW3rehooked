@@ -36,6 +36,8 @@ Live (gow3.exe running; one persistent Frida session in a background daemon; pas
   frame status|freeze|step|thaw|screen|capture|pick|draw
                                live frame freeze, swapchain/RT/texture PNGs (--out resolved from client cwd & verified),
                                rect pixel-change probing & writers
+  frametimes [--last N] [--range A-B...] [--save]
+                               CPU side of the recorded frames (debug runs): short frames against long, or spans
   boom status|on|off|watch|list|explain|report|ignore|clear
                                live bone/stream/race detector (CPU audit, VEH write guards, GPU delay, auto-freeze)
   snap ADDR LEN NAME / diff NAME NAME [--as u8|u32|f32]
@@ -57,6 +59,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import boom
 import frame
+import frametimes
 import gpuprof
 import names as wad_names
 import static
@@ -81,7 +84,7 @@ class CommandParser(argparse.ArgumentParser):
 
 
 def version():  # the daemon restarts when its code changes
-    return max(p.stat().st_mtime for p in (HERE / 'gowscope.py', HERE / 'static.py', HERE / 'names.py', HERE / 'frame.py', HERE / 'boom.py', HERE / 'gpuprof.py', HERE / 'shader.py', HERE / 'gcn.py'))
+    return max(p.stat().st_mtime for p in (HERE / 'gowscope.py', HERE / 'static.py', HERE / 'names.py', HERE / 'frame.py', HERE / 'boom.py', HERE / 'gpuprof.py', HERE / 'frametimes.py', HERE / 'shader.py', HERE / 'gcn.py'))
 
 
 def js_addr(text, decomp=None):
@@ -497,6 +500,13 @@ def cmd_frame(a, io, live):
 def cmd_gpu(a, io, live):
     try:
         gpuprof.cmd_gpu(a, io, live)
+    except (ValueError, FileNotFoundError, KeyError) as e:
+        raise Fail(str(e))
+
+
+def cmd_frametimes(a, io, live):
+    try:
+        frametimes.cmd_frametimes(a, io, live)
     except (ValueError, FileNotFoundError, KeyError) as e:
         raise Fail(str(e))
 
@@ -980,6 +990,14 @@ def parser():
          (['--back'], {'type': int, 'default': 0, 'help': 'also take up to N frames already in the live ring'}))
     gcmd('spikes', 'explain the spikes the game archived (with the normal frames before each), no watch needed')
     gcmd('report', 'explain a capture again (default: the latest)', (['file'], {'nargs': '?'}))
+    gcmd('shaders', 'mean cost of every shader in a capture, or what changed between two spans of it (default: the latest)',
+         (['file'], {'nargs': '?'}),
+         (['--range'], {'nargs': '+', 'metavar': 'A-B', 'help': 'GPU frames: one span, or two to compare'}),
+         (['--top'], {'type': int, 'default': 20}), analysis=False)
+    cmd('frametimes', cmd_frametimes, 'CPU side of the recorded frames: game thread, GPU thread and waits, short frames against long',
+        (['--last'], {'type': int, 'default': 5000, 'help': 'frames, when no --range is given'}),
+        (['--range'], {'nargs': '+', 'metavar': 'A-B', 'help': 'recorder frames: one line per span'}),
+        (['--save'], {'action': 'store_true', 'help': 'also write the recording for tools/framestat'}))
     cmd('watch', cmd_watch, 'hardware watchpoint: who writes/touches ADDR', (['addr'], {}),
         (['size'], {'nargs': '?', 'type': int, 'choices': [1, 2, 4, 8], 'help': 'default: the struct field\'s size, else 4'}),
         (['--rw'], {'action': 'store_true'}),
@@ -1002,7 +1020,7 @@ def parser():
 
 
 LOCAL_COMMANDS = {'fn', 'xref', 'grep', 'sym', 'struct', 'diff', 'find', 'run'}
-LOCAL_ACTIONS = {('boom', 'report'), ('gpu', 'report')}  # a user's attached report: no game needed
+LOCAL_ACTIONS = {('boom', 'report'), ('gpu', 'report'), ('gpu', 'shaders')}  # files: no game needed
 
 
 def initial_help(ap, argv, error=None):

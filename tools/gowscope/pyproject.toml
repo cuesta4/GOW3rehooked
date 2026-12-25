@@ -9,4 +9,4 @@ dependencies = ["frida>=17", "xxhash"]
 gowscope = "gowscope:main"
 
 [tool.setuptools]
-py-modules = ["gowscope", "static", "names", "memory", "frame", "boom", "gpuprof", "shader", "gcn"]
+py-modules = ["gowscope", "static", "names", "memory", "frame", "boom", "gpuprof", "frametimes", "shader", "gcn"]

@@ -1,5 +1,5 @@
 """Game shaders by code hash: where they live (file, WAD record), both port hashes, and the GCN listing."""
-import os, struct
+import functools, os, struct
 from pathlib import Path
 
 import gcn
@@ -64,16 +64,21 @@ def game_dir():
     return Path(g)
 
 
+@functools.cache
 def files(game):  # shader_parser.cpp Files(): the index's file numbers
     wads = [p.relative_to(game) for p in (game / 'EXEC' / 'WAD').rglob('*') if p.is_file() and p.suffix.lower() == '.wad']
     return [Path('eboot.bin')] + sorted(wads, key=lambda p: p.parts)
 
 
 def index(game):  # wad-hash2-*.index: {kind: {code_hash: (file, start, size, type)}}
+    paths = {kind: game / '_rehooked_' / 'shader_cache' / f'wad-hash2-{kind}.index' for kind in ('aes', 'xxh')}
+    return _index(tuple((kind, p, p.stat().st_mtime_ns) for kind, p in paths.items() if p.exists()))
+
+
+@functools.lru_cache(1)
+def _index(paths):  # kept until the port rewrites a file
     out = {}
-    for kind in ('aes', 'xxh'):
-        path = game / '_rehooked_' / 'shader_cache' / f'wad-hash2-{kind}.index'
-        if not path.exists(): continue
+    for kind, path, _ in paths:
         raw = path.read_bytes()
         magic, fmt, _, count = struct.unpack_from('<4I', raw)
         if magic != 0x49573347 or fmt != 1: continue

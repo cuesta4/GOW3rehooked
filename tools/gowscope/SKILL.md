@@ -74,6 +74,8 @@ gowscope gpu level 2                                # GPU timestamps live: 0 off
 gowscope gpu spikes                                 # spikes the game archived itself (GPU time > 1.25x median of last 64), each explained vs the normal frames before it: pass/draw/dispatch/upload that grew, VS/PS/CS named
 gowscope gpu watch --seconds 30 [--level 2]         # stream every frame (read from outside the game) to tools/local/gowscope/gpu/*.gpuprof, percentiles + spikes explained
 gowscope gpu report [FILE] --frame N                # explain one GPU frame of a capture again, no game needed
+gowscope gpu shaders [FILE] --range 24400-25060 28400-35890   # which shaders cost more in the second span of a capture (level 2 for draws); one span or none: the costliest
+gowscope frametimes [--last 5000] [--range A-B C-D] [--save]   # CPU side of each frame (debug runs, no watch needed): game thread, GPU thread, waits, longest host call
 gowscope boom watch --seconds 30                    # wait for bone anomaly / guard fault (auto-freezes frame)
 gowscope boom list --max 20; gowscope boom off      # inspect incident ring / disarm cleanly
 gowscope boom explain 1075                          # one incident: what changed, guard state, readers, writers, verdict, fix
@@ -240,5 +242,13 @@ Each report: a summary (`frames`, `ms` p50/p95/p99/max for watches, `spikes`), t
 - `copy_vs_baseline`: the copy command buffer (mirror, tables, texture uploads) against the baseline.
 - `outside_items_vs_baseline`: render time no pass/dispatch/resync covers (barriers, copies between blocks).
 - `new_items` / `missing_items`: work the spike ran that its neighbours did not, and the other way round.
+
+`gpu shaders [FILE] [--range A-B [C-D]]` averages the cost of each shader over a span, or ranks what changed between two (an
+effect on and off in one capture). Make sure of the state in each span: read the game's flag while capturing.
+
+`frametimes` reads the port's frame recorder (last 65536 frames of any debug run), so a long frame is judged after it
+happened: `short_half` against `long_tenth` shows whether the game thread computed (`game_cpu`), slept or waited
+(`game_host`, with `long_tenth_longest_host_call`), or the GPU thread was busy (`render`) or waiting (`fence`, `labels`).
+`--save` writes the file `tools/framestat` reads, without closing the game. Its frame numbers are the recorder's.
 
 `gpu report [FILE] [--frame N] [--top N]` explains a capture again without the game (default: the latest).

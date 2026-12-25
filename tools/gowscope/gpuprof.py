@@ -216,26 +216,70 @@ def shader_addrs(reports):
     return out
 
 
+def shader_costs(frames, mm, limit=400):
+    """Mean ms and runs per frame of each program (draws by pixel shader, or vertex shader without one), over at most `limit`
+    frames spread evenly."""
+    frames = [f for f in frames if f[7] & RECORDS and not f[7] & LAPPED]
+    frames = frames[::max(1, -(-len(frames) // limit))]
+    ms, runs = {}, {}
+    for f in frames:
+        for a, b, *_, kind, _, _, t in REC.iter_unpack(mm[f[0]:f[0] + f[6] * REC.size]):
+            if kind not in (1, 2): continue
+            key = ('cs', a) if kind == 2 else ('ps', b) if b else ('vs', a)
+            ms[key], runs[key] = ms.get(key, 0) + t, runs.get(key, 0) + 1
+    n = max(1, len(frames))
+    return {k: (ms[k] / n, runs[k] / n) for k in ms}, len(frames)
+
+
+def compare_shaders(io, path, spans, top, names):
+    """Cost of every shader in one span of GPU frames, or what changed from the first span to the second."""
+    frames, mm = load(path)
+    if not frames: raise ValueError(f'{path}: no frames')
+    spans = spans or [(frames[0][2], frames[-1][2])]
+    costs = []
+    for lo, hi in spans[:2]:
+        part = [f for f in frames if lo <= f[2] <= hi]
+        cost, used = shader_costs(part, mm)
+        if not used: raise ValueError(f'no frames with records in {lo}-{hi}: the capture has {frames[0][2]}-{frames[-1][2]}')
+        if not any(k[0] != 'cs' for k in cost): io.out('no draws: capture at level 2 for them')
+        costs.append(cost)
+        io.json({'gpu_frames': f'{lo}-{hi}', 'frames': len(part), 'sampled': used, 'gpu_ms': round(statistics.fmean(f[4] + f[5] for f in part), 3),
+                 'draws_ms': round(sum(v[0] for k, v in cost.items() if k[0] != 'cs'), 3), 'dispatches_ms': round(sum(v[0] for k, v in cost.items() if k[0] == 'cs'), 3)})
+    first, last = costs[0], costs[-1]
+    zero = (0.0, 0.0)
+    rank = (lambda k: -last[k][0]) if len(costs) == 1 else (lambda k: -abs(last.get(k, zero)[0] - first.get(k, zero)[0]))
+    for k in sorted(first.keys() | last.keys(), key=rank)[:top]:
+        row = {'shader': f'{k[0]} {k[1]:x}', 'name': names.get(f'{k[1]:x}'), 'ms': [round(c.get(k, zero)[0], 3) for c in costs], 'runs': [round(c.get(k, zero)[1], 1) for c in costs]}
+        if len(costs) == 2: row['change'] = round(row['ms'][1] - row['ms'][0], 3)
+        io.json(row)
+
+
 def name_shaders(live, addrs):
     """The WAD record of the shader code at each address now (shader.py), or {} without it."""
     try: import shader
     except ImportError: return {}
-    names = {}
-    for a in sorted(addrs):
-        try:
-            raw = live.call(f'const p = A(ptr("0x{a}")); if (p.readU32() !== 0xbeeb03ff) return null; '
-                            'return Array.from(new Uint8Array(p.readByteArray((p.add(4).readU32() + 1) * 8)));')
-            if not raw: continue
-            info, _ = shader.describe(code=bytes(raw))
-            names[a] = ' '.join(str(x) for x in (info.get('type'), info.get('record'), info['aes']) if x)
-        except Exception:
-            continue
+    names, proc = {}, Proc(live.pid)
+    try:
+        for a in sorted(addrs):
+            try:
+                header, words = struct.unpack('<II', proc.read(int(a, 16), 8))
+                if header != shader.HEADER or words > 1 << 20: continue
+                info, _ = shader.describe(code=proc.read(int(a, 16), (words + 1) * 8))
+                names[a] = ' '.join(str(x) for x in (info.get('type'), info.get('record'), info['aes']) if x)
+            except Exception:
+                continue
+    finally:
+        proc.close()
     return names
 
 
 def _report(io, live, path, opts, extra=None, flagged_only=False):
     summary, reports = analyze(path, flagged_only=flagged_only, **opts)
-    if live is not None and (names := name_shaders(live, shader_addrs(reports))):
+    addrs = shader_addrs(reports)
+    if not flagged_only:  # and the costliest ones, for `gpu shaders`
+        cost, _ = shader_costs(*load(path), limit=100)
+        addrs |= {f'{k[1]:x}' for k in sorted(cost, key=lambda k: -cost[k][0])[:60]}
+    if live is not None and (names := name_shaders(live, addrs)):
         path.with_suffix('.names.json').write_text(json.dumps(names, indent=1))
         summary, reports = analyze(path, names=names, flagged_only=flagged_only, **opts)
     io.json(summary | (extra or {}))
@@ -314,13 +358,24 @@ def particle_half(a, io, live, proc, info):
              'particles_including_resolve': total, 'per_active_frame': rows, 'lapped': reader.lapped})
 
 
+def ranges(texts):
+    out = []
+    for t in texts or ():
+        lo, sep, hi = t.partition('-')
+        if not sep or not lo.isdigit() or not hi.isdigit() or int(lo) >= int(hi): raise ValueError(f'{t}: a range is FIRST-LAST')
+        out.append((int(lo), int(hi)))
+    return out
+
+
 def cmd_gpu(a, io, live):
-    if a.action == 'report':
+    if a.action in ('report', 'shaders'):
         caps = sorted((LOCAL / 'gpu').glob('*.gpuprof'), key=lambda p: p.stat().st_mtime)
         path = pathlib.Path(a.file) if a.file else (caps[-1] if caps else None)
         if not path or not path.exists(): raise FileNotFoundError('no capture: run gowscope gpu watch or gpu spikes first')
         side = path.with_suffix('.names.json')
-        opts = dict(k=a.k, min_ms=a.min_ms, worst=a.worst, top=a.top, frame=a.frame, names=json.loads(side.read_text()) if side.exists() else None)
+        names = json.loads(side.read_text()) if side.exists() else {}
+        if a.action == 'shaders': return compare_shaders(io, path, ranges(a.range), a.top, names)
+        opts = dict(k=a.k, min_ms=a.min_ms, worst=a.worst, top=a.top, frame=a.frame, names=names)
         summary, reports = analyze(path, flagged_only=path.name.endswith('.spikes.gpuprof'), **opts)
         io.json(summary)
         for r in reports: io.json(r)
