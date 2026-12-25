@@ -179,6 +179,7 @@ constexpr Help help[]{
 #ifdef _WIN32
     {"Tools", "Compress game files", "Compresses the game files to free up disk space. You can restore them at any time."},
 #endif
+    {"Cut Content", "Rage of Sparta cut Moveset", "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits.", true},
 };
 constexpr int help_count = int(std::size(help));
 
@@ -252,8 +253,8 @@ constexpr ExtraItem extras[]{
         int(Extras::Damage::Taken),
     },
     {
-        "Cut Rage of Sparta Moves", Extras::Toggle::CutRage, nullptr, nullptr,
-        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings and flurries, L1 guard and specials, an R2 energy bolt, and the R1 Combo Blast (10+ hits).",
+        "Rage of Sparta cut Moveset", Extras::Toggle::CutRage, nullptr, nullptr,
+        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits.",
         cut_note, -1, "Cut Content",
     },
 };

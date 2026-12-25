@@ -175,7 +175,7 @@ Play with a gamepad or keyboard and mouse. Open **Options → Controls → Remap
 | Balanced Rage of Sparta | Blade of Olympus damage goes from 1.0x-1.8x to 2.4x-3.2x, by your highest weapon level |
 | Damage Dealt | Damage enemies take: 1/4x to 10x |
 | Damage Taken | Damage Kratos takes: 1/4x to 10x |
-| Cut Rage of Sparta Moves | Cut Content: unused Blade of Olympus combos, flurries, L1 guard/specials, R2 energy bolt, and R1 Combo Blast |
+| Rage of Sparta cut Moveset | Cut Content: unused Blade of Olympus combos, flurries, L1 guard/specials, R2 energy bolt, and R1 Combo Blast |
 
 Cheats and patches credits: **SpartanPort**, **Celogamez**, and **MayankS-Code**.
 
