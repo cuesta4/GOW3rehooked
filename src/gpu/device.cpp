@@ -760,6 +760,8 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     f.shaderStorageImageReadWithoutFormat = dc.storage_image_read_without_format ? VK_TRUE : VK_FALSE;
     f.shaderStorageImageWriteWithoutFormat = sup.shaderStorageImageWriteWithoutFormat;
     f.shaderStorageImageExtendedFormats = sup.shaderStorageImageExtendedFormats;
+    f.shaderSampledImageArrayDynamicIndexing = sup.shaderSampledImageArrayDynamicIndexing;  // bindless elements
+    f.shaderStorageImageArrayDynamicIndexing = sup.shaderStorageImageArrayDynamicIndexing;
     f.depthBiasClamp = sup.depthBiasClamp;
     f.logicOp = sup.logicOp;
     f.pipelineStatisticsQuery = sup.pipelineStatisticsQuery;
@@ -813,7 +815,7 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     if (SupportsBlendInterlock(pd, available)) {
         ext.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME), ext.push_back(VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME);
         interlock.fragmentShaderPixelInterlock = VK_TRUE, interlock.pNext = dcc.pNext, dcc.pNext = &interlock;
-        f.shaderStorageImageMultisample = f.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
+        f.shaderStorageImageMultisample = VK_TRUE;
     }
     if (temp_stats) ext.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, nullptr, VK_TRUE};  // sized index binding

@@ -142,7 +142,7 @@ struct Renderer::Impl {
     VkInstance inst = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     VkPhysicalDevice pd = VK_NULL_HANDLE;
-    float anisotropy = 0;
+    float anisotropy = 0, lod_bias_max = 2;
     float motion_blur_rate = 1;
     bool blend_interlock = false;
     DynamicCaps caps{};
@@ -683,6 +683,15 @@ struct Renderer::Impl {
     std::vector<u32> free_elements[kStorageBinding + 18];  // released by EvictTextures
     std::vector<std::pair<u32, u32>> pending_elements;     // {binding, element} freed while `flight` may still use them; drained on Retire()
     void DrainRetiredElements();
+    // Elements of the views of targets dropped while a frame records, which its draws may already use: `pending_elements` once
+    // that frame is `flight`.
+    std::vector<std::pair<u32, u32>> recorded_elements;
+    std::mutex recorded_lock;
+    void ReleaseViews(const Target& t) {
+        std::scoped_lock lock(recorded_lock);
+        for (auto [key, el] : t.views)
+            if (el) recorded_elements.emplace_back(u32(key >> 44) & 0xFF, el);  // the stencil views' keys also set bits 62 and 63
+    }
     bool evict_soon = false;  // a bindless array (evict_binding) filled up on a worker thread: evictions at the next Submit start
     u32 evict_binding = 0;
     std::vector<std::pair<u64, u64>> dirty;  // guest ranges written for this frame, sorted
@@ -1227,6 +1236,7 @@ struct Renderer::Impl {
     std::unordered_map<u64, u32> mesh;
     u32 mesh_copied = kRays;
     u32 slot_rays[2]{0, 0}, slot_mesh[2]{kRays, kRays};
+    std::atomic<u64> query_begun[kQueries / 64]{};  // the frame's mesh queries begun so far
     Buffer cond;
     u64 QueryBlock(const u32* b) const {  // the address an EVENT_WRITE dumps to when the CPU reads it, else 0
         const u64 a = ((u64)b[1] | (u64)(b[2] & 0xFFFF) << 32) & ~7ull;
@@ -1237,6 +1247,12 @@ struct Renderer::Impl {
     void MeshQuery(const u32* b, bool record);
     void EndQuery() {
         if (query_on != ~0u) vkCmdEndQuery(cmd, query_pool[slot], query_on), query_on = ~0u;
+    }
+    // `query_next`, unless a draw of the same query recorded in another block began it: once per frame is all a query can be.
+    void BeginMeshQuery() {
+        const u32 q = std::exchange(query_next, ~0u);
+        if (!(query_begun[q / 64].fetch_or(1ull << q % 64, std::memory_order_relaxed) >> q % 64 & 1))
+            vkCmdBeginQuery(cmd, query_pool[slot], q, 0), query_on = q;
     }
     std::pair<u32, u32> CopyRange();
     void CopyQueries(std::pair<u32, u32> range);

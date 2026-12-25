@@ -261,7 +261,7 @@ bool Renderer::Impl::Setup(std::string& error, bool upload_on_main) {
     {
         VkPhysicalDeviceProperties pp;
         vkGetPhysicalDeviceProperties(pd, &pp);
-        tick_ms = pp.limits.timestampPeriod * 1e-6;
+        tick_ms = pp.limits.timestampPeriod * 1e-6, lod_bias_max = pp.limits.maxSamplerLodBias;
     }
     // Allow GoWscope to request timestamps without enabling the other debug collectors.
     const char* timestamps = std::getenv("GOW3_GPU_TIMESTAMPS");
@@ -490,16 +490,17 @@ void Renderer::Impl::MeshQuery(const u32* b, bool record) {
         if (!in_worker && query_next != ~0u) mesh[a] = query_next;
         return;
     }
-    if (record && query_next != ~0u && query_on == ~0u) vkCmdBeginQuery(cmd, query_pool[slot], query_next, 0), query_on = query_next;
+    if (record && query_next != ~0u && query_on == ~0u) BeginMeshQuery();
     if (record) EndQuery();
     query_next = ~0u;
 }
 
 // The walk, at a draw: when it is predicated on a query `cond` lacks, the queries numbered since the last copy go there
-// first (CopyQueries, before it in its command buffer).
+// first (CopyQueries, before it in its command buffer), up to one still open: the copy would wait for its end forever.
 std::pair<u32, u32> Renderer::Impl::CopyRange() {
     const auto q = pred ? mesh.find(pred) : mesh.end();
-    return q == mesh.end() || q->second < mesh_copied ? std::pair<u32, u32>{} : std::pair{std::exchange(mesh_copied, query_seq), query_seq};
+    const u32 end = std::min(query_next, query_seq);
+    return q == mesh.end() || q->second < mesh_copied || q->second >= end ? std::pair<u32, u32>{} : std::pair{std::exchange(mesh_copied, end), end};
 }
 void Renderer::Impl::CopyQueries(std::pair<u32, u32> range) {
     EndRendering(false);
@@ -1333,6 +1334,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         if (caps.path == ShaderPath::Objects) {
             SetPolygonMode(cmd, VK_POLYGON_MODE_FILL);
             SetLogicOpEnable(cmd, VK_FALSE);
+            vkCmdSetLineWidth(cmd, 1.0f);
             SetVertexInput(cmd, 0, nullptr, 0, nullptr);
         }
     }
@@ -1534,7 +1536,7 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
         else vkCmdDrawIndexed(cmd, op == 0x27 ? b[3] : b[2], inst, first_index, (int)ctx[0x102], 0);
     };
     // The mesh query its dump left for this draw begins here, inside the pass; a predicated draw runs on its query's count.
-    if (query_next != ~0u) EndQuery(), vkCmdBeginQuery(cmd, query_pool[slot], query_next, 0), query_on = std::exchange(query_next, ~0u);
+    if (query_next != ~0u) EndQuery(), BeginMeshQuery();
     const auto pred_q = pred ? mesh.find(pred) : mesh.end();
     if (pred_q != mesh.end()) {
         const VkConditionalRenderingBeginInfoEXT ci{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, nullptr, cond.buf, (slot * kQueries + pred_q->second) * 4ull};
@@ -2101,6 +2103,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     if (r.slot_rays[r.slot]) vkResetQueryPool(r.dev, r.query_pool[r.slot], 0, r.slot_rays[r.slot]);
     if (r.slot_mesh[r.slot] > Impl::kRays) vkResetQueryPool(r.dev, r.query_pool[r.slot], Impl::kRays, r.slot_mesh[r.slot] - Impl::kRays);
     r.slot_rays[r.slot] = 0, r.slot_mesh[r.slot] = Impl::kRays, r.query_blocks.clear();
+    for (auto& w : r.query_begun) w.store(0, std::memory_order_relaxed);
     r.mesh.clear(), r.mesh_copied = Impl::query_seq = Impl::kRays, Impl::query_next = Impl::query_on = ~0u, Impl::pred = 0;
     auto temp_ts = [&](VkCommandBuffer c, u32 k) { if (r.temp_qp) vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, r.temp_qp, r.slot * 6 + k); };
     // After an overflow, the longest age that frees an eighth of the full array (age 1 keeps only what the frame that
@@ -2298,7 +2301,10 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             }
             if (draw) r.RegisterStencil();
             const u64 query = op == 0x46 ? r.QueryBlock(b) : 0;
-            if (op == 0x46 && r.MeshDump(b)) return r.MeshQuery(b, !r.blocks.empty() && r.blocks.back().serial);
+            if (op == 0x46 && r.MeshDump(b)) {
+                if (r.blocks.empty() && Impl::query_next != ~0u) open({si, i}, true);  // an empty query before the first draw
+                return r.MeshQuery(b, !r.blocks.empty() && r.blocks.back().serial);
+            }
             if (!draw && op != 0x15 && !query) return;
             const auto copy = draw ? r.CopyRange() : std::pair<u32, u32>{};  // a predicated draw's queries, before it
             // Keep consecutive grab/draw pairs in the dispatch block so they share one read-only depth reduction.
@@ -2647,6 +2653,7 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         r.flight.query_blocks.swap(r.query_blocks);
         r.flight.on_retired = {};
     }
+    r.pending_elements.insert(r.pending_elements.end(), r.recorded_elements.begin(), r.recorded_elements.end()), r.recorded_elements.clear();
     r.stage_at = 0, r.stage_used = 0;  // the retired frame's staging chunks
     r.TrimFrameBuffers();
     GOW3_DIAG r.stats.record_ms = ms(t_begin, t_recorded), r.stats.gpu_ms = retire_ms;

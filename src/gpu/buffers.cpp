@@ -744,6 +744,7 @@ u64 Renderer::Impl::RecordReadback(const VkCommandBufferBeginInfo& bi) {
         TempLabel(primary, "readback");  // TEMP perf
         vkCmdCopyBuffer(primary, mirror, (rbq ? rb_dev : rb).buf, (u32)back.size(), back.data());
         TempLabelEnd(primary);  // TEMP perf
+        if (!rbq) StageBarrier(primary, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     }
     if (rbq && rb_total) {
         vkResetCommandBuffer(rb_cmd, 0);
@@ -752,6 +753,7 @@ u64 Renderer::Impl::RecordReadback(const VkCommandBufferBeginInfo& bi) {
         const VkBufferCopy c{0, 0, rb_total};
         vkCmdCopyBuffer(rb_cmd, rb_dev.buf, rb.buf, 1, &c);
         TempLabelEnd(rb_cmd);  // TEMP perf
+        StageBarrier(rb_cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
         vkEndCommandBuffer(rb_cmd);
     }
     return rb_total;

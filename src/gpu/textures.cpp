@@ -1934,8 +1934,7 @@ void Renderer::Impl::EvictTextures(u32 age, bool defer_elements, bool vram) {
             graves.views.insert(graves.views.end(), t.owned_views.begin(), t.owned_views.end());
             for (auto& [f, v] : t.attach)
                 if (v && v != t.t.view) graves.views.push_back(v);
-            for (auto [key, el] : t.views)
-                if (el) free_elements[u32(key >> 44)].push_back(el);
+            ReleaseViews(t);
             if (t.t.img) graves.own.push_back(t.t);
             if (t.stencil_copy.img) graves.own.push_back(t.stencil_copy);
             if (t.storage_copy.img) graves.own.push_back(t.storage_copy);
@@ -2480,8 +2479,7 @@ Renderer::Impl::Target* Renderer::Impl::DisplayTarget(const Target& scene) {
             graves.views.insert(graves.views.end(), old.owned_views.begin(), old.owned_views.end());
             for (auto& [f, v] : old.attach)
                 if (v && v != old.t.view) graves.views.push_back(v);
-            for (auto [key, el] : old.views)
-                if (el) free_elements[u32(key >> 44)].push_back(el);
+            ReleaseViews(old);
             if (old.t.img) graves.own.push_back(old.t);
             if (old.stencil_copy.img) graves.own.push_back(old.stencil_copy);
             if (old.storage_copy.img) graves.own.push_back(old.storage_copy);
@@ -2550,8 +2548,7 @@ Renderer::Impl::Target* Renderer::Impl::EnsureSrMbTarget(Target& dst, const Targ
             graves.views.insert(graves.views.end(), dst.owned_views.begin(), dst.owned_views.end());
             for (auto& [f, v] : dst.attach)
                 if (v && v != dst.t.view) graves.views.push_back(v);
-            for (auto [key, el] : dst.views)
-                if (el) free_elements[u32(key >> 44)].push_back(el);
+            ReleaseViews(dst);
             graves.own.push_back(dst.t);
             std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);
         }
@@ -3058,7 +3055,7 @@ u32 Renderer::Impl::Sampler(const u32* s, float lod_bias) {
                                                   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE};
         return t[m & 7];
     };
-    const u32 aniso = r0 >> 9 & 7, compare = r0 >> 12 & 7, reduction = r0 >> 29 & 3, mag = r1 >> 20 & 3, min = r1 >> 22 & 3, mip = r1 >> 26 & 3;
+    const u32 aniso = r0 >> 9 & 7, compare = r0 >> 12 & 7, reduction = compare ? 0 : r0 >> 29 & 3, mag = r1 >> 20 & 3, min = r1 >> 22 & 3, mip = r1 >> 26 & 3;
     VkSamplerReductionModeCreateInfo rm{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, nullptr,
                                         reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : reduction == 2 ? VK_SAMPLER_REDUCTION_MODE_MAX
                                                                                         : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE};
@@ -3066,12 +3063,13 @@ u32 Renderer::Impl::Sampler(const u32* s, float lod_bias) {
     ci.magFilter = mag & 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, ci.minFilter = min & 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = clamp(r0), ci.addressModeV = clamp(r0 >> 3), ci.addressModeW = clamp(r0 >> 6);
-    ci.mipLodBias = float(s16(((r1 & 0x3FFF) ^ 0x2000) - 0x2000)) / 256.0f + lod_bias;  // guest bias plus the SR scene bias
+    ci.mipLodBias = std::clamp(float(s16(((r1 & 0x3FFF) ^ 0x2000) - 0x2000)) / 256.0f + lod_bias, -lod_bias_max, lod_bias_max);  // guest bias plus the SR scene bias
     ci.anisotropyEnable = aniso && (mag >= 2 || min >= 2), ci.maxAnisotropy = float(1u << std::min(aniso, 4u));
     ci.compareEnable = compare != 0, ci.compareOp = VkCompareOp(compare);
     ci.minLod = float(r0 >> 32 & 0xFFF) / 256.0f, ci.maxLod = float(r0 >> 44 & 0xFFF) / 256.0f;
     if (anisotropy > 1 && (mag & 1) && (min & 1) && mip == 2 && !compare && !reduction && ci.maxLod > ci.minLod)
         ci.anisotropyEnable = VK_TRUE, ci.maxAnisotropy = anisotropy;
+    ci.minLod = std::min(ci.minLod, ci.maxLod);
     if (const char* f = DebugOption("GOW3_FORCE_LOD")) ci.minLod = ci.maxLod = std::strtof(f, nullptr);  // diagnostic: one mip only
     const u32 border = r1 >> 62;
     ci.borderColor = border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : border == 2 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
@@ -3229,6 +3227,15 @@ void Renderer::Impl::Upload(VkCommandBuffer c, std::vector<GuestTex*>& list, Buf
         }
         if (!dst_buf) Note("texture upload buffer allocation failed");
     }
+    std::vector<VkImage> surfaces_written;  // T#s sharing a surface image write it one after the other
+    auto order = [&](const GuestTex& g) {
+        if (!g.surf) return;
+        constexpr auto stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+        constexpr auto writes = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        if (std::ranges::find(surfaces_written, g.t.img) != surfaces_written.end())
+            StageBarrier(c, stages, writes, stages, writes), surfaces_written.clear();
+        surfaces_written.push_back(g.t.img);
+    };
     bool detiled_buf = false;
     std::vector<VkBufferCopy> linear;  // linear textures into `dst_buf`
     for (auto& j : jobs) {
@@ -3246,7 +3253,8 @@ void Renderer::Impl::Upload(VkCommandBuffer c, std::vector<GuestTex*>& list, Buf
         const VkPipeline p = Detiler(g.tile, g.bits, j.direct ? 2 : 0);
         if (!p) continue;
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-        if (j.direct) {  // T#s sharing a surface image write the same bytes of one memory: no order between them, as for copies
+        if (j.direct) {
+            order(g);
             const VkDescriptorBufferInfo in{mirror, g.base, g.size}, info{tables.buf, j.info, sizeof(TilingInfo)};
             for (u32 m = 0; m < g.img_levels; ++m) {
                 const VkDescriptorImageInfo dst{VK_NULL_HANDLE, MipView(g, m, true), VK_IMAGE_LAYOUT_GENERAL};
@@ -3276,6 +3284,7 @@ void Renderer::Impl::Upload(VkCommandBuffer c, std::vector<GuestTex*>& list, Buf
         if (j.direct) continue;
         if (j.scratch != ~0ull && !dst_buf) continue;
         GuestTex& g = *j.g;
+        order(g);
         VkBufferImageCopy regions[std::size(g.mips)];
         for (u32 m = 0; m < g.img_levels; ++m)
             regions[m] = {(j.scratch == ~0ull ? g.base : dst_base + j.scratch) + g.mips[m].offset, g.mips[m].pitch, g.mips[m].height,

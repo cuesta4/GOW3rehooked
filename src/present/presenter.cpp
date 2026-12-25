@@ -655,12 +655,12 @@ bool Show(Frame& frame, VkRect2D& area, VkExtent2D& input, u64 address, bool bgr
     if (!frame.game || frame.game_image != game.image || frame.game_format != view_format) {
         for (VkImageView* old : {&frame.game, &frame.linear})
             if (*old) vkDestroyImageView(device, std::exchange(*old, VkImageView{}), nullptr);
-        VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = game.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        // Sampled only: the target can be a storage image, which an sRGB (or, on some GPUs, a BGRA) format cannot be.
+        const VkImageViewUsageCreateInfo sampled{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+        VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled, .image = game.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
             .format = view_format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         Check(vkCreateImageView(device, &view, nullptr, &frame.game), "Create display buffer view");
-        // Sampled only: the target can be a storage image, which an sRGB format cannot be. No sibling (not 8-bit): no CMAA2.
-        const VkImageViewUsageCreateInfo sampled{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
-        view.pNext = &sampled, view.format = Sibling(view_format, true);
+        view.format = Sibling(view_format, true);  // no sibling (not 8-bit): no CMAA2
         if (anti_aliasing == AntiAliasing::Cmaa2 && view.format)
             Check(vkCreateImageView(device, &view, nullptr, &frame.linear), "Create display buffer sRGB view");
         frame.game_image = game.image;
@@ -879,6 +879,11 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame, bool cinematic, st
             vkCmdPipelineBarrier2(frame.cmd, &dep_src);
             const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {extent.width, extent.height, 1}};
             vkCmdCopyImageToBuffer(frame.cmd, dst_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, screen_stage.buf, 1, &region);
+            const VkMemoryBarrier2 to_host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+            const VkDependencyInfo dep_host{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &to_host};
+            vkCmdPipelineBarrier2(frame.cmd, &dep_host);
             const VkImageMemoryBarrier2 to_present{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                 .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
                 .dstStageMask = VK_PIPELINE_STAGE_2_NONE, .dstAccessMask = VK_ACCESS_2_NONE,

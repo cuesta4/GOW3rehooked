@@ -662,8 +662,7 @@ void Renderer::Impl::DlaaEvaluate(bool can_rotate) {
             graves.views.insert(graves.views.end(), output.owned_views.begin(), output.owned_views.end());
             for (auto [f, v] : output.attach)
                 if (v && v != output.t.view) graves.views.push_back(v);
-            for (auto [key, el] : output.views)
-                if (el) pending_elements.emplace_back(u32(key >> 44), el);
+            ReleaseViews(output);
             graves.own.push_back(output.t);
             output = {};
             std::atomic_ref(epoch).fetch_add(1, std::memory_order_release);
