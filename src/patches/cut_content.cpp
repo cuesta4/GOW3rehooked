@@ -28,7 +28,7 @@ BudgetFn original_budget;
 constexpr u32 kExtraHeap = 1024 * 1024, kExtraVideo = 512 * 1024;  // added clips, scripts, and tornado particles
 u64 PS4_SYSV_ABI Budget(const char* name, u32* heap, u32* video, int large) {
     const u64 found = original_budget(name, heap, video, large);
-    if (!Hooks::CompareCaseInsensitive(name, "R_Hero")) {
+    if (name && !Hooks::CompareCaseInsensitive(name, "R_Hero")) {
         loading = Wanted() != 0;
         if (found && loading) *heap += kExtraHeap, *video += kExtraVideo;
     }
