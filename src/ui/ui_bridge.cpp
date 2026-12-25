@@ -328,6 +328,8 @@ bool PlayStationPrompts() {
     if (style == PromptStyle::PlayStation || style == PromptStyle::Xbox) return style == PromptStyle::PlayStation;
     return IsPlayStation(gamepad_image.load(std::memory_order_relaxed));
 }
+// With no layer up: ClearInputKeys leaves the mouse buttons, and one held since a layer closed would stay down.
+static void ClearInput() { GetIO().ClearInputKeys(); GetIO().ClearInputMouse(); GetIO().ClearEventsQueue(); }
 bool ProcessEvent(const SDL_Event& event) {
     TrackPromptDevice(event);
     // An overlay can take input before ImGui has drawn its first frame. Keep key releases flowing to the game
@@ -340,7 +342,7 @@ bool ProcessEvent(const SDL_Event& event) {
     if (event.type == SDL_EVENT_GAMEPAD_ADDED && event.gdevice.which == Gow3::LiveInput::Gamepad())
         ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     ImGui_ImplSDL3_ProcessEvent(&event);
-    if (!active) { GetIO().ClearInputKeys(); GetIO().ClearEventsQueue(); }
+    if (!active) ClearInput();
     return key_captured || (ui_capture && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_TEXT_INPUT ||
         event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_WHEEL ||
         event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN));
@@ -358,7 +360,7 @@ void NewFrame() {
     UpdateRetiring();
     ui_visible = GetDrawData()->CmdListsCount != 0;
     ui_capture = MustKeepDrawing() && (GetIO().NavActive || GetIO().WantCaptureMouse || GetIO().WantCaptureKeyboard);
-    if (!MustKeepDrawing()) { GetIO().ClearInputKeys(); GetIO().ClearEventsQueue(); }
+    if (!MustKeepDrawing()) ClearInput();
 }
 void UseSdrPipeline(const ImGui_ImplVulkan_PipelineInfo& info) {
     std::scoped_lock lock(ui_mutex);
