@@ -2391,7 +2391,9 @@ const Renderer::Impl::RedirectCache& Renderer::Impl::Redirects() const {
         TargetsAt(b, [&](const Target& g) {
             if (g.depth || g.samples != 1) return;
             const u32 gr = std::atomic_ref(g.rendered).load(std::memory_order_relaxed);
-            if (gr != ~0u && int(gr - dr) > 0) stale = true;
+            // A flip buffer's draw stamps the guest target (GetTarget) just before the display target it renders into: this
+            // frame's stamp alone does not make the display target stale.
+            if (gr != ~0u && int(gr - dr) > 0 && !(gr == frame && flip(b))) stale = true;
         });
         return !stale;
     };
