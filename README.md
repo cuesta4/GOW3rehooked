@@ -172,6 +172,9 @@ Play with a gamepad or keyboard and mouse. Open **Options → Controls → Remap
 | Infinite Double Jumps | Unlimited air jumps |
 | Unlock Chaos Difficulty | Unlocks Chaos in New Game without beating the game |
 | Automatic QTE | Auto-completes presses, mash, holds, and stick rotations |
+| Balanced Rage of Sparta | Blade of Olympus damage goes from 1.0x-1.8x to 2.4x-3.2x, by your highest weapon level |
+| Damage Dealt | Damage enemies take: 1/4x to 10x |
+| Damage Taken | Damage Kratos takes: 1/4x to 10x |
 
 Cheats and patches credits: **SpartanPort**, **Celogamez**, and **MayankS-Code**.
 
