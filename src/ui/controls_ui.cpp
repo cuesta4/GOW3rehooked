@@ -179,7 +179,7 @@ constexpr Help help[]{
 #ifdef _WIN32
     {"Tools", "Compress game files", "Compresses the game files to free up disk space. You can restore them at any time."},
 #endif
-    {"Cut Content", "Rage of Sparta cut Moveset", "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits. You must restart the game once after enabling this option to load the new moves.", true},
+    {"Cut Content", "Rage of Sparta cut Moveset", "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits.", true},
 };
 constexpr int help_count = int(std::size(help));
 
@@ -197,7 +197,7 @@ constexpr const char* cut_note = "You must restart the game once after enabling 
 constexpr ExtraItem extras[]{
     {
         "Rage of Sparta cut Moveset", Extras::Toggle::CutRage, nullptr, nullptr,
-        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits. You must restart the game once after enabling this option to load the new moves.",
+        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings, flurries when held, L1 guard (cancels normal attacks) with L1+Square/Triangle/Circle/Cross specials, an R2 energy bolt (ground and air), and the R1 Combo Blast finisher at 10+ hits.",
         cut_note, -1, "Cut Content",
     },
     {
@@ -787,9 +787,11 @@ void Screen::DrawCheats(const Layout& L, ImDrawList* list, ImFont* font) {
         list->AddLine({L.right_x, note_top}, {L.right_x, y - note_size * 0.35f}, Fade(Theme::GoldBronze, 0.55f),
                       std::max(1.8f, 0.12f * L.cqw));
     }
-    y += body * 0.6f;
-    WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted,
-             Tr("Cheats and patches apply as soon as you change them, and stay as you left them for the next launch."));
+    if (entry.toggle != Extras::Toggle::CutRage) {
+        y += body * 0.6f;
+        WrapText(list, text_font, body, {L.right_x, y}, L.right_w, Theme::TextMuted,
+                 Tr("Cheats and patches apply as soon as you change them, and stay as you left them for the next launch."));
+    }
 }
 
 void Screen::HelpRow(int index, ImFont* font) {
