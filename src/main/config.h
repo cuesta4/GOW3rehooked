@@ -138,9 +138,7 @@ struct Config {
     bool cheat_unlock_chaos = false;
     bool cheat_auto_qte = false;
     bool balanced_rage = false;
-    bool cut_combos = false;                // the Cut Content section
-    bool cut_specials = false;
-    bool cut_blast = false;
+    bool cut_rage = false;                  // the Cut Content section
     unsigned cheat_damage_dealt = 100;      // DamageScales, percent
     unsigned cheat_damage_taken = 100;
     bool motion_blur = true;

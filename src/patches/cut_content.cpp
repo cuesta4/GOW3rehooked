@@ -20,21 +20,17 @@ namespace {
 using Hooks::Guest;
 std::atomic<bool> loading;  // the hero being loaded, or loaded last, comes from the rebuilt WAD
 
-u32 Wanted() {
-    using Extras::Toggle;
-    return (Extras::Enabled(Toggle::CutCombos) ? Combos : 0) | (Extras::Enabled(Toggle::CutSpecials) ? Specials : 0) |
-           (Extras::Enabled(Toggle::CutBlast) ? Blast : 0);
-}
+u32 Wanted() { return Extras::Enabled(Extras::Toggle::CutRage) ? (Combos | Specials | Blast) : 0; }
 
 // 01100E40 reads a WAD's memory budget (heap and video bytes) from R_PERM's table. The game asks before it opens the file.
 using BudgetFn = u64(PS4_SYSV_ABI*)(const char*, u32*, u32*, int);
 BudgetFn original_budget;
-constexpr u32 kExtraHeap = 1024 * 1024;  // the added clips and scripts take half of it
+constexpr u32 kExtraHeap = 1024 * 1024, kExtraVideo = 512 * 1024;  // added clips, scripts, and tornado particles
 u64 PS4_SYSV_ABI Budget(const char* name, u32* heap, u32* video, int large) {
     const u64 found = original_budget(name, heap, video, large);
     if (!Hooks::CompareCaseInsensitive(name, "R_Hero")) {
         loading = Wanted() != 0;
-        if (found && loading) *heap += kExtraHeap;
+        if (found && loading) *heap += kExtraHeap, *video += kExtraVideo;
     }
     return found;
 }
@@ -213,30 +209,32 @@ struct Bolt {
 };
 Bolt bolt;
 
-// goGodModeComboBlast is only a smoke funnel mesh with no particles or light. While it runs, spiral Blade of Olympus energy
-// bursts (goOlympusSpecial) around Kratos inside the blast radius so it shares the sword's blue-white sparks and lighting.
+// Layers the imported goolympustornado vortex particles (BottomDust, BottomRock, lightningTwirl — without its mesh) and
+// spiraling Blade of Olympus energy bursts (goOlympusSpecial) over goGodModeComboBlast's blue funnel.
 struct VortexFx {
     static constexpr float kPulse = .09f, kSpin = 5.5f, kRise = 4.5f;
     struct Spark { u64 effect = 0; float angle = 0, dist = 0, y = 0, scale = 1; };
+    u64 tornado = 0, hero_wad = 0, god_wad = 0;
     std::array<Spark, 4> sparks{};
-    u64 wad = 0;
     float clock = 0, phase = 0;
     u32 slot = 0;
 
     void Clear() {
-        const bool alive = wad && GodModeWad() == wad;
-        for (Spark& s : sparks) DestroyEffect(s.effect, alive);
-        wad = 0, clock = 0;
+        DestroyEffect(tornado, hero_wad && *Guest<const u64*>(0x453278) == hero_wad);
+        const bool god_alive = god_wad && GodModeWad() == god_wad;
+        for (Spark& s : sparks) DestroyEffect(s.effect, god_alive);
+        hero_wad = 0, god_wad = 0, clock = 0;
     }
     void Tick(float seconds) {
         const u32 active = *Guest<const u32*>(0x462664);
         const u64 vortex = *Guest<const u64*>(0x462678), tier = *Guest<const u64*>(0x462670);
-        if (!active || !vortex || !tier) return Clear();
-        const u64 current = GodModeWad();
-        if (!current) return Clear();
-        if (wad != current) Clear(), wad = current;
+        const u64 current_hero = *Guest<const u64*>(0x453278), current_god = GodModeWad();
+        if (!active || !vortex || !tier || !current_hero || !current_god) return Clear();
+        if (hero_wad != current_hero || god_wad != current_god) Clear(), hero_wad = current_hero, god_wad = current_god;
         const Vec3 center = Read<Vec3>(vortex + 0x70);
         const float radius = Read<float>(tier + 0x10);
+        if (!tornado && (tornado = SpawnEffect(hero_wad, "goolympustornado", 4u)))
+            PlaceEffect(tornado, center, {0, 0, 1}, radius / 9.f);
         if ((clock -= seconds) <= 0) {
             clock = kPulse;
             Spark& s = sparks[slot];
@@ -247,14 +245,13 @@ struct VortexFx {
             s.dist = radius * (.28f + .44f * float(slot & 1));
             s.y = .4f;
             s.scale = .9f + .05f * radius;
-            s.effect = SpawnEffect(wad, "goOlympusSpecial", 8u);
+            s.effect = SpawnEffect(god_wad, "goOlympusSpecial", 8u);
         }
         for (Spark& s : sparks) {
             if (!s.effect) continue;
             s.angle += kSpin * seconds, s.y += kRise * seconds;
             const float c = std::cos(s.angle), sn = std::sin(s.angle);
-            const Vec3 pos{center[0] + c * s.dist, center[1] + s.y, center[2] + sn * s.dist};
-            PlaceEffect(s.effect, pos, {-sn, .25f, c}, s.scale);
+            PlaceEffect(s.effect, {center[0] + c * s.dist, center[1] + s.y, center[2] + sn * s.dist}, {-sn, .25f, c}, s.scale);
         }
     }
 };

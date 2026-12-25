@@ -13,7 +13,7 @@ enum Part : std::uint32_t { Combos = 1, Specials = 2, Blast = 4 };  // the switc
 
 // The block appended to the hero's script data: which branches each part turns on, switched in memory while the game runs.
 inline constexpr std::uint32_t kMagic = 0x55433347;    // "G3CU"
-inline constexpr std::uint32_t kVersion = 7;           // raise it whenever the generated WAD changes: older files are made again
+inline constexpr std::uint32_t kVersion = 13;          // raise it whenever the generated WAD changes: older files are made again
 inline constexpr std::uint32_t kScriptBytes = 1977408; // DC_WAD_R_Hero as shipped; the block starts here
 inline constexpr std::uint32_t kExportHash = 0x8632b5, kExportOffset = 0x488;  // an exported record of it, to find it in memory
 struct Header {

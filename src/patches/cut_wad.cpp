@@ -13,6 +13,7 @@
 #include <chrono>
 #include <map>
 #include <numbers>
+#include <optional>
 
 namespace Gow3::CutContent {
 std::uint32_t Hash(std::string_view name) {
@@ -37,9 +38,9 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using s32 = std::int32_t;
 using View = std::span<const u8>;
-constexpr u32 kScripts = 0x9000c, kAnimation = 0x340001;
+constexpr u32 kScripts = 0x9000c, kAnimation = 0x340001, kTexture = 0xd0001;
 
-size_t FindRecord(View wad, u32 kind, std::string_view name) {
+std::optional<size_t> TryFindRecord(View wad, u32 kind, std::string_view name) {
     for (size_t at = 0; at + 64 <= wad.size();) {
         const u32 size = Get<u32>(wad, at + 4);
         const auto* text = reinterpret_cast<const char*>(wad.data() + at + 8);
@@ -49,9 +50,14 @@ size_t FindRecord(View wad, u32 kind, std::string_view name) {
         }
         at += 64 + ((u64(size) + 15) & ~u64(15));
     }
+    return std::nullopt;
+}
+size_t FindRecord(View wad, u32 kind, std::string_view name) {
+    if (const auto at = TryFindRecord(wad, kind, name)) return *at;
     Fail(std::format("no {} record", name));
 }
 View Payload(View wad, size_t record) { return wad.subspan(record + 64, Get<u32>(wad, record + 4)); }
+View WholeRecord(View wad, size_t record) { return wad.subspan(record, 64 + ((u64(Get<u32>(wad, record + 4)) + 15) & ~u64(15))); }
 
 // ---- Animation packs: u32 size at 0x1c, u16 descriptors and u16 sub-packs at 0x20, u32 clips at 0x24, the sub-packs'
 // offsets at 0x2c, then the descriptors {kind, offset}: 0x03000000 the skeleton, 0x0100000b the end. ----
@@ -309,7 +315,7 @@ constexpr u32 kSwing = At(0xf4134), kFinalSwing = At(0xf416c), kGroundHit = At(0
 constexpr u32 kIntoGround = At(0x2178c), kReckoning = At(0x21738);
 constexpr u32 kRecovery = At(0xf3f60);                                         // from here a hit or a guard may interrupt
 constexpr u32 kShockwave[]{At(0xf4010), At(0xf404c), At(0xf40cc), At(0xf4100)};  // RunSlam11's ground impact: effect, concussion, rumble
-constexpr u32 kCamera[]{At(0x197010), At(0x197078)}, kSlowOnHit = At(0x1970ea);  // RunLeap01's: the camera moves in, then closer; slow motion
+constexpr u32 kCamera[]{At(0x199e74), At(0x197010)}, kSlowOnHit = At(0x199e5e);  // Spin's smooth zoom (0.80), Rush's closer zoom (0.75); Spin's hit slow-mo
 constexpr u32 kLight = At(0xf3ec4), kLaunch = At(0x196f04);                    // hit windows: a stagger, a knock back
 
 struct Hit { float from, to, damage; bool launch = false; };
@@ -340,7 +346,8 @@ private:
     static constexpr std::int16_t kBlastHits = 10;
     Bytes out;
     std::vector<Gate> gates;
-    std::map<u32, std::vector<u32>> added;
+    std::map<u32, std::vector<u32>> added, added_front;
+    std::array<u32, 6> combo_moves{};
 
     void Link(u32 at, u32 target) { Put(out, at, s32(target - at)); }
     std::vector<u32> Read(u32 move, List list) const {
@@ -357,9 +364,11 @@ private:
         items.empty() ? Put(out, move + list, 0u) : Link(move + list, at);
     }
     u32 Clone(u32 from, u32 size) {
+        Pad(out, 4);
         const u32 at = u32(out.size());
         out.resize(at + size);
         std::memcpy(out.data() + at, out.data() + from, size);
+        Pad(out, 4);
         return at;
     }
 
@@ -437,18 +446,23 @@ private:
         for (const u32 file : branches) gates.push_back({At(file), part, Get<u32>(out, At(file)), target - At(file)});
     }
     // Branches added to a shipped move stay without any valid state, so the game skips them, until the part is on.
-    void Add(Part part, u32 move, u32 branch) {
+    void Add(Part part, u32 move, u32 branch, bool front = false) {
         gates.push_back({branch + 8, part, 0, Get<u32>(out, branch + 8)});
         Put(out, branch + 8, 0u);
-        added[move].push_back(branch);
+        (front ? added_front : added)[move].push_back(branch);
     }
     void WriteAdded() {
+        for (auto& [move, branches] : added_front) {
+            auto list = Read(move, Branches);
+            list.insert(list.begin(), branches.begin(), branches.end());
+            Write(move, Branches, list);
+        }
         for (auto& [move, branches] : added) {
             auto list = Read(move, Branches);
             list.insert(list.end(), branches.begin(), branches.end());
             Write(move, Branches, list);
         }
-        added.clear();
+        added_front.clear(), added.clear();
     }
 
     void BuildCombos() {
@@ -456,6 +470,7 @@ private:
                   slam3 = NewMove("MOV_OlympusCutSlam03", "wpnOlympusSlam03", 1.5f), slam4 = NewMove("MOV_OlympusCutSlam04", "wpnOlympusSlam04", 1.35f),
                   slashes = NewMove("MOV_OlympusCutSlashStart", "wpnOlympusSlashStart", 1.5f),
                   slams = NewMove("MOV_OlympusCutSlamStart", "wpnOlympusSlamStart", 1.5f);
+        combo_moves = {slash, slam1, slam3, slam4, slashes, slams};
         const auto hold = [&](Button button, u32 target, float from, float to) { return Branch(target, Ground, button, Held, from, to, .05f); };
 
         Attack(slash, {{.48f, .57f, 7}}, .66f);
@@ -525,7 +540,7 @@ private:
             Follow(list, Square, Strike01, at), Follow(list, Triangle, Slam11, at), Follow(list, Cross, Slam21, at);
         };
         Attack(upper, {{.45f, .55f, 15, true}, {.73f, .80f, 30, true}}, .84f, .75f);
-        Cinematic(upper, .42f);
+        Cinematic(upper, .72f);
         list.clear(), next(.84f), Release(list, .86f), Write(upper, Branches, list);
 
         Attack(stab, {{.10f, .16f, 8}, {.36f, .44f, 10}, {.76f, .84f, 20, true}}, .86f);
@@ -539,12 +554,11 @@ private:
         list = {Branch(Fall, Air, Auto), Branch(CombatLand, Ground | Now, Auto, Pressed, .45f)};
         Exhausted(list, .6f), Write(air, Branches, list);
 
-        const auto add_fx = [&](u32 move) {
-            auto events = Read(move, Events);
-            events.push_back(kEffects), Write(move, Events, events);
-        };
         list.clear(), next(.78f), Release(list, .82f), Write(Spin, Branches, list);  // it ships with no branch at all
-        add_fx(Spin);  // its shipped SCR_FullScreenEffect is zeroed out
+        {
+            auto events = Read(Spin, Events);
+            events.push_back(kEffects), Write(Spin, Events, events);  // its shipped SCR_FullScreenEffect is zeroed out
+        }
 
         // The leaps ship with the evades, items and magic of the other weapons; the rage has its own evades and none of the rest.
         const auto relink = [&](u32 move, u32 kept, bool combo) {
@@ -554,14 +568,22 @@ private:
             list.insert(list.end(), std::begin(kEvades), std::end(kEvades));
             list.insert(list.end(), shipped.end() - 2, shipped.end());  // MOV_OlympusEnd and AirEnd
             Write(move, Branches, list);
-            if (move != LeapEnd) add_fx(move);  // Rush and LeapLoop lack SCR_FullScreenEffect; Leap and LeapHit ship with it zeroed out
+            if (move == LeapEnd) return;
+            auto events = Read(move, Events);
+            // Leap and LeapLoop ship with tight low closeup cameras (0.35) that crop Kratos while airborne; widen to Spin's 0.80.
+            if (move == Leap || move == LeapLoop)
+                for (u32& e : events)
+                    if (out[e] == 0x31) e = Clone(e, 0x66), Put(out, e + 0xe, Half(.80f));
+            events.push_back(kEffects);  // Rush and LeapLoop lack SCR_FullScreenEffect; Leap and LeapHit ship with it zeroed out
+            Write(move, Events, events);
         };
         relink(Rush, 1, true), relink(Leap, 2, false), relink(LeapLoop, 3, false), relink(LeapEnd, 1, false), relink(LeapHit, 1, false);
 
-        for (const u32 move : {Idle, RunEnter, RunLoop, RunStop}) {
-            Add(Specials, move, Branch(stance, Ground | Now, L1, Down, 0, 1, .1f));
-            Add(Specials, move, Branch(bolt, Ground | Now, R2, Pressed, 0, 1, .1f));
-        }
+        // Immediate L1 block cancel from normal strings (matching Blades of Exile, with a short blend; L1 specials stay uninterruptible).
+        for (const u32 move : {Idle, RunEnter, RunLoop, RunStop, CombatLand, Strike01, Strike02, Strike03, Strike04, Strike06, Strike07, Slam11, Slam21, Slam01})
+            Add(Specials, move, Branch(stance, Ground | Now, L1, Down, 0, 1, .08f), true);
+        for (const u32 move : combo_moves) Add(Specials, move, Branch(stance, Ground | Now, L1, Down, 0, 1, .08f), true);
+        for (const u32 move : {Idle, RunEnter, RunLoop, RunStop}) Add(Specials, move, Branch(bolt, Ground | Now, R2, Pressed, 0, 1, .1f));
         Add(Specials, Fall, Branch(air, Air | Now, R2, Pressed, 0, 1, .1f));
         WriteAdded();
     }
@@ -592,6 +614,38 @@ private:
     }
 };
 
+// Only the particle systems (BottomDust, BottomRock, lightningTwirl + vortex/gravity fields) from goolympustornado,
+// omitting the Blades of Athena tornado mesh (MDL_aacca187) and its 23 textures/shaders.
+constexpr const char* kTornadoTextures[]{"TX3CA1DF38.52CCF09C.dds", "TXEBDDEDC4.FC235A91.dds", "TXE142661B.2300443B.dds"};
+
+void AppendTornado(Bytes& out, View hero, View fear) {
+    const auto copy_rec = [&](size_t at) {
+        const View rec = WholeRecord(fear, at);
+        out.insert(out.end(), rec.begin(), rec.end());
+    };
+    const auto copy_range = [&](size_t begin, size_t end) {
+        if (begin >= end) Fail("unexpected goolympustornado range");
+        out.insert(out.end(), fear.begin() + begin, fear.begin() + end);
+    };
+    for (const char* name : kTornadoTextures)
+        if (!TryFindRecord(hero, kTexture, name)) copy_rec(FindRecord(fear, kTexture, name));
+    // MAT_particleshader1 and MAT_particleshader2 (each wrapped in GroupStart/GroupEnd).
+    const size_t ps1 = FindRecord(fear, 0x560001, "MAT_particleshader1") - 64;
+    const size_t ps_end = FindRecord(fear, 0x770001, "F46E4102_FFFFFFFF");
+    copy_range(ps1, ps_end);
+    copy_rec(FindRecord(fear, kAnimation, "ANM_olympustornado"));
+    // Emitters, vortex/gravity fields, particle sets/containers, then goolympustornado without its MDL_aacca187 attachment.
+    const size_t emitters = FindRecord(fear, 0x2a0001, "PEM_BDemit");
+    const size_t end = FindRecord(fear, 0x9000b, "DC_WAD_R_KratosFear10");
+    for (size_t at = emitters; at < end;) {
+        const View rec = WholeRecord(fear, at);
+        const auto* text = reinterpret_cast<const char*>(rec.data() + 8);
+        if (!(Get<u32>(rec, 0) == 1 && std::string_view(text, strnlen(text, 56)) == "MDL_aacca187"))
+            out.insert(out.end(), rec.begin(), rec.end());
+        at += rec.size();
+    }
+}
+
 struct Stamp { u32 magic = kMagic, version = kVersion; u64 hero, fear; };  // the G3_CUT record, last in the file
 Stamp MakeStamp(const std::filesystem::path& hero, const std::filesystem::path& fear) {
     return {.hero = std::filesystem::file_size(hero), .fear = std::filesystem::file_size(fear)};
@@ -617,7 +671,7 @@ bool BuildWad(const std::filesystem::path& hero, const std::filesystem::path& fe
     if (Payload(wad, scripts).size() != kScriptBytes || hash != 0x7b58dd1e4321fb6b || scripts > animation) Fail(std::format("unexpected move scripts {:#x}", hash));
 
     Bytes out;
-    out.reserve(wad.size() + 0x200000);
+    out.reserve(wad.size() + 0x380000);
     size_t copied = 0;
     const auto replace = [&](size_t record, const Bytes& payload) {
         out.insert(out.end(), wad.begin() + copied, wad.begin() + record + 64);
@@ -631,6 +685,7 @@ bool BuildWad(const std::filesystem::path& hero, const std::filesystem::path& fe
     replace(scripts, Scripts(Payload(wad, scripts)).Finish(leap_height));
     replace(animation, clips);
     out.insert(out.end(), wad.begin() + copied, wad.end());
+    AppendTornado(out, wad, source);
     const Stamp stamp = MakeStamp(hero, fear);
     AppendRecord(out, 0x16, "G3_CUT", {reinterpret_cast<const u8*>(&stamp), sizeof(stamp)});  // no loader handler: skipped
     Install(output, out);

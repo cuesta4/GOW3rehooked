@@ -143,12 +143,8 @@ Config LoadConfig(const std::filesystem::path& path) {
                          std::ranges::find(SharpnessLevels, parsed) != SharpnessLevels.end())) config.sharpness = parsed;
         } else if (key == "balanced_rage") {
             valid = Boolean(value, config.balanced_rage);
-        } else if (key == "cut_combos") {
-            valid = Boolean(value, config.cut_combos);
-        } else if (key == "cut_specials") {
-            valid = Boolean(value, config.cut_specials);
-        } else if (key == "cut_blast") {
-            valid = Boolean(value, config.cut_blast);
+        } else if (key == "cut_rage") {
+            valid = Boolean(value, config.cut_rage);
         } else if (key == "cheat_damage_dealt" || key == "cheat_damage_taken") {
             unsigned parsed{};
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
@@ -284,9 +280,7 @@ auto ExtrasValues(const Config& config) {
         {"cheat_unlock_chaos", flag(config.cheat_unlock_chaos)},
         {"cheat_auto_qte", flag(config.cheat_auto_qte)},
         {"balanced_rage", flag(config.balanced_rage)},
-        {"cut_combos", flag(config.cut_combos)},
-        {"cut_specials", flag(config.cut_specials)},
-        {"cut_blast", flag(config.cut_blast)},
+        {"cut_rage", flag(config.cut_rage)},
         {"cheat_damage_dealt", std::to_string(config.cheat_damage_dealt)},
         {"cheat_damage_taken", std::to_string(config.cheat_damage_taken)},
     });

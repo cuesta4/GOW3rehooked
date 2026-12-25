@@ -469,9 +469,7 @@ constexpr ToggleBinding kBindings[]{
     {Toggle::UnlockChaos, &Config::cheat_unlock_chaos},
     {Toggle::AutoQte, &Config::cheat_auto_qte},
     {Toggle::BalancedRage, &Config::balanced_rage},
-    {Toggle::CutCombos, &Config::cut_combos},
-    {Toggle::CutSpecials, &Config::cut_specials},
-    {Toggle::CutBlast, &Config::cut_blast},
+    {Toggle::CutRage, &Config::cut_rage},
     {Toggle::MotionBlur, &Config::motion_blur},
     {Toggle::DepthOfField, &Config::depth_of_field},
     {Toggle::Bloom, &Config::bloom},
@@ -592,7 +590,7 @@ bool DamageAvailable() {
 }
 
 void ResetCheats() {
-    for (size_t i = 0; i <= size_t(Toggle::CutBlast); ++i) SetEnabled(Toggle(i), false);
+    for (size_t i = 0; i <= size_t(Toggle::CutRage); ++i) SetEnabled(Toggle(i), false);
     SetDamageScale(Damage::Dealt, 100);
     SetDamageScale(Damage::Taken, 100);
 }
@@ -611,7 +609,7 @@ void Save() {
 
 void InstallHooks(Core::Module& eboot) {
     // The renderer's and cut_content.cpp's toggles are always available.
-    for (const auto t : {Toggle::CutCombos, Toggle::CutSpecials, Toggle::CutBlast}) g_available[size_t(t)].store(true, std::memory_order_relaxed);
+    g_available[size_t(Toggle::CutRage)].store(true, std::memory_order_relaxed);
     g_available[size_t(Toggle::MotionBlur)].store(true, std::memory_order_relaxed);
     g_available[size_t(Toggle::DepthOfField)].store(true, std::memory_order_relaxed);
     g_available[size_t(Toggle::LighterParticles)].store(true, std::memory_order_relaxed);

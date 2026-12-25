@@ -192,7 +192,7 @@ struct ExtraItem {
     int damage = -1; // a damage multiplier row (Extras::Damage) instead of a toggle
     const char* section = nullptr; // the heading above the row, when it starts a section
 };
-constexpr const char* cut_note = "If no Cut Content option was on when the game started, restart it once to load the new moves.";
+constexpr const char* cut_note = "If this option was off when the game started, restart it once to load the new moves.";
 constexpr ExtraItem extras[]{
     {
         "Infinite Health", Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
@@ -252,19 +252,9 @@ constexpr ExtraItem extras[]{
         int(Extras::Damage::Taken),
     },
     {
-        "Cut Blade Combos", Extras::Toggle::CutCombos, nullptr, nullptr,
-        "Restores unused Blade of Olympus strings to the Rage of Sparta: Square and Triangle chain into new attacks, and holding either one starts a flurry.",
+        "Cut Rage of Sparta Moves", Extras::Toggle::CutRage, nullptr, nullptr,
+        "Restores unused Blade of Olympus moves to the Rage of Sparta: new Square and Triangle strings and flurries, L1 guard and specials, an R2 energy bolt, and the R1 Combo Blast (10+ hits).",
         cut_note, -1, "Cut Content",
-    },
-    {
-        "Cut Blade Specials", Extras::Toggle::CutSpecials, nullptr, nullptr,
-        "Restores the unused guard and specials of the Blade of Olympus. In the Rage of Sparta, hold L1 and press Square, Triangle, Circle, or Cross; R2 throws a bolt of energy.",
-        cut_note,
-    },
-    {
-        "Combo Blast", Extras::Toggle::CutBlast, nullptr, nullptr,
-        "Restores the cut finisher of the Rage of Sparta: with 10 hits or more on the counter, press R1 to spend them in a blast around Kratos. More hits make it stronger.",
-        cut_note,
     },
 };
 constexpr int extra_count = int(std::size(extras));
