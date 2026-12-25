@@ -25,6 +25,10 @@ on:
       - tools/vcpkg/**
       - src/externals/**
     tags: ['v*']
+  # Caches saved by a tag are invisible to the next tag, and unused ones are dropped after 7 days:
+  # keep the dependencies cached on the default branch.
+  schedule:
+    - cron: '17 6 */3 * *'
 
 permissions:
   contents: read
@@ -34,7 +38,7 @@ env:
   VCPKG_REF: 3d22b64585ca026e881728fd87e541c23a611a43
 
 concurrency:
-  group: build-${{ github.ref }}${{ github.ref_type != 'tag' && inputs.all_variants && '-all' || github.ref_type != 'tag' && inputs.ivy_bridge && '-ivybridge' || '' }}${{ github.ref_type != 'tag' && inputs.no_updater && '-no-updater' || '' }}
+  group: build-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}${{ github.ref_type != 'tag' && inputs.all_variants && '-all' || github.ref_type != 'tag' && inputs.ivy_bridge && '-ivybridge' || '' }}${{ github.ref_type != 'tag' && inputs.no_updater && '-no-updater' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -45,45 +49,44 @@ jobs:
     timeout-minutes: 45
     env:
       VCPKG_ROOT: ${{ github.workspace }}\build-fast\Windows\vcpkg
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-fast\Windows\.cache\vcpkg-binaries
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: tools/vcpkg
+      # The installed static libraries, not vcpkg's binary cache: that one is keyed on the exact tool versions,
+      # so every runner image update rebuilt everything. These only change with VCPKG_REF or the triplet.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: vcpkg-cache
+        id: deps-cache
         with:
-          path: build-fast/Windows/.cache/vcpkg-binaries
-          key: windows2025-vcpkg-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-gow3-static.cmake') }}
-          lookup-only: true
+          path: build-fast/Windows/vcpkg/installed
+          key: windows2025-deps-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-gow3-static.cmake') }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         with:
           repository: microsoft/vcpkg
           ref: ${{ env.VCPKG_REF }}
           path: build-fast/Windows/vcpkg
           persist-credentials: false
       - name: Build shaderc and Vulkan packages (on cache miss)
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path $env:VCPKG_DEFAULT_BINARY_CACHE -Force | Out-Null
           & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
           & "$env:VCPKG_ROOT\vcpkg.exe" install shaderc:x64-gow3-static vulkan-headers:x64-gow3-static vulkan-loader:x64-gow3-static --overlay-triplets="$env:GITHUB_WORKSPACE\tools\vcpkg"
           if ($LASTEXITCODE -ne 0) { throw 'Windows dependency installation failed' }
-      - name: Save vcpkg binary cache
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+      - name: Save the installed packages
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: build-fast/Windows/.cache/vcpkg-binaries
-          key: windows2025-vcpkg-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-gow3-static.cmake') }}
+          path: build-fast/Windows/vcpkg/installed
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
   windows:
     name: Windows x86_64 (${{ matrix.variant }})${{ matrix.no_updater && ' without updater' || '' }}
     needs: [windows-deps]
-    if: startsWith(github.ref, 'refs/tags/v') || !inputs.no_updater || vars.GOW3_ENABLE_NO_UPDATER == 'true'
+    if: github.event_name != 'schedule' && (startsWith(github.ref, 'refs/tags/v') || !inputs.no_updater || vars.GOW3_ENABLE_NO_UPDATER == 'true')
     runs-on: windows-2025
     timeout-minutes: 60
     strategy:
@@ -96,7 +99,6 @@ jobs:
       PACKAGE_SUFFIX: ${{ matrix.no_updater && '-NoUpdater' || '' }}
       CACHE_PREFIX: windows2025-clang22-o3-sccache-${{ matrix.variant }}-${{ matrix.no_updater && 'manual' || 'auto' }}
       VCPKG_ROOT: ${{ github.workspace }}\build-fast\Windows\vcpkg
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-fast\Windows\.cache\vcpkg-binaries
       SCCACHE_DIR: ${{ github.workspace }}\build-fast\Windows\.cache\sccache
       SCCACHE_CACHE_SIZE: 2G
       VULKAN_SDK: ${{ github.workspace }}\build-fast\Windows\vcpkg\installed\x64-gow3-static
@@ -131,17 +133,11 @@ jobs:
           choco install nasm --yes --no-progress
           if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
           "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microsoft/vcpkg
-          ref: ${{ env.VCPKG_REF }}
-          path: build-fast/Windows/vcpkg
-          persist-credentials: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: vcpkg-cache
         with:
-          path: build-fast/Windows/.cache/vcpkg-binaries
-          key: windows2025-vcpkg-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-gow3-static.cmake') }}
+          path: build-fast/Windows/vcpkg/installed
+          key: windows2025-deps-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-gow3-static.cmake') }}
+          fail-on-cache-miss: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: sccache-cache
         with:
@@ -150,15 +146,6 @@ jobs:
           restore-keys: |
             ${{ env.CACHE_PREFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-
             ${{ env.CACHE_PREFIX }}-
-      - name: Restore shaderc and Vulkan packages (build on cache miss)
-        id: dependencies
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path $env:VCPKG_DEFAULT_BINARY_CACHE -Force | Out-Null
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
-          & "$env:VCPKG_ROOT\vcpkg.exe" install shaderc:x64-gow3-static vulkan-headers:x64-gow3-static vulkan-loader:x64-gow3-static --overlay-triplets="$env:GITHUB_WORKSPACE\tools\vcpkg"
-          if ($LASTEXITCODE -ne 0) { throw 'Windows dependency installation failed' }
       - name: Build Windows Release with O3 and full LTO
         id: build
         shell: pwsh
