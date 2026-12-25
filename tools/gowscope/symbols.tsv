@@ -9,8 +9,13 @@
 0104e5c0	QueueActorSoundEvent	Queues a move event's cue by hash on the actor's primary emitter (#153)
 01050160	SubtractActorHealth	Actor vtable+0x58. Clamps current HP (float +0x1CC) to [0, max HP (float +0x1D0)].
 010507e0	AttachInteractionActor	Links the player and object and sets the interaction mode (#156)
+01050de0	ScaleDamageTaken	enemy damage to Kratos; rage multiplies by rage row +0x40 (0.1)
 0105f920	RebaseActor	vtable+0x28 rebase: copies the translation into actor+0xA0 and shifts +0x2E0/+0x150/+0xF0/+0x100 (#41)
 0106a9e0	SetPlayerRedOrbs	Writes a new balance from xmm0 to PlayerStats.redOrbs (script variable ctx0[0x7f])
+0106b100	GetWeaponLevel	levels at stats+0x204..0x207 = ids 0x10..0x13; id 10 = max of them
+0106f400	RageUpdate	L3+R3 activation, drain and timeout; row = max weapon level in tweak table +0x134 (stride 0x60)
+01070540	PlayerDamageMultiplier	vtable slot; in rage rage[max weapon level]+0x10 REPLACES equipped weapon[level]+0x10
+01070670	ActiveWeaponLevelRecord	per-level record of stats+0x20b (10 rage, 0x12 Blades)
 01073180	ActorController	actor's controller: actor+0x238 when actor+0x1C7 & 0x10
 0107c710	MoveCollisionStep	ledge/grapple release: candidate position in xmm0, collision query at 0107CAF4 (#41)
 01094720	SelectInteractionAnimation	Queues the crank loop or kick transition in the animation selector (#156)
@@ -32,6 +37,7 @@
 010e7840	ApplyActorDamage	Damage in xmm0, target combat context in rdi. Reads actor from context+0x20 and calls its damage vfunc.
 010e9660	ApplyMoveBranch	Resolves the branch's clip before installing the new move (#156)
 01105060	UpdateLevelLoader	One loader step per frame (task 014532A0); shared by loading and area streaming
+01120850	SetRageActive	1 enables (bit 0x100 of stats+0x168 after effects load), 0 disables
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
 01145720	SetHolderAnimTime	Sets every controller's layer time of an anim holder (holder+0x38 list)

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -36,9 +37,16 @@ std::string g_fsr_version = Config{}.fsr_version;  // g_fsr_version_lock
 std::atomic<u32> g_fsr_version_gen{0};
 alignas(64) std::atomic<u8> g_flags[kToggleCount]{};
 std::atomic<bool> g_available[kToggleCount]{};
+std::atomic<float> g_damage[2]{1.0f, 1.0f}; // Damage::Dealt, Damage::Taken
+std::atomic<bool> g_damage_available{};
+
+// Rage of Sparta damage multiplier by highest weapon level; the game's own row is 1.0, 1.2, 1.4, 1.6, 1.8.
+constexpr float kBalancedRage[]{2.4f, 2.6f, 2.8f, 3.0f, 3.2f};
 
 static_assert(std::atomic<u8>::is_always_lock_free && sizeof(std::atomic<u8>) == 1,
               "Guest stubs read g_flags directly as single bytes");
+static_assert(std::atomic<float>::is_always_lock_free && sizeof(std::atomic<float>) == 4,
+              "Guest stubs read g_damage directly as floats");
 
 struct Signature {
     const char* pattern;
@@ -310,6 +318,70 @@ void BuildQteCircleStub(u8* out, uintptr_t flag, uintptr_t pressed, uintptr_t sk
     EmitAbsJump(out, n, skip);
 }
 
+// PlayerDamageMultiplier's Rage branch: rdx is the level index, r11 and the flags are dead.
+void BuildRageStub(u8* out, uintptr_t flag, uintptr_t resume) {
+    static constexpr u8 kOrig[]{0xc5, 0xfa, 0x59, 0x44, 0x08, 0x10}; // vmulss xmm0, xmm0, [rax+rcx+0x10]
+    static constexpr u8 kCheck[]{0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0x80, 0x3b, 0x00, 0x74, 30};
+    static constexpr u8 kLoad[]{0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0xc1, 0x7a, 0x59, 0x04, 0x93}; // [r11+rdx*4]
+    size_t n = sizeof(kCheck);
+    std::memcpy(out, kCheck, n);
+    EmitPtr(out + 2, flag);
+    std::memcpy(out + n, kLoad, sizeof(kLoad));
+    EmitPtr(out + n + 2, reinterpret_cast<uintptr_t>(kBalancedRage));
+    n = EmitAbsJump(out, n + sizeof(kLoad), resume);
+    std::memcpy(out + n, kOrig, sizeof(kOrig));
+    EmitAbsJump(out, n + sizeof(kOrig), resume);
+}
+
+// Multiplies xmm0 by the Taken factor when the target actor in rax is player controlled, else by Dealt.
+size_t EmitDamageScale(u8* out, size_t n) {
+    static constexpr u8 kBody[]{
+        0xf6, 0x80, 0xc7, 0x01, 0x00, 0x00, 0x10,       // test byte [rax+0x1c7], 0x10
+        0x74, 22,                                       // je dealt
+        0x48, 0x83, 0xb8, 0x38, 0x02, 0x00, 0x00, 0x00, // cmp qword [rax+0x238], 0
+        0x74, 12,                                       // je dealt
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,             // movabs rax, &taken
+        0xeb, 10,                                       // jmp multiply
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,             // dealt: movabs rax, &dealt
+        0xc5, 0xfa, 0x59, 0x00,                         // multiply: vmulss xmm0, xmm0, [rax]
+    };
+    std::memcpy(out + n, kBody, sizeof(kBody));
+    EmitPtr(out + n + 21, reinterpret_cast<uintptr_t>(&g_damage[size_t(Damage::Taken)]));
+    EmitPtr(out + n + 33, reinterpret_cast<uintptr_t>(&g_damage[size_t(Damage::Dealt)]));
+    return n + sizeof(kBody);
+}
+
+// Melee hit: the final damage is at [rbp-0x74], the target in r14, and the lethal-hit reaction is not chosen yet.
+void BuildHitDamageStub(u8* out, uintptr_t resume) {
+    static constexpr u8 kHead[]{
+        0x0f, 0xb7, 0x5d, 0x18, 0x48, 0x8b, 0x75, 0x10, // original two loads
+        0xc5, 0xfa, 0x10, 0x45, 0x8c,                   // vmovss xmm0, [rbp-0x74]
+        0x4c, 0x89, 0xf0,                               // mov rax, r14
+    };
+    static constexpr u8 kStore[]{0xc5, 0xfa, 0x11, 0x45, 0x8c};
+    std::memcpy(out, kHead, sizeof(kHead));
+    const size_t n = EmitDamageScale(out, sizeof(kHead));
+    std::memcpy(out + n, kStore, sizeof(kStore));
+    EmitAbsJump(out, n + sizeof(kStore), resume);
+}
+
+// ApplyActorDamage entry (magic, projectiles, scripts, enemy attacks): damage in xmm0, combat context in rdi.
+// Heals (negative), zero and scripted kills (10000 and up) pass unchanged.
+void BuildActorDamageStub(u8* out, uintptr_t resume) {
+    static constexpr u8 kHead[]{
+        0xc5, 0xf9, 0x7e, 0xc0,       // vmovd eax, xmm0
+        0xff, 0xc8,                   // dec eax
+        0x3d, 0xff, 0x3f, 0x1c, 0x46, // cmp eax, bits(10000.0f) - 1
+        0x73, 49,                     // jae original
+        0x48, 0x8b, 0x47, 0x20,       // mov rax, [rdi+0x20]
+    };
+    static constexpr u8 kOrig[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+    std::memcpy(out, kHead, sizeof(kHead));
+    const size_t n = EmitDamageScale(out, sizeof(kHead));
+    std::memcpy(out + n, kOrig, sizeof(kOrig));
+    EmitAbsJump(out, n + sizeof(kOrig), resume);
+}
+
 struct StubHookSpec {
     Toggle toggle;
     Signature sig;
@@ -396,6 +468,7 @@ constexpr ToggleBinding kBindings[]{
     {Toggle::InfiniteDoubleJumps, &Config::cheat_infinite_double_jumps},
     {Toggle::UnlockChaos, &Config::cheat_unlock_chaos},
     {Toggle::AutoQte, &Config::cheat_auto_qte},
+    {Toggle::BalancedRage, &Config::balanced_rage},
     {Toggle::MotionBlur, &Config::motion_blur},
     {Toggle::DepthOfField, &Config::depth_of_field},
     {Toggle::Bloom, &Config::bloom},
@@ -413,6 +486,8 @@ void LoadFromConfig(const Config& config) {
     SetControllerInBackground(config.controller_in_background);
     ImGui::Core::SetControllerPrompts(config.controller_prompts);
     ImGui::Core::SetKeepMouseCursorHidden(config.keep_mouse_cursor_hidden);
+    SetDamageScale(Damage::Dealt, config.cheat_damage_dealt);
+    SetDamageScale(Damage::Taken, config.cheat_damage_taken);
     for (const auto& b : kBindings) {
         g_flags[size_t(b.toggle)].store(config.*(b.member) ? 1 : 0, std::memory_order_relaxed);
     }
@@ -427,6 +502,8 @@ void WriteToConfig(Config& config) {
     config.controller_in_background = ControllerInBackground();
     config.controller_prompts = ImGui::Core::ControllerPrompts();
     config.keep_mouse_cursor_hidden = ImGui::Core::KeepMouseCursorHidden();
+    config.cheat_damage_dealt = DamageScale(Damage::Dealt);
+    config.cheat_damage_taken = DamageScale(Damage::Taken);
     for (const auto& b : kBindings) {
         config.*(b.member) = Enabled(b.toggle);
     }
@@ -499,8 +576,22 @@ bool Available(Toggle toggle) {
     return g_available[i].load(std::memory_order_relaxed);
 }
 
+u32 DamageScale(Damage damage) {
+    return static_cast<u32>(std::lround(g_damage[size_t(damage)].load(std::memory_order_relaxed) * 100.0f));
+}
+
+void SetDamageScale(Damage damage, u32 percent) {
+    g_damage[size_t(damage)].store(percent / 100.0f, std::memory_order_relaxed);
+}
+
+bool DamageAvailable() {
+    return g_damage_available.load(std::memory_order_relaxed);
+}
+
 void ResetCheats() {
-    for (size_t i = 0; i <= size_t(Toggle::AutoQte); ++i) SetEnabled(Toggle(i), false);
+    for (size_t i = 0; i <= size_t(Toggle::BalancedRage); ++i) SetEnabled(Toggle(i), false);
+    SetDamageScale(Damage::Dealt, 100);
+    SetDamageScale(Damage::Taken, 100);
 }
 
 void Save() {
@@ -737,6 +828,29 @@ void InstallHooks(Core::Module& eboot) {
         }
     }
 
+    // 3. Balanced Rage of Sparta and the damage multipliers.
+    const auto hook = [&](const Signature& sig, size_t len, const auto& build) {
+        const u64 rva = FindUniqueSignature(eboot, sig);
+        if (rva == ~u64(0) || !eboot.Contains(rva, len, PF_EXEC)) return false;
+        const auto* site = reinterpret_cast<const u8*>(base + rva);
+        u8* stub = stubs + next_slot * kStubSlotBytes;
+        MemoryPatch patch;
+        if (!make_jump_patch(rva, len, 0xe9, stub, {site, site + len}, patch)) return false;
+        build(stub, static_cast<uintptr_t>(base + rva + len));
+        patches.push_back(std::move(patch));
+        ++next_slot;
+        return true;
+    };
+    static constexpr Signature kRageSig{"c5 fa 59 44 08 10 eb 05 c5 fa 10 45 f4 48 83 c4 08", 0};
+    static constexpr Signature kHitDamageSig{"0f b7 5d 18 48 8b 75 10 45 31 e4 48 85 f6 74 35", 0};
+    static constexpr Signature kActorDamageSig{
+        "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 58 44 89 4d d0 c5 f9 7f 4d c0", 0};
+    pending_available[size_t(Toggle::BalancedRage)] = hook(kRageSig, 6, [](u8* stub, uintptr_t resume) {
+        BuildRageStub(stub, reinterpret_cast<uintptr_t>(&g_flags[size_t(Toggle::BalancedRage)]), resume);
+    });
+    const bool hit_damage = hook(kHitDamageSig, 8, BuildHitDamageStub);
+    const bool actor_damage = hook(kActorDamageSig, 6, BuildActorDamageStub);
+
     if (patches.empty()) {
         Log("Extras: no live code hook signatures matched EBOOT");
         return;
@@ -752,6 +866,7 @@ void InstallHooks(Core::Module& eboot) {
         return;
     }
 
+    g_damage_available.store(hit_damage && actor_damage, std::memory_order_relaxed);
     for (size_t t = 0; t < kToggleCount; ++t) {
         if (pending_available[t]) g_available[t].store(true, std::memory_order_relaxed);
     }

@@ -189,6 +189,7 @@ struct ExtraItem {
     const char* meta_val;
     const char* p1;
     const char* note;
+    int damage = -1; // a damage multiplier row (Extras::Damage) instead of a toggle
 };
 constexpr ExtraItem extras[]{
     {
@@ -231,8 +232,51 @@ constexpr ExtraItem extras[]{
         "Quick-time prompts answer themselves: single presses, repeated presses, holds and stick rotations.",
         nullptr,
     },
+    {
+        "Balanced Rage of Sparta", Extras::Toggle::BalancedRage, nullptr, nullptr,
+        "The Blade of Olympus hits harder than any weapon: its damage multiplier grows from 2.4x to 3.2x with your highest weapon level.",
+        "Off keeps the original 1.0x to 1.8x.",
+    },
+    {
+        "Damage Dealt", Extras::Toggle::Count, nullptr, nullptr,
+        "Multiplies the damage that enemies take. Off keeps the original damage.",
+        "Raised damage can end bosses and scripted fights sooner than the game expects.",
+        int(Extras::Damage::Dealt),
+    },
+    {
+        "Damage Taken", Extras::Toggle::Count, nullptr, nullptr,
+        "Multiplies the damage that Kratos takes. Off keeps the original damage.",
+        "Infinite Health still protects Kratos at any value.",
+        int(Extras::Damage::Taken),
+    },
 };
 constexpr int extra_count = int(std::size(extras));
+constexpr const char* damage_names[]{"1/4x", "1/2x", "Off", "2x", "5x", "10x"};
+static_assert(std::size(damage_names) == DamageScales.size());
+
+int DamageIndex(const ExtraItem& item) {
+    return int(std::ranges::find(DamageScales, Extras::DamageScale(Extras::Damage(item.damage))) - DamageScales.begin());
+}
+bool ItemAvailable(const ExtraItem& item) {
+    return item.damage < 0 ? Extras::Available(item.toggle) : Extras::DamageAvailable();
+}
+bool ItemActive(const ExtraItem& item) {
+    return ItemAvailable(item) && (item.damage < 0 ? Extras::Enabled(item.toggle) : Extras::DamageScale(Extras::Damage(item.damage)) != 100);
+}
+// Left/right steps a multiplier and stops at its ends (wrap: confirm goes round); a toggle goes Off/On.
+bool StepItem(const ExtraItem& item, int step, bool wrap = false) {
+    if (!ItemAvailable(item)) return false;
+    if (item.damage < 0) {
+        const bool target = wrap ? !Extras::Enabled(item.toggle) : step > 0;
+        if (Extras::Enabled(item.toggle) == target) return false;
+        Extras::SetEnabled(item.toggle, target);
+        return true;
+    }
+    const int count = int(DamageScales.size()), from = DamageIndex(item);
+    const int to = wrap ? (from + step + count) % count : std::clamp(from + step, 0, count - 1);
+    Extras::SetDamageScale(Extras::Damage(item.damage), DamageScales[to]);
+    return to != from;
+}
 
 std::string Upper(std::string_view text) {
     std::string upper(text);
@@ -670,27 +714,30 @@ void Screen::CheatsRow(int index, ImFont* font) {
     if (t < 0.0f) return;
     auto* draw = GetWindowDrawList();
     const ExtraItem& item = extras[index];
-    const bool avail = Extras::Available(item.toggle);
+    const bool avail = ItemAvailable(item);
 
     std::string label = Tr(item.name);
     if (!avail) label += fmt::format(" ({})", Tr("Unavailable"));
     const auto [box_min, box_max] = DrawSelectorBox(font, bb, t, label, avail);
 
-    const bool on = avail && Extras::Enabled(item.toggle);
-    UI::DrawToggleSelector(draw, box_min, box_max, S, t, on, avail, font);
+    UI::SelectorHits hits;
+    if (item.damage < 0) {
+        hits = UI::DrawToggleSelector(draw, box_min, box_max, S, t, ItemActive(item), avail, font);
+    } else {
+        const char* value = damage_names[DamageIndex(item)];
+        hits = UI::DrawChoiceSelector(draw, box_min, box_max, S, t, Tr(value), ItemActive(item), avail, font);
+    }
     if (armed && avail && IsMouseClicked(ImGuiMouseButton_Left) && ImRect{box_min, box_max}.Contains(GetIO().MousePos)) {
         focus[tab] = index;
-        Extras::SetEnabled(item.toggle, !on);
-        settings_dirty = true;
+        const bool left = ImRect{hits.left_min, hits.left_max}.Contains(GetIO().MousePos);
+        if (StepItem(item, left ? -1 : 1, true)) settings_dirty = true;
         activated = -1;
     }
 }
 
 void Screen::DrawCheats(const Layout& L, ImDrawList* list, ImFont* font) {
     BeginList("##CheatsList", L);
-    const auto active = std::ranges::count_if(extras, [](const ExtraItem& item) {
-        return Extras::Available(item.toggle) && Extras::Enabled(item.toggle);
-    });
+    const auto active = std::ranges::count_if(extras, ItemActive);
     const std::string badge = active > 0 ? fmt::format(fmt::runtime(Tr("Active: {}")), active) : std::string{};
     Heading(Tr("Cheats"), font, false, badge.empty() ? nullptr : badge.c_str());
     for (int i = 0; i < extra_count; ++i) CheatsRow(i, font);
@@ -919,7 +966,8 @@ Screen::Act Screen::DrawFooter(const Layout& L, ImDrawList* list, ImFont* font) 
         else hints[count++] = {UI::PS4Symbol::Cross, Tr("Reassign"), Act::Reassign};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset to defaults"), Act::Reset};
     } else if (tab == CheatsTab) {
-        hints[count++] = {UI::PS4Symbol::Cross, Tr("Toggle"), Act::ToggleExtra};
+        const bool choice = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)].damage >= 0;
+        hints[count++] = {UI::PS4Symbol::Cross, Tr(choice ? "Adjust" : "Toggle"), Act::ToggleExtra};
         hints[count++] = {UI::PS4Symbol::Triangle, Tr("Reset all"), Act::ResetExtras};
     }
     hints[count++] = {UI::PS4Symbol::Circle, Tr("Back"), Act::Close};
@@ -1077,13 +1125,7 @@ void Screen::Draw() {
         const bool step_right = IsKeyPressed(ImGuiKey_RightArrow, false) || IsKeyPressed(ImGuiKey_D, false) ||
                                 IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
         if (step_left || step_right) {
-            if (Extras::Available(focused.toggle)) {
-                const bool target = step_right;
-                if (Extras::Enabled(focused.toggle) != target) {
-                    Extras::SetEnabled(focused.toggle, target);
-                    settings_dirty = true;
-                }
-            }
+            if (StepItem(focused, step_right ? 1 : -1)) settings_dirty = true;
         } else if (activated >= 0 || confirm) {
             act = Act::ToggleExtra;
         }
@@ -1113,11 +1155,7 @@ void Screen::Draw() {
     case Act::ToggleDodge: SetDodgeMode(!single_dodge); break;
     case Act::ToggleCursor: SetKeepMouseCursorHidden(!ImGui::Core::KeepMouseCursorHidden()); break;
     case Act::ToggleExtra: {
-        const ExtraItem& item = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];
-        if (Extras::Available(item.toggle)) {
-            Extras::SetEnabled(item.toggle, !Extras::Enabled(item.toggle));
-            settings_dirty = true;
-        }
+        if (StepItem(extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)], 1, true)) settings_dirty = true;
         break;
     }
     case Act::ResetExtras:

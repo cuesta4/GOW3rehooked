@@ -141,6 +141,14 @@ Config LoadConfig(const std::filesystem::path& path) {
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
             if ((valid = error == std::errc{} && end == value.data() + value.size() &&
                          std::ranges::find(SharpnessLevels, parsed) != SharpnessLevels.end())) config.sharpness = parsed;
+        } else if (key == "balanced_rage") {
+            valid = Boolean(value, config.balanced_rage);
+        } else if (key == "cheat_damage_dealt" || key == "cheat_damage_taken") {
+            unsigned parsed{};
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if ((valid = error == std::errc{} && end == value.data() + value.size() &&
+                         std::ranges::find(DamageScales, parsed) != DamageScales.end()))
+                (key == "cheat_damage_dealt" ? config.cheat_damage_dealt : config.cheat_damage_taken) = parsed;
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
@@ -269,6 +277,9 @@ auto ExtrasValues(const Config& config) {
         {"cheat_infinite_double_jumps", flag(config.cheat_infinite_double_jumps)},
         {"cheat_unlock_chaos", flag(config.cheat_unlock_chaos)},
         {"cheat_auto_qte", flag(config.cheat_auto_qte)},
+        {"balanced_rage", flag(config.balanced_rage)},
+        {"cheat_damage_dealt", std::to_string(config.cheat_damage_dealt)},
+        {"cheat_damage_taken", std::to_string(config.cheat_damage_taken)},
     });
 }
 } // namespace

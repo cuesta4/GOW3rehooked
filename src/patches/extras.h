@@ -20,6 +20,7 @@ enum class Toggle : size_t {
     InfiniteDoubleJumps,
     UnlockChaos,
     AutoQte,
+    BalancedRage,
     MotionBlur,
     DepthOfField,
     Bloom,
@@ -51,6 +52,12 @@ void SetSharpness(u32 percent);
 bool Enabled(Toggle toggle);
 void SetEnabled(Toggle toggle, bool enabled);
 bool Available(Toggle toggle);
+
+// Damage multiplier cheats in percent (DamageScales, 100 is off), applied live.
+enum class Damage : size_t { Dealt, Taken };
+u32 DamageScale(Damage damage);
+void SetDamageScale(Damage damage, u32 percent);
+bool DamageAvailable();
 
 void ResetCheats();
 void Save();

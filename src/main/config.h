@@ -83,6 +83,7 @@ inline constexpr unsigned NativeResolution =
 inline constexpr std::array<unsigned, 3> MsaaLevels{1, 2, 4};
 inline constexpr std::array<unsigned, 4> AnisotropyLevels{0, 4, 8, 16}; // 0 keeps the game's samplers
 inline constexpr std::array<unsigned, 7> SharpnessLevels{0, 25, 40, 55, 70, 85, 100}; // percent of RCAS's maximum; FSR's own scale starts at 25
+inline constexpr std::array<unsigned, 6> DamageScales{25, 50, 100, 200, 500, 1000};
 struct FrameRate {
     int nominal;
     std::string_view name;
@@ -136,6 +137,9 @@ struct Config {
     bool cheat_infinite_double_jumps = false;
     bool cheat_unlock_chaos = false;
     bool cheat_auto_qte = false;
+    bool balanced_rage = false;
+    unsigned cheat_damage_dealt = 100;      // DamageScales, percent
+    unsigned cheat_damage_taken = 100;
     bool motion_blur = true;
     bool depth_of_field = true;
     bool bloom = true;
