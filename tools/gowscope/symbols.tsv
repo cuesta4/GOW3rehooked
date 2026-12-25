@@ -36,11 +36,15 @@
 010e1810	DispatchMoveEvents	Dispatches timed move events. The call at 010E22CF queues SND_PUSHBLOCK_Rotate on the pillar (#153).
 010e7840	ApplyActorDamage	Damage in xmm0, target combat context in rdi. Reads actor from context+0x20 and calls its damage vfunc.
 010e9660	ApplyMoveBranch	Resolves the branch's clip before installing the new move (#156)
+010ec0e0	BranchMatches	Conditions of a move branch: state mask +8, time +14/+16, hits +22/+24, button +30.
+010ec6c0	PickBranch	Best matching branch of a move for a button; equal scores are picked at random.
+01100e40	WadBudget	Heap and video budget of a WAD by name, from the table in R_PERM; asked before the file opens.
 01105060	UpdateLevelLoader	One loader step per frame (task 014532A0); shared by loading and area streaming
 01120850	SetRageActive	1 enables (bit 0x100 of stats+0x168 after effects load), 0 disables
 0112bce0	ChargedPressUpdate	SCR_ChargedPress per-frame update; state DAT_014656E0 + idx*0x28 (idx DAT_014656D4) (#116)
 0112c0d0	ChargedPressInit	SCR_ChargedPress start: flips the state index, installs ChargedPressUpdate
 01145720	SetHolderAnimTime	Sets every controller's layer time of an anim holder (holder+0x38 list)
+0114ed10	UpdateAnimatedBounds	mesh bounding sphere = union of the entries (0x14 bytes, radius+center, at mesh+0x1c+4*u16[+8]) of the playing clips, by clip+0x1e; no bounds check
 0114f890	ResampleCameraCut	Resamples a pose off a 30 Hz key span holding a camera cut (ctl+0xF0[ctl+0x12C] channel fractional): half a key before or 1.5 after; port keeps the frame's channel (#cut A-B-A)
 01150c60	EvaluateAnimController	Anim controller evaluation (ICE AnimateJoints); sets ctl+0x128 = floor(cut channel) from the last evaluation
 011517b0	AnimationStep	animation's step of the frame: +0x20 rate * clip rate * AnimationDelta
@@ -48,6 +52,7 @@
 01154150	DispatchScriptEvent	Dispatches the event in rsi to the script object in rdi
 011558a0	BroadcastScriptEvent	Dispatches a script event to loaded groups
 01158bc0	QueryZonesAtPoint	Point in xmm0. Query results at out+0x10, 0x30-byte stride. Result zone object at +0 and sensor ID at +8.
+0115ba00	FindScriptRecord	Script export by name hash in a WAD (0 = search the default); rdi = hash, rsi = WAD.
 0115d550	UpdateScriptEvents	Processes timed events and broadcasts 0x64 once per game frame; PandoraMenu DumpOrbs handles it
 01161e40	FxBloomRender	Native bloom draw; +0xBB checks the active byte at fxBloom+0x469
 01164520	FxBloomReduction	fxBloom reduction chain (viewport/scissor per level)
@@ -71,6 +76,7 @@
 01198cd0	ParticleHalfResAutoSwitch	picks ParticleHalfResMode from particle GPU time (DAT_0135a15c..64 thresholds)
 011a4fa0	EmitGpuFrameLabel	Emits non-interrupt EVENT_WRITE_EOP (0x28) writing frame counter to slot 0 (*DAT_024b92f0)
 011a52a0	GpuFrameDone	label [024B92F0] - n >= 0
+011aa600	ApplyMaterialState	32-byte render state at material+0x184: 0x0f depth func, 0x10-0x15 blend op/src/dst (color, alpha), 0x16-0x19 blend constant, 0x1b bit 0x80 two-sided
 011b34a0	PassSetupFastStencil	WBCascade.fx SetupFastStencil: depth bounds + stencil
 011b4ce0	PassReceiveRender0	Shadow receiver pass, depth bounds
 011b7620	BuildDropShadowProjection	WBCascade DropShadow projector matrix, screen rectangle and depth bounds for 011b8290
@@ -126,6 +132,7 @@
 014203d8	InPowerUpMenu	Script global 0x113; power-up menu is open
 0144c0e0	MainPlayerStats	Pointer to the main player stats, including redOrbs at +0x1e8
 0144cbb0	GameState	Main state machine (010b27f0): 1 quit to shell, 2 start load, 3 loading (save/restart/boot), 4 blocking section load, 5 gameplay, 6 pause, 7-9 save, 10 game over. Area streaming stays in 5 (#209)
+01453278	HeroWad	Loaded R_HERO WAD, zeroed at unload. 01453280 right after it is a transition counter, not a second hero.
 01476300	ParticleHalfResMode	1 = particles render to half-res targets 0xd/0xe (else 0xb/0xc); auto-chosen in 01198cd0 by GPU time unless 01476304 locks it
 01476304	ParticleHalfResLock	nonzero skips 01198cd0's GPU-time auto switch of ParticleHalfResMode
 02a78b2c	ScreenOffsetX	PS4 display-area calibration (50 = centered); shifts projection row 2 AND the HUD

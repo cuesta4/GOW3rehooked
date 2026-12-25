@@ -190,7 +190,9 @@ struct ExtraItem {
     const char* p1;
     const char* note;
     int damage = -1; // a damage multiplier row (Extras::Damage) instead of a toggle
+    const char* section = nullptr; // the heading above the row, when it starts a section
 };
+constexpr const char* cut_note = "If no Cut Content option was on when the game started, restart it once to load the new moves.";
 constexpr ExtraItem extras[]{
     {
         "Infinite Health", Extras::Toggle::InfiniteHealth, "Author", "Celogamez",
@@ -248,6 +250,21 @@ constexpr ExtraItem extras[]{
         "Multiplies the damage that Kratos takes. Off keeps the original damage.",
         "Infinite Health still protects Kratos at any value.",
         int(Extras::Damage::Taken),
+    },
+    {
+        "Cut Blade Combos", Extras::Toggle::CutCombos, nullptr, nullptr,
+        "Restores unused Blade of Olympus strings to the Rage of Sparta: Square and Triangle chain into new attacks, and holding either one starts a flurry.",
+        cut_note, -1, "Cut Content",
+    },
+    {
+        "Cut Blade Specials", Extras::Toggle::CutSpecials, nullptr, nullptr,
+        "Restores the unused guard and specials of the Blade of Olympus. In the Rage of Sparta, hold L1 and press Square, Triangle, Circle, or Cross; R2 throws a bolt of energy.",
+        cut_note,
+    },
+    {
+        "Combo Blast", Extras::Toggle::CutBlast, nullptr, nullptr,
+        "Restores the cut finisher of the Rage of Sparta: with 10 hits or more on the counter, press R1 to spend them in a blast around Kratos. More hits make it stronger.",
+        cut_note,
     },
 };
 constexpr int extra_count = int(std::size(extras));
@@ -740,7 +757,10 @@ void Screen::DrawCheats(const Layout& L, ImDrawList* list, ImFont* font) {
     const auto active = std::ranges::count_if(extras, ItemActive);
     const std::string badge = active > 0 ? fmt::format(fmt::runtime(Tr("Active: {}")), active) : std::string{};
     Heading(Tr("Cheats"), font, false, badge.empty() ? nullptr : badge.c_str());
-    for (int i = 0; i < extra_count; ++i) CheatsRow(i, font);
+    for (int i = 0; i < extra_count; ++i) {
+        if (extras[i].section) Heading(Tr(extras[i].section), font, true);
+        CheatsRow(i, font);
+    }
     EndList();
 
     const ExtraItem& entry = extras[std::clamp(focus[CheatsTab], 0, extra_count - 1)];

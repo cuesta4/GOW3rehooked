@@ -35,4 +35,5 @@ void AddTitleMenuHooks(Detours& detours, const Config& config);
 void AddPowerUpMenuPatches(Core::Module& eboot, std::vector<MemoryPatch>& patches);
 bool RefreshMenuLanguage();
 void AddPromptHooks(Detours& detours);
+void AddCutContentHooks(Detours& detours);
 } // namespace Gow3::Hooks

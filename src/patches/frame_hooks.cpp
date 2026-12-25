@@ -10,6 +10,7 @@
 #include "orbis/core/memory.h"
 #include "orbis/internals/kernel/time.h"
 #include "orbis/internals/videoout/video_out.h"
+#include "patches/cut_content.h"
 #include "patches/prompt_models.h"
 #include "present/presenter.h"
 #include <algorithm>
@@ -65,6 +66,7 @@ void PS4_SYSV_ABI RunFrame(u32 mode) {
     HoldSlowMotionOnset();
     GuardPlayerStalls();
     PromptModels::Update();
+    CutContent::Update();
     original_frame_loop(mode);
 }
 

@@ -76,6 +76,7 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
     AddDiagnosticHooks(detours);
     AddTitleMenuHooks(detours, config);
     AddPromptHooks(detours);
+    AddCutContentHooks(detours);
 
     std::vector<MemoryPatch> patches;
     for (const auto [rva, target] : detours) {

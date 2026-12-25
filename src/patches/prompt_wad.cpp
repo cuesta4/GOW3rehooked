@@ -9,6 +9,7 @@
 #include "patches/prompt_wad.h"
 #include "main/host.h"
 #include "main/image_resize.h"
+#include "patches/wad_file.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -39,27 +40,8 @@ using u64 = std::uint64_t;
 using V2 = std::array<double, 2>;
 using V3 = std::array<double, 3>;
 using V4 = std::array<double, 4>;
-using Bytes = std::vector<u8>;
+using namespace Wad;
 constexpr double kPi = std::numbers::pi;
-
-[[noreturn]] void Fail(const std::string& why) { throw std::runtime_error(why); }
-
-template <class T> T Get(std::span<const u8> d, size_t at) {
-    if (at + sizeof(T) > d.size()) Fail("read past the end of a record");
-    T v;
-    std::memcpy(&v, d.data() + at, sizeof(T));
-    return v;
-}
-template <class T> void Put(Bytes& d, size_t at, T v) { std::memcpy(d.data() + at, &v, sizeof(T)); }
-template <class T> void Append(Bytes& d, T v) {
-    d.resize(d.size() + sizeof(T));
-    Put(d, d.size() - sizeof(T), v);
-}
-void AppendName(Bytes& d, std::string_view s, size_t size) {
-    d.resize(d.size() + size);
-    std::memcpy(d.data() + d.size() - size, s.data(), std::min(s.size(), size));
-}
-void Pad(Bytes& d, size_t align) { d.resize((d.size() + align - 1) / align * align); }
 
 V3 operator+(V3 a, V3 b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
 V3 operator-(V3 a, V3 b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
@@ -104,11 +86,6 @@ std::span<const u8> Payload(std::span<const u8> d, const std::map<std::string, R
     const auto r = defs.find(name);
     if (r == defs.end() || (kind && r->second.kind != kind) || r->second.at + 64 + r->second.size > d.size()) Fail(std::format("no {} record", name));
     return d.subspan(r->second.at + 64, r->second.size);
-}
-void AppendRecord(Bytes& out, u32 kind, std::string_view name, std::span<const u8> payload) {
-    Append(out, kind), Append(out, u32(payload.size())), AppendName(out, name, 56);
-    out.insert(out.end(), payload.begin(), payload.end());
-    Pad(out, 16);
 }
 
 // ---- Mesh groups (MG): the CPU part (headers, indices, bounds) then the GPU part (vertex buffers) ----
@@ -1938,30 +1915,15 @@ Bytes Build(std::span<const u8> wad, const std::map<char, Glyph>& glyphs) {
 
 bool BuildWad(const std::filesystem::path& ui_wad, const std::filesystem::path& output) {
     const auto start = std::chrono::steady_clock::now();
-    auto temporary = output;
-#ifdef _WIN32
-    temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-#else
-    temporary += "." + std::to_string(getpid()) + ".tmp";
-#endif
     try {
         const Bytes wad = ReadFile(ui_wad);
         const Bytes out = Build(wad, PromptAlphabet(ui_wad.parent_path() / "R_LANG_EN.WAD"));
         if (out.size() > kUiWadLimit) Fail("prompt variants exceed the R_UI.WAD memory budget");
-        std::filesystem::create_directories(output.parent_path());
-        {
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            file.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
-            file.close();
-            if (!file) Fail("cannot write the WAD");
-        }
-        if (!ReplaceFile(temporary, output)) Fail(HostError("cannot install the WAD"));
+        Install(output, out);
         Log(std::format("Prompt models: made R_UI.PROMPTS.WAD (+{} bytes) in {} ms", out.size() - wad.size(),
                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()));
         return true;
     } catch (const std::exception& e) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
         Log(std::format("Prompt models: cannot make R_UI.PROMPTS.WAD ({}); the native prompts stay", e.what()));
         return false;
     }
